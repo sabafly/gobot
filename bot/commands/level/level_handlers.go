@@ -461,8 +461,7 @@ func importMee6Handler(c *components.Components, event *events.ApplicationComman
 				if errors.As(err, &restErr) && restErr.Response != nil && restErr.Response.StatusCode == http.StatusNotFound {
 					continue
 				}
-				slog.Warn("mee6インポート: メンバー取得に失敗したためスキップします", slog.Any("gid", event.GuildID()), slog.Any("user_id", pID), slog.Any("err", err))
-				continue
+				return errors.NewError(err)
 			}
 			if dm == nil || dm.User.Bot || dm.User.System {
 				continue
