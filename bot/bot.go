@@ -31,6 +31,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
@@ -91,8 +92,15 @@ func Command() *cobra.Command {
 }
 
 var (
-	version = "v1.0.0-alpha.0"
+	version string
 )
+
+func init() {
+	buildInfo, ok := debug.ReadBuildInfo()
+	if ok {
+		version = buildInfo.Main.Version
+	}
+}
 
 type LogLevel struct{}
 
