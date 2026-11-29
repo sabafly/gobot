@@ -455,13 +455,33 @@ func importMee6Handler(c *components.Components, event *events.ApplicationComman
 			if err != nil {
 				return errors.NewError(err)
 			}
-			dm, err := event.Client().Rest.GetMember(*event.GuildID(), pID)
-			if err != nil {
-				var restErr *rest.Error
-				if errors.As(err, &restErr) && restErr.Response != nil && restErr.Response.StatusCode == http.StatusNotFound {
-					continue
+			var dm *discord.Member
+			var getErr error
+			notFound := false
+			const maxGetMemberAttempts = 3
+			for attempt := 1; attempt <= maxGetMemberAttempts; attempt++ {
+				dm, getErr = event.Client().Rest.GetMember(*event.GuildID(), pID)
+				if getErr == nil {
+					break
 				}
-				return errors.NewError(err)
+				var restErr *rest.Error
+				if errors.As(getErr, &restErr) && restErr.Response != nil && restErr.Response.StatusCode == http.StatusNotFound {
+					notFound = true
+					break
+				}
+				if attempt < maxGetMemberAttempts {
+					select {
+					case <-c.Ctx().Done():
+						return errors.NewError(c.Ctx().Err())
+					case <-time.After(time.Duration(attempt) * 500 * time.Millisecond):
+					}
+				}
+			}
+			if notFound {
+				continue
+			}
+			if getErr != nil {
+				return errors.NewError(getErr)
 			}
 			if dm == nil || dm.User.Bot || dm.User.System {
 				continue
