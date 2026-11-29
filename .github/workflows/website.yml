@@ -100,7 +100,7 @@ jobs:
 
       - name: Download built site
         if: steps.secrets.outputs.configured == 'true'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: website-public
           path: website/public
@@ -155,7 +155,7 @@ jobs:
           persist-credentials: false
 
       - name: Download built site
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: website-public
           path: website/public
