@@ -92,7 +92,7 @@ func newError(err error, skip int) *errorImpl {
 	}
 	var debugInfo string
 	if restErr, ok := errors.AsType[*rest.Error](e); ok {
-		safeURL := sanitizeForLog(restErr.Request.URL)
+		safeURL := sanitizeForLog(restErr.Request.URL.String())
 		safeRqBody := sanitizeForLog(string(restErr.RqBody))
 		safeRsBody := sanitizeForLog(string(restErr.RsBody))
 		e := fmt.Errorf("%w\nurl: %s\nrq: %s\nrs: %s\nhd: %v", restErr, safeURL, safeRqBody, safeRsBody, restErr.Response.Header)

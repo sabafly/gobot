@@ -29,7 +29,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"net/netip"
 	"net/url"
 	"os"
@@ -390,9 +389,8 @@ func NewTokenCipher(secret []byte) (*TokenCipher, error) {
 		return nil, errors.New("federation: empty cipher secret")
 	}
 
-	kdf := hkdf.New(sha256.New, secret, []byte("gobot:bbs:federation:token:v1:"), []byte("aes-256-gcm-key"))
-	key := make([]byte, 32)
-	if _, err := io.ReadFull(kdf, key); err != nil {
+	key, err := hkdf.Extract(sha256.New, secret, []byte("gobot:bbs:federation:token:v1:"))
+	if err != nil {
 		return nil, err
 	}
 
