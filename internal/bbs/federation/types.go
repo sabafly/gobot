@@ -389,7 +389,7 @@ func NewTokenCipher(secret []byte) (*TokenCipher, error) {
 		return nil, errors.New("federation: empty cipher secret")
 	}
 
-	key, err := hkdf.Extract(sha256.New, secret, []byte("gobot:bbs:federation:token:v1:"))
+	key, err := hkdf.Key(sha256.New, secret, []byte("gobot:bbs:federation:token:v1:"), "aes-256-gcm-key", 32)
 	if err != nil {
 		return nil, err
 	}
