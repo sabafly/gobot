@@ -52,7 +52,6 @@ func NewDB(dsn string) (*DB, error) {
 		&models.FXOrder{},
 		&models.ChinchiroSession{},
 		&models.ChinchiroPlayer{},
-		&models.PolymarketBet{},
 		&models.CurrencyTaxConfig{},
 		&models.CurrencyPendingTax{},
 		&models.CurrencySeason{},
