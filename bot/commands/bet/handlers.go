@@ -4,2096 +4,1053 @@ import (
 	stderrors "errors"
 	"fmt"
 	"log/slog"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/google/uuid"
-	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 
 	currencyCmd "github.com/sabafly/gobot/bot/commands/currency"
 	"github.com/sabafly/gobot/bot/components"
+	"github.com/sabafly/gobot/bot/components/generic"
 	"github.com/sabafly/gobot/database/models"
 	"github.com/sabafly/gobot/internal/discordutil"
 	"github.com/sabafly/gobot/internal/errors"
 	"github.com/sabafly/gobot/internal/i18n"
 )
 
-// handlePollConfig handles poll mode configuration
-func handlePollConfig(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
-	// Defer the response to acknowledge the interaction
+// --- Slash Command Handlers ---
+
+func handleCreateCommand(_ *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
+	data := event.SlashCommandInteractionData()
+	locale := event.Locale()
+
+	mode := models.BetMode(data.String("mode"))
+	title := data.String("title")
+	allowVoteChange, _ := data.OptBool("allow_vote_change")
+
+	switch mode {
+	case models.BetModePoll:
+		customID := fmt.Sprintf("bet:create_poll:%t", allowVoteChange)
+		if err := event.Modal(discordutil.NewModalCreateBuilder().
+			SetCustomID(customID).
+			SetTitle(i18n.TranslateText(locale, "command.bet.modal.create_poll.title")).
+			SetComponents(
+				discord.NewLabel(i18n.TranslateText(locale, "command.bet.modal.create_poll.input.title.label"),
+					discord.TextInputComponent{
+						CustomID:    "title",
+						Style:       discord.TextInputStyleShort,
+						Placeholder: i18n.TranslateText(locale, "command.bet.modal.create_poll.input.title.placeholder"),
+						Required:    true,
+						MinLength:   new(1),
+						MaxLength:   models.MaxBetTitleLength,
+						Value:       title,
+					}),
+				discord.NewLabel(i18n.TranslateText(locale, "command.bet.modal.create_poll.input.options.label"),
+					discord.TextInputComponent{
+						CustomID:    "options",
+						Style:       discord.TextInputStyleParagraph,
+						Placeholder: i18n.TranslateText(locale, "command.bet.modal.create_poll.input.options.placeholder"),
+						Required:    true,
+						MinLength:   new(3),
+						MaxLength:   4000,
+					}),
+				discord.NewLabel(i18n.TranslateText(locale, "command.bet.modal.create_poll.input.prize_pool.label"),
+					discord.TextInputComponent{
+						CustomID:    "prize_pool",
+						Style:       discord.TextInputStyleShort,
+						Placeholder: i18n.TranslateText(locale, "command.bet.modal.create_poll.input.prize_pool.placeholder"),
+						Required:    false,
+						MinLength:   new(1),
+						MaxLength:   12,
+					}),
+				discord.NewLabel(i18n.TranslateText(locale, "command.bet.modal.create_poll.input.deadline.label"),
+					discord.TextInputComponent{
+						CustomID:    "vote_deadline",
+						Style:       discord.TextInputStyleShort,
+						Placeholder: i18n.TranslateText(locale, "command.bet.modal.create_poll.input.deadline.placeholder"),
+						Required:    false,
+						MinLength:   new(1),
+						MaxLength:   10,
+					}),
+			).
+			Build()); err != nil {
+			return errors.NewError(err)
+		}
+		return nil
+
+	case models.BetModeRace:
+		customID := fmt.Sprintf("bet:create_race:%t", allowVoteChange)
+		if err := event.Modal(discordutil.NewModalCreateBuilder().
+			SetCustomID(customID).
+			SetTitle(i18n.TranslateText(locale, "command.bet.modal.create_race.title")).
+			SetComponents(
+				discord.NewLabel(i18n.TranslateText(locale, "command.bet.modal.create_race.input.title.label"),
+					discord.TextInputComponent{
+						CustomID:    "title",
+						Style:       discord.TextInputStyleShort,
+						Placeholder: i18n.TranslateText(locale, "command.bet.modal.create_race.input.title.placeholder"),
+						Required:    true,
+						MinLength:   new(1),
+						MaxLength:   models.MaxBetTitleLength,
+						Value:       title,
+					}),
+				discord.NewLabel(i18n.TranslateText(locale, "command.bet.modal.create_race.input.entry_fee.label"),
+					discord.TextInputComponent{
+						CustomID:    "entry_fee",
+						Style:       discord.TextInputStyleShort,
+						Placeholder: i18n.TranslateText(locale, "command.bet.modal.create_race.input.entry_fee.placeholder"),
+						Required:    false,
+						MinLength:   new(1),
+						MaxLength:   12,
+					}),
+				discord.NewLabel(i18n.TranslateText(locale, "command.bet.modal.create_race.input.prize_pool.label"),
+					discord.TextInputComponent{
+						CustomID:    "prize_pool",
+						Style:       discord.TextInputStyleShort,
+						Placeholder: i18n.TranslateText(locale, "command.bet.modal.create_race.input.prize_pool.placeholder"),
+						Required:    false,
+						MinLength:   new(1),
+						MaxLength:   12,
+					}),
+				discord.NewLabel(i18n.TranslateText(locale, "command.bet.modal.create_race.input.entry_deadline.label"),
+					discord.TextInputComponent{
+						CustomID:    "entry_deadline",
+						Style:       discord.TextInputStyleShort,
+						Placeholder: i18n.TranslateText(locale, "command.bet.modal.create_race.input.entry_deadline.placeholder"),
+						Required:    false,
+						MinLength:   new(1),
+						MaxLength:   10,
+					}),
+				discord.NewLabel(i18n.TranslateText(locale, "command.bet.modal.create_race.input.vote_deadline.label"),
+					discord.TextInputComponent{
+						CustomID:    "vote_deadline",
+						Style:       discord.TextInputStyleShort,
+						Placeholder: i18n.TranslateText(locale, "command.bet.modal.create_race.input.vote_deadline.placeholder"),
+						Required:    false,
+						MinLength:   new(1),
+						MaxLength:   10,
+					}),
+			).
+			Build()); err != nil {
+			return errors.NewError(err)
+		}
+		return nil
+
+	default:
+		return respondEphemeralError(event, i18n.TranslateText(locale, "command.bet.error.invalid_mode"))
+	}
+}
+
+func handleListCommand(c *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
+	if event.GuildID() == nil {
+		return errors.NewError(fmt.Errorf("this command can only be used in a guild"))
+	}
+	locale := event.Locale()
+	svc := NewService(c.GormDB())
+
+	sessions, err := svc.ListActiveSessions(*event.GuildID(), 25)
+	if err != nil {
+		return errors.NewError(err)
+	}
+
+	if len(sessions) == 0 {
+		return respondEphemeralError(event, i18n.TranslateText(locale, "command.bet.message.list_empty"))
+	}
+
+	var lines []string
+	for _, s := range sessions {
+		link := ""
+		if s.MessageID != 0 {
+			link = fmt.Sprintf(" — [Jump](https://discord.com/channels/%d/%d/%d)", s.GuildID, s.ChannelID, s.MessageID)
+		}
+		lines = append(lines, fmt.Sprintf("%s **%s** (%s / %s)%s",
+			statusEmoji[s.Status],
+			s.Title,
+			modeDisplayText(s.Mode, locale),
+			statusText(s.Status, locale),
+			link,
+		))
+	}
+
+	container := discord.NewContainer(
+		discord.NewTextDisplay(i18n.TranslateText(locale, "command.bet.message.list_title")),
+		discord.NewSmallSeparator(),
+		discord.NewTextDisplay(strings.Join(lines, "\n")),
+	).WithAccentColor(0x3498DB)
+
+	if err := event.CreateMessage(discordutil.NewMessageBuilder().
+		SetIsComponentsV2(true).
+		SetComponents(container).
+		SetFlags(discord.MessageFlagEphemeral).
+		BuildCreate()); err != nil {
+		return errors.NewError(err)
+	}
+	return nil
+}
+
+func handleInfoCommand(c *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
+	if event.GuildID() == nil {
+		return errors.NewError(fmt.Errorf("this command can only be used in a guild"))
+	}
+	locale := event.Locale()
+	sessionID, err := uuid.Parse(strings.TrimSpace(event.SlashCommandInteractionData().String("session_id")))
+	if err != nil {
+		return respondEphemeralError(event, i18n.TranslateText(locale, "command.bet.error.session_not_found"))
+	}
+
+	svc := NewService(c.GormDB())
+	view, err := svc.GetSessionView(sessionID)
+	if err != nil {
+		if stderrors.Is(err, ErrSessionNotFound) {
+			return respondEphemeralError(event, i18n.TranslateText(locale, "command.bet.error.session_not_found"))
+		}
+		return errors.NewError(err)
+	}
+	if view.Session.GuildID != *event.GuildID() {
+		return respondEphemeralError(event, i18n.TranslateText(locale, "command.bet.error.session_not_found"))
+	}
+
+	cName := currencyCmd.GetCurrencyName(c, *event.GuildID())
+	wager, err := svc.GetUserWager(sessionID, event.User().ID)
+	if err != nil {
+		return errors.NewError(err)
+	}
+
+	// Reuse panel header + body (without interactive buttons) plus user's wager info
+	panelComponents := buildSessionLayout(view, cName, locale)
+	infoComponents := make([]discord.LayoutComponent, 0, 3)
+	for _, comp := range panelComponents {
+		if _, isRow := comp.(discord.ActionRowComponent); !isRow {
+			infoComponents = append(infoComponents, comp)
+		}
+	}
+
+	var myInfo string
+	if wager != nil {
+		myInfo = i18n.TranslateText(locale, "command.bet.message.your_wager", map[string]any{
+			"option":        wager.Option.Label,
+			"amount":        wager.Amount,
+			"currency_name": cName,
+		})
+	} else {
+		myInfo = i18n.TranslateText(locale, "command.bet.message.no_wager")
+	}
+	if view.Session.MessageID != 0 {
+		myInfo += fmt.Sprintf("\n[Jump](https://discord.com/channels/%d/%d/%d)",
+			view.Session.GuildID, view.Session.ChannelID, view.Session.MessageID)
+	}
+	infoComponents = append(infoComponents, discord.NewContainer(
+		discord.NewTextDisplay(myInfo),
+	).WithAccentColor(0x5865F2))
+
+	if err := event.CreateMessage(discordutil.NewMessageBuilder().
+		SetIsComponentsV2(true).
+		SetComponents(infoComponents...).
+		SetFlags(discord.MessageFlagEphemeral).
+		BuildCreate()); err != nil {
+		return errors.NewError(err)
+	}
+	return nil
+}
+
+func handleCancelCommand(c *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
+	if event.GuildID() == nil {
+		return errors.NewError(fmt.Errorf("this command can only be used in a guild"))
+	}
+	locale := event.Locale()
+	sessionID, err := uuid.Parse(strings.TrimSpace(event.SlashCommandInteractionData().String("session_id")))
+	if err != nil {
+		return respondEphemeralError(event, i18n.TranslateText(locale, "command.bet.error.session_not_found"))
+	}
+
+	svc := NewService(c.GormDB())
+	session, err := svc.GetSession(sessionID)
+	if err != nil {
+		if stderrors.Is(err, ErrSessionNotFound) {
+			return respondEphemeralError(event, i18n.TranslateText(locale, "command.bet.error.session_not_found"))
+		}
+		return errors.NewError(err)
+	}
+	if session.GuildID != *event.GuildID() {
+		return respondEphemeralError(event, i18n.TranslateText(locale, "command.bet.error.session_not_found"))
+	}
+	if !canManageSession(c, event.Client(), *event.GuildID(), event.Member(), session) {
+		return respondEphemeralError(event, i18n.TranslateText(locale, "command.bet.error.only_organizer_or_admin"))
+	}
+
+	if err := event.DeferCreateMessage(true); err != nil {
+		return errors.NewError(err)
+	}
+
+	view, settlement, err := svc.CancelSession(sessionID)
+	if err != nil {
+		return respondDeferredDomainError(event, locale, currencyCmd.GetCurrencyName(c, *event.GuildID()), err)
+	}
+
+	cName := currencyCmd.GetCurrencyName(c, *event.GuildID())
+	if err := updatePanelMessage(event.Client(), view, cName, sessionLocale(view.Session.Locale)); err != nil {
+		slog.Error("failed to update bet panel on /bet cancel", "sessionID", sessionID, "error", err)
+	}
+	go sendSettlementDMs(c.GormDB(), event.Client(), view.Session, settlement, cName)
+
+	if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
+		SetContent(i18n.TranslateText(locale, "command.bet.message.cancelled", map[string]any{
+			"currency_name": cName,
+			"amount":        settlement.TotalCreditOut,
+		})).
+		SetFlags(discord.MessageFlagEphemeral)); err != nil {
+		return errors.NewError(err)
+	}
+	return nil
+}
+
+// --- Autocomplete Handlers ---
+
+func handleInfoAutocomplete(c *components.Components, event *events.AutocompleteInteractionCreate) errors.Error {
+	return sessionAutocomplete(c, event, false)
+}
+
+func handleCancelAutocomplete(c *components.Components, event *events.AutocompleteInteractionCreate) errors.Error {
+	return sessionAutocomplete(c, event, true)
+}
+
+func sessionAutocomplete(c *components.Components, event *events.AutocompleteInteractionCreate, activeOnly bool) errors.Error {
+	if event.GuildID() == nil {
+		return nil
+	}
+	svc := NewService(c.GormDB())
+	var (
+		sessions []models.BetSession
+		err      error
+	)
+	if activeOnly {
+		sessions, err = svc.ListActiveSessions(*event.GuildID(), 25)
+	} else {
+		sessions, err = svc.ListRecentSessions(*event.GuildID(), 25)
+	}
+	if err != nil {
+		return errors.NewError(err)
+	}
+
+	query := strings.ToLower(strings.TrimSpace(event.Data.String("session_id")))
+	choices := make([]discord.AutocompleteChoice, 0, len(sessions))
+	for _, s := range sessions {
+		if query != "" && !strings.Contains(strings.ToLower(s.Title), query) && !strings.Contains(strings.ToLower(s.ID.String()), query) {
+			continue
+		}
+		name := truncateRunes(fmt.Sprintf("%s %s (%s)", statusEmoji[s.Status], s.Title, s.Mode), 100)
+		choices = append(choices, discord.AutocompleteChoiceString{
+			Name:  name,
+			Value: s.ID.String(),
+		})
+		if len(choices) >= 25 {
+			break
+		}
+	}
+	if err := event.AutocompleteResult(choices); err != nil {
+		return errors.NewError(err)
+	}
+	return nil
+}
+
+// --- Modal Handlers ---
+
+func handleCreatePollModal(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
+	if event.GuildID() == nil {
+		return errors.NewError(fmt.Errorf("this command can only be used in a guild"))
+	}
 	if err := event.DeferCreateMessage(true); err != nil {
 		return errors.NewError(err)
 	}
 
 	locale := event.Locale()
-	parts := strings.Split(event.Data.CustomID, ":")
-	if len(parts) < 3 {
-		return errors.NewError(fmt.Errorf("invalid custom ID"))
-	}
+	cName := currencyCmd.GetCurrencyName(c, *event.GuildID())
 
-	// Parse allow_vote_change
-	allowVoteChange, err := strconv.ParseBool(parts[2])
+	allowVoteChange, err := parseBoolCustomIDPart(event.Data.CustomID, 2)
 	if err != nil {
 		return errors.NewError(err)
 	}
 
-	title := event.Data.Text("title")
-
-	optionsText := event.Data.Text("options")
-	options := strings.Split(optionsText, "\n")
-	for i := range options {
-		options[i] = strings.TrimSpace(options[i])
+	prizePool, err := parseOptionalNonNegativeInt64(event.Data, "prize_pool")
+	if err != nil {
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.invalid_prize_pool"))
 	}
 
-	// Parse prize pool (optional)
-	prizePoolStr, ok := event.Data.OptText("prize_pool")
-	var prizePool *int64
-	if ok && strings.TrimSpace(prizePoolStr) != "" {
-		pool, err := strconv.ParseInt(prizePoolStr, 10, 64)
-		if err != nil || pool < 0 {
-			if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.error.invalid_prize_pool")).
-				SetFlags(discord.MessageFlagEphemeral)); err != nil {
-				return errors.NewError(err)
-			}
-			return nil
-		}
-		if pool > 0 {
-			prizePool = &pool
-		}
+	voteDeadline, err := parseOptionalDeadlineMinutes(event.Data, "vote_deadline")
+	if err != nil {
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.invalid_deadline"))
 	}
 
-	deadlineStr, ok := event.Data.OptText("vote_deadline")
-	var voteDeadline *time.Time
-	if ok && strings.TrimSpace(deadlineStr) != "" {
-		mins, err := strconv.Atoi(deadlineStr)
-		if err != nil {
-			if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.error.invalid_deadline")).
-				SetFlags(discord.MessageFlagEphemeral)); err != nil {
-				return errors.NewError(err)
-			}
-			return nil
-		}
-		voteDeadline = new(time.Now().Add(time.Duration(mins) * time.Minute))
+	rawOptions := strings.Split(event.Data.Text("options"), "\n")
+	svc := NewService(c.GormDB())
+	view, err := svc.CreatePoll(CreatePollInput{
+		GuildID:         *event.GuildID(),
+		ChannelID:       event.Channel().ID(),
+		OwnerID:         event.User().ID,
+		Title:           event.Data.Text("title"),
+		Options:         rawOptions,
+		AllowVoteChange: allowVoteChange,
+		PrizePool:       prizePool,
+		VoteDeadline:    voteDeadline,
+		Locale:          string(locale),
+	})
+	if err != nil {
+		return respondDeferredDomainError(event, locale, cName, err)
 	}
 
-	// Filter empty options
-	validOptions := make([]string, 0)
-	for _, opt := range options {
-		if utf8.RuneCountInString(opt) > 100 {
-			if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.error.option_too_long", map[string]any{
-					"option": opt,
-				})).
-				SetFlags(discord.MessageFlagEphemeral)); err != nil {
-				return errors.NewError(err)
-			}
-			return nil
-		}
-		if opt != "" {
-			validOptions = append(validOptions, opt)
-		}
+	if err := postPanelOrCompensate(svc, event.Client(), view, cName, locale); err != nil {
+		slog.Error("failed to post poll panel (compensated)", "sessionID", view.Session.ID, "error", err)
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.post_failed"))
 	}
 
-	if len(validOptions) < 2 {
-		if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
-			SetContent(i18n.TranslateText(locale, "command.bet.error.min_options")).
-			SetFlags(discord.MessageFlagEphemeral)); err != nil {
-			return errors.NewError(err)
-		}
-		return nil
+	return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.message.created"))
+}
+
+func handleCreateRaceModal(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
+	if event.GuildID() == nil {
+		return errors.NewError(fmt.Errorf("this command can only be used in a guild"))
 	}
-	if len(validOptions) > 25 {
-		if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
-			SetContent(i18n.TranslateText(locale, "command.bet.error.max_options")).
-			SetFlags(discord.MessageFlagEphemeral)); err != nil {
-			return errors.NewError(err)
-		}
-		return nil
+	if err := event.DeferCreateMessage(true); err != nil {
+		return errors.NewError(err)
 	}
 
+	locale := event.Locale()
+	cName := currencyCmd.GetCurrencyName(c, *event.GuildID())
+
+	allowVoteChange, err := parseBoolCustomIDPart(event.Data.CustomID, 2)
+	if err != nil {
+		return errors.NewError(err)
+	}
+
+	entryFee, err := parseOptionalNonNegativeInt64(event.Data, "entry_fee")
+	if err != nil {
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.invalid_entry_fee"))
+	}
+
+	prizePool, err := parseOptionalNonNegativeInt64(event.Data, "prize_pool")
+	if err != nil {
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.invalid_prize_pool"))
+	}
+
+	entryDeadline, err := parseOptionalDeadlineMinutes(event.Data, "entry_deadline")
+	if err != nil {
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.invalid_entry_deadline"))
+	}
+
+	voteDeadline, err := parseOptionalDeadlineMinutes(event.Data, "vote_deadline")
+	if err != nil {
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.invalid_vote_deadline"))
+	}
+
+	svc := NewService(c.GormDB())
+	view, err := svc.CreateRace(CreateRaceInput{
+		GuildID:         *event.GuildID(),
+		ChannelID:       event.Channel().ID(),
+		OwnerID:         event.User().ID,
+		Title:           event.Data.Text("title"),
+		AllowVoteChange: allowVoteChange,
+		EntryFee:        entryFee,
+		PrizePool:       prizePool,
+		EntryDeadline:   entryDeadline,
+		VoteDeadline:    voteDeadline,
+		Locale:          string(locale),
+	})
+	if err != nil {
+		return respondDeferredDomainError(event, locale, cName, err)
+	}
+
+	if err := postPanelOrCompensate(svc, event.Client(), view, cName, locale); err != nil {
+		slog.Error("failed to post race panel (compensated)", "sessionID", view.Session.ID, "error", err)
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.post_failed"))
+	}
+
+	return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.message.race_created"))
+}
+
+func handleWagerModal(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
+	if event.GuildID() == nil {
+		return errors.NewError(fmt.Errorf("this command can only be used in a guild"))
+	}
+	if err := event.DeferCreateMessage(true); err != nil {
+		return errors.NewError(err)
+	}
+
+	locale := event.Locale()
+	cName := currencyCmd.GetCurrencyName(c, *event.GuildID())
+
+	sessionID, err := parseUUIDCustomIDPart(event.Data.CustomID, 2)
+	if err != nil {
+		return errors.NewError(err)
+	}
+
+	selected := event.Data.StringValues("option")
+	if len(selected) == 0 {
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.option_not_found"))
+	}
+	optionID, err := uuid.Parse(selected[0])
+	if err != nil {
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.option_not_found"))
+	}
+
+	amount, err := strconv.ParseInt(strings.TrimSpace(event.Data.Text("amount")), 10, 64)
+	if err != nil || amount <= 0 {
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.invalid_amount", map[string]any{
+			"currency_name": cName,
+		}))
+	}
+
+	svc := NewService(c.GormDB())
+	res, err := svc.PlaceWager(sessionID, event.User().ID, optionID, amount)
+	if err != nil {
+		return respondDeferredDomainError(event, locale, cName, err)
+	}
+
+	if err := updatePanelMessage(event.Client(), res.View, cName, sessionLocale(res.View.Session.Locale)); err != nil {
+		slog.Error("failed to update bet panel after wager", "sessionID", sessionID, "error", err)
+	}
+
+	msgKey := "command.bet.message.voted"
+	if res.Updated {
+		msgKey = "command.bet.message.updated"
+	}
+	return respondDeferredText(event, i18n.TranslateText(locale, msgKey, map[string]any{
+		"currency_name": cName,
+		"amount":        res.Amount,
+	}))
+}
+
+func handleDecideModal(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
 	if event.GuildID() == nil {
 		return errors.NewError(fmt.Errorf("this command can only be used in a guild"))
 	}
 
-	// Create bet host
-	betHost := &models.BetHost{
-		ID:                  uuid.New(),
-		GuildID:             *event.GuildID(),
-		ChannelID:           event.Channel().ID(),
-		Title:               title,
-		Mode:                string(models.BetVoteTypeGuess),
-		Status:              string(models.BetStatusVoting),
-		OwnerID:             event.User().ID,
-		AllowVoteDestChange: allowVoteChange,
-		PrizePool:           prizePool,
-		VoteDeadline:        voteDeadline,
-		Locale:              string(locale),
-	}
-
-	// Use a single transaction for prize pool deduction and bet host creation
-	if err := c.GormDB().Transaction(func(tx *gorm.DB) error {
-		// Check and deduct prize pool from organizer's points
-		if prizePool != nil && *prizePool > 0 {
-			var currency models.Currency
-			if err := tx.FirstOrCreate(&currency, models.Currency{
-				UserID:  event.User().ID,
-				GuildID: *event.GuildID(),
-			}).Error; err != nil {
-				return err
-			}
-
-			if currency.Points < *prizePool {
-				cName := currencyCmd.GetCurrencyName(c, *event.GuildID())
-				if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
-					SetContent(i18n.TranslateText(locale, "command.bet.error.insufficient_prize_pool", map[string]any{
-						"currency_name": cName,
-						"pool":          *prizePool,
-						"points":        currency.Points,
-					})).
-					SetFlags(discord.MessageFlagEphemeral)); err != nil {
-					return err
-				}
-				return nil
-			}
-
-			// Deduct prize pool from organizer
-			currency.Points -= *prizePool
-			if err := tx.Save(&currency).Error; err != nil {
-				return err
-			}
-		}
-
-		// Create bet host
-		if err := tx.Create(betHost).Error; err != nil {
-			slog.Error("failed to create bet host", "error", err)
-			return err
-		}
-
-		// Create options
-		for i, opt := range validOptions {
-			option := &models.BetOption{
-				ID:         uuid.New(),
-				HostID:     betHost.ID,
-				OptionText: opt,
-				Index:      i,
-			}
-			if err := tx.Create(option).Error; err != nil {
-				slog.Error("failed to create bet option", "error", err)
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
-		return errors.NewError(err)
-	}
-
-	// Reload options
-	var optionModels []models.BetOption
-	if err := c.GormDB().Order(
-		clause.OrderByColumn{Column: clause.Column{Name: "index"}, Desc: false},
-	).Where("host_id = ?", betHost.ID).Find(&optionModels).Error; err != nil {
-		return errors.NewError(err)
-	}
-
-	// Create layout components
-	layoutComponents, err := createBetLayout(c, betHost, optionModels, c.GormDB(), locale)
+	locale := event.Locale()
+	sessionID, err := parseUUIDCustomIDPart(event.Data.CustomID, 2)
 	if err != nil {
-		slog.Error("failed to create bet layout", "error", err)
 		return errors.NewError(err)
 	}
 
-	// Respond with the bet message using MessageBuilder with ComponentV2
-	msg, err := event.Client().Rest.CreateMessage(event.Channel().ID(), discordutil.NewMessageBuilder().
-		SetIsComponentsV2(true).
-		SetComponents(layoutComponents...).
-		BuildCreate())
+	svc := NewService(c.GormDB())
+	session, err := svc.GetSession(sessionID)
 	if err != nil {
-		slog.Error("failed to send bet message", "error", err)
+		if stderrors.Is(err, ErrSessionNotFound) {
+			return respondEphemeralError(event, i18n.TranslateText(locale, "command.bet.error.session_not_found"))
+		}
+		return errors.NewError(err)
+	}
+	if !canManageSession(c, event.Client(), *event.GuildID(), event.Member(), session) {
+		return respondEphemeralError(event, i18n.TranslateText(locale, "command.bet.error.only_organizer_or_admin"))
+	}
+	if session.Status != models.BetStatusClosed {
+		return respondEphemeralError(event, i18n.TranslateText(locale, "command.bet.error.invalid_transition"))
+	}
+
+	winnerIDs, err := ParseWinnerIDs(event.Data.StringValues("winner"))
+	if err != nil {
+		return respondEphemeralError(event, i18n.TranslateText(locale, "command.bet.error.no_winners_selected"))
+	}
+
+	if err := event.DeferCreateMessage(false); err != nil {
 		return errors.NewError(err)
 	}
 
-	// Update message ID
-	betHost.MessageID = msg.ID
-	if err := c.GormDB().Save(betHost).Error; err != nil {
-		slog.Error("failed to update bet message ID", "error", err)
+	cName := currencyCmd.GetCurrencyName(c, *event.GuildID())
+	view, settlement, err := svc.SettleSession(sessionID, winnerIDs)
+	if err != nil {
+		return respondDeferredDomainError(event, locale, cName, err)
+	}
+
+	if err := updatePanelMessage(event.Client(), view, cName, sessionLocale(view.Session.Locale)); err != nil {
+		slog.Error("failed to update bet panel after settlement", "sessionID", sessionID, "error", err)
+	}
+	go sendSettlementDMs(c.GormDB(), event.Client(), view.Session, settlement, cName)
+
+	var resultMsg string
+	if settlement.BurnedBetPool > 0 {
+		resultMsg = i18n.TranslateText(locale, "command.bet.message.result_no_winners", map[string]any{
+			"currency_name": cName,
+			"winners":       strings.Join(settlement.WinnerLabels, ", "),
+			"burned_pool":   settlement.BurnedBetPool,
+			"entry_pool":    settlement.EntryFeePool,
+			"prize_pool":    settlement.PrizePool,
+		})
+	} else if settlement.EntryFeePool > 0 || settlement.PrizePool > 0 {
+		resultMsg = i18n.TranslateText(locale, "command.bet.message.result_with_pools", map[string]any{
+			"currency_name": cName,
+			"winners":       strings.Join(settlement.WinnerLabels, ", "),
+			"total_pool":    settlement.TotalBetPool,
+			"entry_pool":    settlement.EntryFeePool,
+			"prize_pool":    settlement.PrizePool,
+		})
+	} else {
+		resultMsg = i18n.TranslateText(locale, "command.bet.message.result", map[string]any{
+			"currency_name": cName,
+			"winners":       strings.Join(settlement.WinnerLabels, ", "),
+			"total_pool":    settlement.TotalBetPool,
+		})
 	}
 
 	if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
-		SetContent(i18n.TranslateText(locale, "command.bet.message.created")).
-		SetFlags(discord.MessageFlagEphemeral)); err != nil {
+		SetContent(resultMsg)); err != nil {
 		return errors.NewError(err)
 	}
-
 	return nil
 }
 
-// handleVoteButton handles clicking a vote button
-func handleVoteButton(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
+// --- Component (Button) Handlers ---
+
+func handleEntryButton(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
+	if event.GuildID() == nil {
+		return errors.NewError(fmt.Errorf("this command can only be used in a guild"))
+	}
+	if err := event.DeferCreateMessage(true); err != nil {
+		return errors.NewError(err)
+	}
+
 	locale := event.Locale()
-	parts := strings.Split(event.Data.CustomID(), ":")
-	if len(parts) < 4 {
-		return errors.NewError(fmt.Errorf("invalid custom ID"))
-	}
-
-	hostID, err := uuid.Parse(parts[2])
+	cName := currencyCmd.GetCurrencyName(c, *event.GuildID())
+	sessionID, err := parseUUIDCustomIDPart(event.Data.CustomID(), 2)
 	if err != nil {
 		return errors.NewError(err)
 	}
 
-	optionID, err := uuid.Parse(parts[3])
+	svc := NewService(c.GormDB())
+	view, err := svc.EnterRace(sessionID, event.User().ID, event.User().EffectiveName())
 	if err != nil {
-		return errors.NewError(err)
+		return respondDeferredDomainError(event, locale, cName, err)
 	}
 
-	// Get bet host
-	if err := c.GormDB().Transaction(func(tx *gorm.DB) error {
-		var betHost models.BetHost
-		if err := tx.First(&betHost, "id = ?", hostID).Error; err != nil {
-			return err
-		}
+	if err := updatePanelMessage(event.Client(), view, cName, sessionLocale(view.Session.Locale)); err != nil {
+		slog.Error("failed to update bet panel after race entry", "sessionID", sessionID, "error", err)
+	}
 
-		// Check if voting is open
-		if betHost.Status != string(models.BetStatusVoting) {
-			if err := event.CreateMessage(discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.error.voting_closed")).
-				SetFlags(discord.MessageFlagEphemeral).
-				BuildCreate()); err != nil {
-				return err
-			}
-			return nil
-		}
-
-		// Get option
-		var option models.BetOption
-		if err := tx.First(&option, "id = ?", optionID).Error; err != nil {
-			return err
-		}
-
-		var status = ""
-
-		var existingBet models.Bet
-		result := tx.Where("host_id = ? AND user_id = ?", hostID, event.User().ID).First(&existingBet)
-		if result.Error != nil {
-			if !stderrors.Is(result.Error, gorm.ErrRecordNotFound) {
-				return result.Error
-			}
-			// No existing bet, continue
-		}
-
-		cName := currencyCmd.GetCurrencyName(c, betHost.GuildID)
-		if existingBet.ID != uuid.Nil {
-			if !betHost.AllowVoteDestChange {
-				if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
-					SetContent(i18n.TranslateText(locale, "command.bet.error.already_voted_no_change", map[string]any{
-						"currency_name": cName,
-						"option":        existingBet.Option.OptionText,
-						"amount":        existingBet.Amount,
-					})).
-					SetFlags(discord.MessageFlagEphemeral)); err != nil {
-					return err
-				}
-				return nil
-			}
-			status += i18n.TranslateText(locale, "command.bet.error.already_voted_status", map[string]any{
-				"currency_name": cName,
-				"option":        existingBet.Option.OptionText,
-				"amount":        existingBet.Amount,
-			})
-		}
-
-		var totalBets int64
-		var totalAmount struct {
-			Total int64
-		}
-		if err := tx.Model(&models.Bet{}).Where("host_id = ?", hostID).Count(&totalBets).Error; err != nil {
-			return err
-		}
-		if err := tx.Model(&models.Bet{}).Where("host_id = ?", hostID).Select("SUM(amount) as total").Scan(&totalAmount).Error; err != nil {
-			return err
-		}
-
-		status += i18n.TranslateText(locale, "command.bet.message.current_stats", map[string]any{
+	if view.Session.EntryFee > 0 {
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.message.entered_with_fee", map[string]any{
 			"currency_name": cName,
-			"votes":         totalBets,
-			"total_amount":  totalAmount.Total,
-		})
-
-		// Show modal to enter bet amount
-		if err := event.Modal(discordutil.NewModalCreateBuilder().
-			SetCustomID(fmt.Sprintf("bet:vote:%s:%s", hostID, optionID)).
-			SetTitle(i18n.TranslateText(locale, "command.bet.modal.vote.title", map[string]any{
-				"option": option.OptionText,
-			})).
-			SetComponents(
-				discord.NewTextDisplay(status),
-				discord.NewLabel(i18n.TranslateText(locale, "command.bet.modal.vote.input.amount.label"),
-					discord.TextInputComponent{
-						CustomID:    "amount",
-						Style:       discord.TextInputStyleShort,
-						Placeholder: i18n.TranslateText(locale, "command.bet.modal.vote.input.amount.placeholder"),
-						Required:    true,
-						MinLength:   new(1),
-						MaxLength:   10,
-						Value:       "100",
-					}),
-			).
-			Build()); err != nil {
-			return err
-		}
-		return nil
-	}); err != nil {
-		return errors.NewError(err)
+			"fee":           view.Session.EntryFee,
+		}))
 	}
-	return nil
+	return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.message.entered"))
 }
 
-// handleVote handles the vote submission
-func handleVote(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
-	locale := event.Locale()
-	parts := strings.Split(event.Data.CustomID, ":")
-	if len(parts) < 4 {
-		return errors.NewError(fmt.Errorf("invalid custom ID"))
-	}
-
-	hostID, err := uuid.Parse(parts[2])
-	if err != nil {
-		return errors.NewError(err)
-	}
-
-	optionID, err := uuid.Parse(parts[3])
-	if err != nil {
-		return errors.NewError(err)
-	}
-
-	amountStr := event.Data.Text("amount")
-	amount, err := strconv.ParseInt(amountStr, 10, 64)
-	if err != nil || amount <= 0 {
-		cName := currencyCmd.GetCurrencyName(c, *event.GuildID())
-		if err := event.CreateMessage(discordutil.NewMessageBuilder().
-			SetContent(i18n.TranslateText(locale, "command.bet.error.invalid_amount", map[string]any{
-				"currency_name": cName,
-			})).
-			SetFlags(discord.MessageFlagEphemeral).
-			BuildCreate()); err != nil {
-			return errors.NewError(err)
-		}
-		return nil
-	}
-
+func handleStartVoteButton(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
 	if event.GuildID() == nil {
 		return errors.NewError(fmt.Errorf("this command can only be used in a guild"))
 	}
-
-	if err := c.GormDB().Transaction(func(tx *gorm.DB) error {
-
-		// Check user's currency balance
-		var currency models.Currency
-		if err := tx.FirstOrCreate(&currency, models.Currency{
-			UserID:  event.User().ID,
-			GuildID: *event.GuildID(),
-		}).Error; err != nil {
-			return err
-		}
-
-		// Check if user already voted
-		var existingBet models.Bet
-		result := tx.Where("host_id = ? AND user_id = ?", hostID, event.User().ID).First(&existingBet)
-		if result.Error != nil && !stderrors.Is(result.Error, gorm.ErrRecordNotFound) {
-			return result.Error
-		}
-		if result.Error == nil {
-			// User already voted, check if update is allowed
-
-			// If no change in amount or option, return early to avoid unnecessary updates
-			if amount == existingBet.Amount && optionID == existingBet.OptionID {
-				if err := event.CreateMessage(discordutil.NewMessageBuilder().
-					SetContent(i18n.TranslateText(locale, "command.bet.message.no_change")).
-					SetFlags(discord.MessageFlagEphemeral).
-					BuildCreate()); err != nil {
-					return err
-				}
-				return nil
-			}
-
-			// Check if amount decrease is attempted (always prohibited)
-			if amount < existingBet.Amount {
-				if err := event.CreateMessage(discordutil.NewMessageBuilder().
-					SetContent(i18n.TranslateText(locale, "command.bet.error.cannot_decrease")).
-					SetFlags(discord.MessageFlagEphemeral).
-					BuildCreate()); err != nil {
-					return err
-				}
-				return nil
-			}
-
-			// Check if vote destination change is attempted
-			if existingBet.OptionID != optionID {
-				// Get bet host to check if vote destination change is allowed
-				var betHost models.BetHost
-				if err := tx.First(&betHost, "id = ?", hostID).Error; err != nil {
-					return err
-				}
-
-				if !betHost.AllowVoteDestChange {
-					if err := event.CreateMessage(discordutil.NewMessageBuilder().
-						SetContent(i18n.TranslateText(locale, "command.bet.error.cannot_change_dest")).
-						SetFlags(discord.MessageFlagEphemeral).
-						BuildCreate()); err != nil {
-						return err
-					}
-					return nil
-				}
-			}
-
-			cName := currencyCmd.GetCurrencyName(c, *event.GuildID())
-			pointsDifference := amount - existingBet.Amount
-			if pointsDifference > 0 && currency.Points < pointsDifference {
-				if err := event.CreateMessage(discordutil.NewMessageBuilder().
-					SetContent(i18n.TranslateText(locale, "command.bet.error.insufficient_points", map[string]any{
-						"currency_name": cName,
-						"points":        currency.Points,
-					})).
-					SetFlags(discord.MessageFlagEphemeral).
-					BuildCreate()); err != nil {
-					return err
-				}
-				return nil
-			}
-
-			// Update the bet
-			existingBet.Amount = amount
-			existingBet.OptionID = optionID
-			existingBet.Option = models.BetOption{ID: optionID}
-			existingBet.Timestamp = time.Now().Unix()
-
-			if err := tx.Save(&existingBet).Error; err != nil {
-				return err
-			}
-
-			// Adjust points by the difference
-			currency.Points -= pointsDifference
-			if err := tx.Save(&currency).Error; err != nil {
-				return err
-			}
-
-			if err := updateBetMessage(c, tx, event.Client(), hostID, locale); err != nil {
-				return err
-			}
-
-			if err := event.CreateMessage(discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.message.updated", map[string]any{
-					"currency_name": cName,
-					"amount":        amount,
-				})).
-				SetFlags(discord.MessageFlagEphemeral).
-				BuildCreate()); err != nil {
-				return err
-			}
-			return nil
-		}
-
-		cName := currencyCmd.GetCurrencyName(c, *event.GuildID())
-		// Check if user has sufficient points for new bet
-		if currency.Points < amount {
-			if err := event.CreateMessage(discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.error.insufficient_points", map[string]any{
-					"currency_name": cName,
-					"points":        currency.Points,
-				})).
-				SetFlags(discord.MessageFlagEphemeral).
-				BuildCreate()); err != nil {
-				return err
-			}
-			return nil
-		}
-
-		// Create new bet
-		bet := &models.Bet{
-			ID:        uuid.New(),
-			HostID:    hostID,
-			UserID:    event.User().ID,
-			OptionID:  optionID,
-			Amount:    amount,
-			Timestamp: time.Now().Unix(),
-		}
-
-		if err := tx.Create(bet).Error; err != nil {
-			return err
-		}
-
-		// Deduct points
-		currency.Points -= amount
-		if err := tx.Save(&currency).Error; err != nil {
-			return err
-		}
-
-		// Update the bet message
-		if err := updateBetMessage(c, tx, event.Client(), hostID, locale); err != nil {
-			return err
-		}
-
-		if err := event.CreateMessage(discordutil.NewMessageBuilder().
-			SetContent(i18n.TranslateText(locale, "command.bet.message.voted", map[string]any{
-				"currency_name": cName,
-				"amount":        amount,
-			})).
-			SetFlags(discord.MessageFlagEphemeral).
-			BuildCreate()); err != nil {
-			return err
-		}
-		return nil
-	}); err != nil {
+	if err := event.DeferCreateMessage(true); err != nil {
 		return errors.NewError(err)
 	}
-	return nil
-}
 
-func updateBetMessage(c *components.Components, db *gorm.DB, client *bot.Client, hostID uuid.UUID, locale discord.Locale) error {
-	var betHost models.BetHost
-	if err := db.First(&betHost, "id = ?", hostID).Error; err != nil {
-		return err
-	}
-
-	var options []models.BetOption
-	if err := db.Order(
-		clause.OrderByColumn{Column: clause.Column{Name: "index"}, Desc: false},
-	).Where("host_id = ?", hostID).Find(&options).Error; err != nil {
-		return fmt.Errorf("failed to load options: %w", err)
-	}
-
-	layoutComponents, err := createBetLayout(c, &betHost, options, db, locale)
-	if err != nil {
-		return err
-	}
-	_, err = client.Rest.UpdateMessage(betHost.ChannelID, betHost.MessageID, discordutil.NewMessageBuilder().
-		SetIsComponentsV2(true).
-		SetComponents(layoutComponents...).
-		BuildUpdate())
-	return err
-}
-
-// handleDecideButton handles the decide result button
-func handleDecideButton(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
 	locale := event.Locale()
-	parts := strings.Split(event.Data.CustomID(), ":")
-	if len(parts) < 3 {
-		return errors.NewError(fmt.Errorf("invalid custom ID"))
-	}
-
-	hostID, err := uuid.Parse(parts[2])
+	cName := currencyCmd.GetCurrencyName(c, *event.GuildID())
+	sessionID, err := parseUUIDCustomIDPart(event.Data.CustomID(), 2)
 	if err != nil {
 		return errors.NewError(err)
 	}
 
-	if err := c.GormDB().Transaction(func(tx *gorm.DB) error {
-		var betHost models.BetHost
-		if err := tx.First(&betHost, "id = ?", hostID).Error; err != nil {
-			return err
-		}
-
-		// Check if user is owner
-		if !betHost.IsOwner(event.User().ID) {
-			if err := event.CreateMessage(discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.error.only_organizer_decide")).
-				SetFlags(discord.MessageFlagEphemeral).
-				BuildCreate()); err != nil {
-				return err
-			}
-			return nil
-		}
-
-		// Get options
-		var options []models.BetOption
-		if err := tx.Order(
-			clause.OrderByColumn{Column: clause.Column{Name: "index"}, Desc: false},
-		).Where("host_id = ?", hostID).Find(&options).Error; err != nil {
-			return err
-		}
-
-		// Create select menu with options plus a cancellation option
-		selectOptions := make([]discord.StringSelectMenuOption, 0, len(options)+1)
-		// Add cancellation option first
-		selectOptions = append(selectOptions, discord.StringSelectMenuOption{
-			Label:       i18n.TranslateText(locale, "command.bet.cancel_option.label"),
-			Value:       "cancel",
-			Description: i18n.TranslateText(locale, "command.bet.cancel_option.description"),
-			Emoji:       &discord.ComponentEmoji{Name: "❌"},
-		})
-		for _, opt := range options {
-			selectOptions = append(selectOptions, discord.StringSelectMenuOption{
-				Label: opt.OptionText,
-				Value: opt.ID.String(),
-			})
-		}
-
-		if err := event.Modal(discordutil.NewModalCreateBuilder().
-			SetCustomID(fmt.Sprintf("bet:decide:%s", hostID)).
-			SetTitle(i18n.TranslateText(locale, "command.bet.modal.decide.title")).
-			SetComponents(
-				discord.NewLabel(i18n.TranslateText(locale, "command.bet.modal.decide.input.winner.label"),
-					discord.StringSelectMenuComponent{
-						CustomID:    "winner",
-						Placeholder: i18n.TranslateText(locale, "command.bet.modal.decide.input.winner.placeholder"),
-						Options:     selectOptions,
-						MinValues:   new(1),
-						MaxValues:   len(selectOptions),
-					}),
-			).
-			Build()); err != nil {
-			return err
-		}
-		return nil
-	}); err != nil {
-		return errors.NewError(err)
+	svc := NewService(c.GormDB())
+	session, err := svc.GetSession(sessionID)
+	if err != nil {
+		return respondDeferredDomainError(event, locale, cName, err)
 	}
-	return nil
+	if !canManageSession(c, event.Client(), *event.GuildID(), event.Member(), session) {
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.only_organizer_or_admin"))
+	}
+
+	view, err := svc.StartVoting(sessionID)
+	if err != nil {
+		return respondDeferredDomainError(event, locale, cName, err)
+	}
+
+	if err := updatePanelMessage(event.Client(), view, cName, sessionLocale(view.Session.Locale)); err != nil {
+		slog.Error("failed to update bet panel on start vote", "sessionID", sessionID, "error", err)
+	}
+
+	return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.message.vote_started"))
 }
 
-// handleDecideResult handles the result decision
-func handleDecideResult(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
-	locale := event.Locale()
-	parts := strings.Split(event.Data.CustomID, ":")
-	if len(parts) < 3 {
-		return errors.NewError(fmt.Errorf("invalid custom ID"))
-	}
-
-	hostID, err := uuid.Parse(parts[2])
-	if err != nil {
-		return errors.NewError(err)
-	}
-
-	selectedValues := event.Data.StringValues("winner")
-	if len(selectedValues) == 0 {
-		return errors.NewError(fmt.Errorf("no winner selected"))
-	}
-
+func handleWagerButton(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
 	if event.GuildID() == nil {
 		return errors.NewError(fmt.Errorf("this command can only be used in a guild"))
 	}
-
-	// Check if cancellation was selected
-	isCancelled := false
-	winnerIDs := make([]uuid.UUID, 0)
-	for _, val := range selectedValues {
-		if val == "cancel" {
-			isCancelled = true
-			break
-		}
-		if id, err := uuid.Parse(val); err == nil {
-			winnerIDs = append(winnerIDs, id)
-		}
-	}
-
-	var dmInfos map[snowflake.ID]*userDMInfo
-	var hostTitle string
-	var isRaceMode bool
-	var winnerNames []string
-	var savedLocale discord.Locale
-
-	if err := c.GormDB().Transaction(func(tx *gorm.DB) error {
-		var betHost models.BetHost
-		if err := tx.First(&betHost, "id = ?", hostID).Error; err != nil {
-			return err
-		}
-
-		// Double check ownership
-		if !betHost.IsOwner(event.User().ID) {
-			if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.error.only_organizer_decide")).
-				SetFlags(discord.MessageFlagEphemeral)); err != nil {
-				return err
-			}
-			return nil
-		}
-		if err := event.DeferCreateMessage(false); err != nil {
-			return errors.NewError(err)
-		}
-
-		hostTitle = betHost.Title
-		isRaceMode = betHost.Mode == string(models.BetVoteTypeRace)
-		savedLocale = discord.Locale(betHost.Locale)
-		if savedLocale == "" {
-			savedLocale = locale
-		}
-
-		// Get all options to map option ID to text
-		var options []models.BetOption
-		if err := tx.Order(
-			clause.OrderByColumn{Column: clause.Column{Name: "index"}, Desc: false},
-		).Where("host_id = ?", hostID).Find(&options).Error; err != nil {
-			return err
-		}
-
-		optionMap := make(map[uuid.UUID]string)
-		for _, opt := range options {
-			optionMap[opt.ID] = opt.OptionText
-		}
-
-		// Get all bets
-		var allBets []models.Bet
-		tx.Where("host_id = ?", hostID).Find(&allBets)
-
-		// Get all entrants (for entry fee refund/distribution in race mode)
-		var allEntrants []models.BetEntrant
-		tx.Where("host_id = ?", hostID).Find(&allEntrants)
-
-		// Calculate entry fee pool
-		entryFeePool := int64(0)
-		if betHost.EntryFee != nil && *betHost.EntryFee > 0 {
-			entryFeePool = *betHost.EntryFee * int64(len(allEntrants))
-		}
-
-		var resultMessage string
-
-		userInfos := make(map[snowflake.ID]*userDMInfo)
-		getUserInfo := func(userID snowflake.ID) *userDMInfo {
-			if info, ok := userInfos[userID]; ok {
-				return info
-			}
-			info := &userDMInfo{UserID: userID}
-			userInfos[userID] = info
-			return info
-		}
-
-		if isCancelled {
-			// Cancellation: refund all bets
-			totalRefunded := int64(0)
-			for _, bet := range allBets {
-				var currency models.Currency
-				tx.FirstOrCreate(&currency, models.Currency{
-					UserID:  bet.UserID,
-					GuildID: betHost.GuildID,
-				})
-
-				currency.Points += bet.Amount
-				tx.Save(&currency)
-				totalRefunded += bet.Amount
-
-				// DM Info
-				info := getUserInfo(bet.UserID)
-				info.BetAmount = bet.Amount
-				info.BetOptionText = optionMap[bet.OptionID]
-				info.Winnings = bet.Amount
-			}
-
-			// Refund entry fees to all entrants
-			if betHost.EntryFee != nil && *betHost.EntryFee > 0 {
-				for _, entrant := range allEntrants {
-					var currency models.Currency
-					tx.FirstOrCreate(&currency, models.Currency{
-						UserID:  entrant.UserID,
-						GuildID: betHost.GuildID,
-					})
-
-					currency.Points += *betHost.EntryFee
-					tx.Save(&currency)
-					totalRefunded += *betHost.EntryFee
-
-					// DM Info
-					info := getUserInfo(entrant.UserID)
-					info.IsEntrant = true
-					info.EntryWinnings = *betHost.EntryFee
-				}
-			}
-
-			// Refund prize pool to organizer
-			if betHost.PrizePool != nil && *betHost.PrizePool > 0 {
-				var currency models.Currency
-				tx.FirstOrCreate(&currency, models.Currency{
-					UserID:  betHost.OwnerID,
-					GuildID: betHost.GuildID,
-				})
-
-				currency.Points += *betHost.PrizePool
-				tx.Save(&currency)
-				totalRefunded += *betHost.PrizePool
-
-				// DM Info
-				info := getUserInfo(betHost.OwnerID)
-				info.RefundedPrizePool = *betHost.PrizePool
-			}
-
-			// Update bet host status
-			betHost.Status = string(models.BetStatusCancelled)
-			betHost.Winners = ""
-			tx.Save(&betHost)
-
-			cName := currencyCmd.GetCurrencyName(c, betHost.GuildID)
-			resultMessage = i18n.TranslateText(locale, "command.bet.message.cancelled", map[string]any{
-				"currency_name": cName,
-				"amount":        totalRefunded,
-			})
-		} else {
-			// Normal win: distribute to winners
-			// Calculate total pool
-			totalPool := int64(0)
-			for _, bet := range allBets {
-				totalPool += bet.Amount
-
-				// DM Info: Initialize for all bettors (even losers)
-				info := getUserInfo(bet.UserID)
-				info.BetAmount = bet.Amount
-				info.BetOptionText = optionMap[bet.OptionID]
-			}
-
-			// Get winners' bets
-			winnersBets := make([]models.Bet, 0)
-			for _, bet := range allBets {
-				if slices.Contains(winnerIDs, bet.OptionID) {
-					winnersBets = append(winnersBets, bet)
-				}
-			}
-
-			winnersTotal := int64(0)
-			for _, bet := range winnersBets {
-				winnersTotal += bet.Amount
-			}
-
-			// Distribute winnings proportionally
-			if winnersTotal > 0 {
-				// Total pool includes bet pool and organizer's prize pool
-				totalDistributablePool := totalPool
-				if betHost.PrizePool != nil && *betHost.PrizePool > 0 {
-					totalDistributablePool += *betHost.PrizePool
-				}
-
-				for _, bet := range winnersBets {
-					// Calculate proportional share
-					share := (bet.Amount * totalDistributablePool) / winnersTotal
-
-					var currency models.Currency
-					tx.FirstOrCreate(&currency, models.Currency{
-						UserID:  bet.UserID,
-						GuildID: betHost.GuildID,
-					})
-
-					currency.Points += share
-					tx.Save(&currency)
-
-					// DM Info
-					info := getUserInfo(bet.UserID)
-					info.Winnings = share
-					info.IsWinner = true
-				}
-			} else if betHost.PrizePool != nil && *betHost.PrizePool > 0 && len(winnerIDs) > 0 {
-				// No bets but prize pool exists - distribute prize pool equally to winners
-				sharePerWinner := *betHost.PrizePool / int64(len(winnerIDs))
-				for _, winnerID := range winnerIDs {
-					// Find the entrant for this winner option
-					for _, entrant := range allEntrants {
-						if entrant.OptionID == winnerID {
-							var currency models.Currency
-							tx.FirstOrCreate(&currency, models.Currency{
-								UserID:  entrant.UserID,
-								GuildID: betHost.GuildID,
-							})
-
-							currency.Points += sharePerWinner
-							tx.Save(&currency)
-
-							// DM Info
-							info := getUserInfo(entrant.UserID)
-							info.IsEntrant = true
-							info.EntryWinnings += sharePerWinner
-							break
-						}
-					}
-				}
-			}
-
-			// Initialize entrant info for DM
-			for _, entrant := range allEntrants {
-				info := getUserInfo(entrant.UserID)
-				info.IsEntrant = true
-			}
-
-			// Distribute entry fee pool to winning entrants (for race mode)
-			if entryFeePool > 0 && len(winnerIDs) > 0 {
-				// Find winning entrants
-				winningEntrants := make([]models.BetEntrant, 0)
-				for _, entrant := range allEntrants {
-					if slices.Contains(winnerIDs, entrant.OptionID) {
-						winningEntrants = append(winningEntrants, entrant)
-					}
-				}
-
-				// Distribute entry fee pool equally among winning entrants
-				if len(winningEntrants) > 0 {
-					sharePerWinner := entryFeePool / int64(len(winningEntrants))
-					for _, entrant := range winningEntrants {
-						var currency models.Currency
-						tx.FirstOrCreate(&currency, models.Currency{
-							UserID:  entrant.UserID,
-							GuildID: betHost.GuildID,
-						})
-
-						currency.Points += sharePerWinner
-						tx.Save(&currency)
-
-						// DM Info
-						info := getUserInfo(entrant.UserID)
-						info.EntryWinnings += sharePerWinner
-						info.IsEntryWinner = true
-					}
-				}
-			}
-
-			// Update bet host status
-			betHost.Status = string(models.BetStatusFinished)
-			betHost.SetWinners(winnerIDs)
-			tx.Save(&betHost)
-
-			// Get winner option names
-			var winnerOptions []models.BetOption
-			tx.Where("id IN ?", winnerIDs).Find(&winnerOptions)
-			winnerNames = make([]string, len(winnerOptions))
-			for i, opt := range winnerOptions {
-				winnerNames[i] = opt.OptionText
-			}
-
-			// Build result message with entry fee pool and prize pool info if applicable
-			prizePoolAmount := int64(0)
-			if betHost.PrizePool != nil {
-				prizePoolAmount = *betHost.PrizePool
-			}
-
-			cName := currencyCmd.GetCurrencyName(c, betHost.GuildID)
-			if entryFeePool > 0 || prizePoolAmount > 0 {
-				resultMessage = i18n.TranslateText(locale, "command.bet.message.result_with_pools", map[string]any{
-					"currency_name": cName,
-					"winners":       strings.Join(winnerNames, ", "),
-					"total_pool":    totalPool,
-					"entry_pool":    entryFeePool,
-					"prize_pool":    prizePoolAmount,
-				})
-			} else {
-				resultMessage = i18n.TranslateText(locale, "command.bet.message.result", map[string]any{
-					"currency_name": cName,
-					"winners":       strings.Join(winnerNames, ", "),
-					"total_pool":    totalPool,
-				})
-			}
-		}
-
-		layoutComponents, err := createBetLayout(c, &betHost, options, tx, locale)
-		if err != nil {
-			return err
-		}
-
-		// Update message with ComponentV2
-		if _, err := event.Client().Rest.UpdateMessage(betHost.ChannelID, betHost.MessageID, discordutil.NewMessageBuilder().
-			SetIsComponentsV2(true).
-			SetComponents(layoutComponents...).
-			BuildUpdate()); err != nil {
-			slog.Error("failed to update bet message", "error", err, "channelID", betHost.ChannelID, "messageID", betHost.MessageID, "hostID", hostID)
-		}
-
-		if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
-			SetContent(resultMessage)); err != nil {
-			return err
-		}
-		dmInfos = userInfos
-		return nil
-	}); err != nil {
+	locale := event.Locale()
+	sessionID, err := parseUUIDCustomIDPart(event.Data.CustomID(), 2)
+	if err != nil {
 		return errors.NewError(err)
 	}
 
-	if dmInfos != nil {
-		var guildID snowflake.ID
-		if event.GuildID() != nil {
-			guildID = *event.GuildID()
+	svc := NewService(c.GormDB())
+	view, err := svc.GetSessionView(sessionID)
+	if err != nil {
+		if stderrors.Is(err, ErrSessionNotFound) {
+			return respondEphemeralError(event, i18n.TranslateText(locale, "command.bet.error.session_not_found"))
 		}
-		cName := currencyCmd.GetCurrencyName(c, guildID)
-		go sendDMNotifications(c.GormDB(), event.Client(), hostTitle, isCancelled, winnerNames, dmInfos, savedLocale, isRaceMode, cName)
+		return errors.NewError(err)
+	}
+	if view.Session.Status != models.BetStatusVoting {
+		return respondEphemeralError(event, i18n.TranslateText(locale, "command.bet.error.voting_closed"))
+	}
+	if len(view.Options) == 0 {
+		return respondEphemeralError(event, i18n.TranslateText(locale, "command.bet.error.option_not_found"))
 	}
 
+	cName := currencyCmd.GetCurrencyName(c, view.Session.GuildID)
+	existing, err := svc.GetUserWager(sessionID, event.User().ID)
+	if err != nil {
+		return errors.NewError(err)
+	}
+
+	var statusLines []string
+	defaultAmount := "100"
+	if existing != nil {
+		defaultAmount = strconv.FormatInt(existing.Amount, 10)
+		statusLines = append(statusLines, i18n.TranslateText(locale, "command.bet.message.already_voted_status", map[string]any{
+			"currency_name": cName,
+			"option":        existing.Option.Label,
+			"amount":        existing.Amount,
+		}))
+	}
+	statusLines = append(statusLines, i18n.TranslateText(locale, "command.bet.message.current_stats", map[string]any{
+		"currency_name": cName,
+		"votes":         view.TotalWagers,
+		"total_amount":  view.TotalBetPool,
+	}))
+
+	selectOptions := make([]discord.StringSelectMenuOption, 0, len(view.Options))
+	for _, item := range view.Options {
+		opt := discord.StringSelectMenuOption{
+			Label: truncateRunes(item.Option.Label, 100),
+			Value: item.Option.ID.String(),
+		}
+		if existing != nil && existing.OptionID == item.Option.ID {
+			opt.Default = true
+		}
+		selectOptions = append(selectOptions, opt)
+	}
+
+	if err := event.Modal(discordutil.NewModalCreateBuilder().
+		SetCustomID(fmt.Sprintf("bet:wager:%s", sessionID)).
+		SetTitle(truncateRunes(i18n.TranslateText(locale, "command.bet.modal.vote.title"), 45)).
+		SetComponents(
+			discord.NewTextDisplay(strings.Join(statusLines, "\n")),
+			discord.NewLabel(i18n.TranslateText(locale, "command.bet.modal.vote.input.option.label"),
+				discord.StringSelectMenuComponent{
+					CustomID:    "option",
+					Placeholder: i18n.TranslateText(locale, "command.bet.modal.vote.input.option.placeholder"),
+					Options:     selectOptions,
+					MinValues:   new(1),
+					MaxValues:   1,
+				}),
+			discord.NewLabel(i18n.TranslateText(locale, "command.bet.modal.vote.input.amount.label"),
+				discord.TextInputComponent{
+					CustomID:    "amount",
+					Style:       discord.TextInputStyleShort,
+					Placeholder: i18n.TranslateText(locale, "command.bet.modal.vote.input.amount.placeholder"),
+					Required:    true,
+					MinLength:   new(1),
+					MaxLength:   12,
+					Value:       defaultAmount,
+				}),
+		).
+		Build()); err != nil {
+		return errors.NewError(err)
+	}
 	return nil
 }
 
 func handleCloseVoteButton(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
-	locale := event.Locale()
-	parts := strings.Split(event.Data.CustomID(), ":")
-	if len(parts) < 3 {
-		return errors.NewError(fmt.Errorf("invalid custom ID"))
+	if event.GuildID() == nil {
+		return errors.NewError(fmt.Errorf("this command can only be used in a guild"))
 	}
-
-	hostID, err := uuid.Parse(parts[2])
-	if err != nil {
-		return errors.NewError(err)
-	}
-
-	if err := c.GormDB().Transaction(func(tx *gorm.DB) error {
-		var betHost models.BetHost
-		if err := tx.First(&betHost, "id = ?", hostID).Error; err != nil {
-			return err
-		}
-
-		// Check if user is owner
-		if !betHost.IsOwner(event.User().ID) {
-			if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.error.only_organizer_close")).
-				SetFlags(discord.MessageFlagEphemeral)); err != nil {
-				return err
-			}
-			return nil
-		}
-
-		// Update status to closed
-		betHost.Status = string(models.BetStatusClosed)
-		if err := tx.Save(&betHost).Error; err != nil {
-			return err
-		}
-		// Update bet message
-		if err := updateBetMessage(c, tx, event.Client(), hostID, locale); err != nil {
-			return err
-		}
-
-		if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
-			SetContent(i18n.TranslateText(locale, "command.bet.message.closed")).
-			SetFlags(discord.MessageFlagEphemeral)); err != nil {
-			return err
-		}
-		return nil
-	}); err != nil {
-		return errors.NewError(err)
-	}
-	return nil
-}
-
-// handleRaceConfig handles race mode configuration
-func handleRaceConfig(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
-	// Defer the response to acknowledge the interaction
 	if err := event.DeferCreateMessage(true); err != nil {
 		return errors.NewError(err)
 	}
 
 	locale := event.Locale()
-	parts := strings.Split(event.Data.CustomID, ":")
-	if len(parts) < 3 {
-		return errors.NewError(fmt.Errorf("invalid custom ID"))
-	}
-
-	// Parse allow_vote_change
-	allowVoteChange, err := strconv.ParseBool(parts[2])
+	cName := currencyCmd.GetCurrencyName(c, *event.GuildID())
+	sessionID, err := parseUUIDCustomIDPart(event.Data.CustomID(), 2)
 	if err != nil {
 		return errors.NewError(err)
 	}
 
-	title := event.Data.Text("title")
-
-	// Parse prize pool (optional)
-	prizePoolStr, ok := event.Data.OptText("prize_pool")
-	var prizePool *int64
-	if ok && strings.TrimSpace(prizePoolStr) != "" {
-		pool, err := strconv.ParseInt(prizePoolStr, 10, 64)
-		if err != nil || pool < 0 {
-			if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.error.invalid_prize_pool")).
-				SetFlags(discord.MessageFlagEphemeral)); err != nil {
-				return errors.NewError(err)
-			}
-			return nil
-		}
-		if pool > 0 {
-			prizePool = &pool
-		}
+	svc := NewService(c.GormDB())
+	session, err := svc.GetSession(sessionID)
+	if err != nil {
+		return respondDeferredDomainError(event, locale, cName, err)
+	}
+	if !canManageSession(c, event.Client(), *event.GuildID(), event.Member(), session) {
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.only_organizer_or_admin"))
 	}
 
-	// Parse entry fee (optional)
-	entryFeeStr, ok := event.Data.OptText("entry_fee")
-	var entryFee *int64
-	if ok && strings.TrimSpace(entryFeeStr) != "" {
-		fee, err := strconv.ParseInt(entryFeeStr, 10, 64)
-		if err != nil || fee < 0 {
-			if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.error.invalid_entry_fee")).
-				SetFlags(discord.MessageFlagEphemeral)); err != nil {
-				return errors.NewError(err)
-			}
-			return nil
-		}
-		if fee > 0 {
-			entryFee = &fee
-		}
+	view, err := svc.CloseVoting(sessionID)
+	if err != nil {
+		return respondDeferredDomainError(event, locale, cName, err)
 	}
 
-	// Parse entry deadline (optional)
-	entryDeadlineStr, ok := event.Data.OptText("entry_deadline")
-	var entryDeadline *time.Time
-	if ok && strings.TrimSpace(entryDeadlineStr) != "" {
-		mins, err := strconv.Atoi(entryDeadlineStr)
-		if err != nil {
-			if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.error.invalid_entry_deadline")).
-				SetFlags(discord.MessageFlagEphemeral)); err != nil {
-				return errors.NewError(err)
-			}
-			return nil
-		}
-		entryDeadline = new(time.Now().Add(time.Duration(mins) * time.Minute))
+	if err := updatePanelMessage(event.Client(), view, cName, sessionLocale(view.Session.Locale)); err != nil {
+		slog.Error("failed to update bet panel on close vote", "sessionID", sessionID, "error", err)
 	}
 
-	// Parse vote deadline (optional)
-	voteDeadlineStr, ok := event.Data.OptText("vote_deadline")
-	var voteDeadline *time.Time
-	if ok && strings.TrimSpace(voteDeadlineStr) != "" {
-		mins, err := strconv.Atoi(voteDeadlineStr)
-		if err != nil || mins <= 0 {
-			if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.error.invalid_vote_deadline")).
-				SetFlags(discord.MessageFlagEphemeral)); err != nil {
-				return errors.NewError(err)
-			}
-			return nil
-		}
-		vd := time.Now().Add(time.Duration(mins) * time.Minute)
-		if entryDeadline != nil && !vd.After(*entryDeadline) {
-			if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.error.invalid_vote_deadline")).
-				SetFlags(discord.MessageFlagEphemeral)); err != nil {
-				return errors.NewError(err)
-			}
-			return nil
-		}
-		voteDeadline = &vd
-	}
+	return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.message.closed"))
+}
 
+func handleDecideButton(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
 	if event.GuildID() == nil {
 		return errors.NewError(fmt.Errorf("this command can only be used in a guild"))
 	}
-
-	// Check and deduct prize pool from organizer's points
-	if prizePool != nil && *prizePool > 0 {
-		var currency models.Currency
-		if err := c.GormDB().FirstOrCreate(&currency, models.Currency{
-			UserID:  event.User().ID,
-			GuildID: *event.GuildID(),
-		}).Error; err != nil {
-			return errors.NewError(err)
-		}
-
-		if currency.Points < *prizePool {
-			cName := currencyCmd.GetCurrencyName(c, *event.GuildID())
-			if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.error.insufficient_prize_pool", map[string]any{
-					"currency_name": cName,
-					"pool":          *prizePool,
-					"points":        currency.Points,
-				})).
-				SetFlags(discord.MessageFlagEphemeral)); err != nil {
-				return errors.NewError(err)
-			}
-			return nil
-		}
-
-		// Deduct prize pool from organizer
-		currency.Points -= *prizePool
-		if err := c.GormDB().Save(&currency).Error; err != nil {
-			return errors.NewError(err)
-		}
-	}
-
-	// Create bet host for race mode
-	betHost := &models.BetHost{
-		ID:                  uuid.New(),
-		GuildID:             *event.GuildID(),
-		ChannelID:           event.Channel().ID(),
-		Title:               title,
-		Mode:                string(models.BetVoteTypeRace),
-		Status:              string(models.BetStatusEntry), // Start with entry phase
-		OwnerID:             event.User().ID,
-		AllowVoteDestChange: allowVoteChange,
-		EntryFee:            entryFee,
-		PrizePool:           prizePool,
-		EntryDeadline:       entryDeadline,
-		VoteDeadline:        voteDeadline,
-		Locale:              string(locale),
-	}
-
-	// Save to database
-	if err := c.GormDB().Create(betHost).Error; err != nil {
-		slog.Error("failed to create bet host", "error", err)
-		return errors.NewError(err)
-	}
-
-	// Create layout components (no options yet for race mode)
-	layoutComponents, err := createBetLayout(c, betHost, []models.BetOption{}, c.GormDB(), locale)
+	locale := event.Locale()
+	sessionID, err := parseUUIDCustomIDPart(event.Data.CustomID(), 2)
 	if err != nil {
-		slog.Error("failed to create bet layout", "error", err)
 		return errors.NewError(err)
 	}
 
-	// Respond with the bet message using MessageBuilder with ComponentV2
-	msg, err := event.Client().Rest.CreateMessage(event.Channel().ID(), discordutil.NewMessageBuilder().
-		SetIsComponentsV2(true).
-		SetComponents(layoutComponents...).
-		BuildCreate())
+	svc := NewService(c.GormDB())
+	view, err := svc.GetSessionView(sessionID)
 	if err != nil {
-		slog.Error("failed to send bet message", "error", err)
+		if stderrors.Is(err, ErrSessionNotFound) {
+			return respondEphemeralError(event, i18n.TranslateText(locale, "command.bet.error.session_not_found"))
+		}
 		return errors.NewError(err)
 	}
-
-	// Update message ID
-	betHost.MessageID = msg.ID
-	if err := c.GormDB().Save(betHost).Error; err != nil {
-		slog.Error("failed to update bet message ID", "error", err)
+	if !canManageSession(c, event.Client(), *event.GuildID(), event.Member(), &view.Session) {
+		return respondEphemeralError(event, i18n.TranslateText(locale, "command.bet.error.only_organizer_or_admin"))
+	}
+	if view.Session.Status != models.BetStatusClosed {
+		return respondEphemeralError(event, i18n.TranslateText(locale, "command.bet.error.invalid_transition"))
 	}
 
-	if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
-		SetContent(i18n.TranslateText(locale, "command.bet.message.race_created")).
-		SetFlags(discord.MessageFlagEphemeral)); err != nil {
+	// Only real options (max 25) appear here; cancellation is handled by the dedicated Cancel button / /bet cancel.
+	selectOptions := make([]discord.StringSelectMenuOption, 0, len(view.Options))
+	for _, item := range view.Options {
+		selectOptions = append(selectOptions, discord.StringSelectMenuOption{
+			Label: truncateRunes(item.Option.Label, 100),
+			Value: item.Option.ID.String(),
+		})
+	}
+	if len(selectOptions) == 0 {
+		return respondEphemeralError(event, i18n.TranslateText(locale, "command.bet.error.option_not_found"))
+	}
+
+	if err := event.Modal(discordutil.NewModalCreateBuilder().
+		SetCustomID(fmt.Sprintf("bet:decide:%s", sessionID)).
+		SetTitle(i18n.TranslateText(locale, "command.bet.modal.decide.title")).
+		SetComponents(
+			discord.NewLabel(i18n.TranslateText(locale, "command.bet.modal.decide.input.winner.label"),
+				discord.StringSelectMenuComponent{
+					CustomID:    "winner",
+					Placeholder: i18n.TranslateText(locale, "command.bet.modal.decide.input.winner.placeholder"),
+					Options:     selectOptions,
+					MinValues:   new(1),
+					MaxValues:   len(selectOptions),
+				}),
+		).
+		Build()); err != nil {
 		return errors.NewError(err)
 	}
-
 	return nil
 }
 
-// handleEntryButton handles the entry button click for race mode
-func handleEntryButton(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
-	locale := event.Locale()
-	parts := strings.Split(event.Data.CustomID(), ":")
-	if len(parts) < 3 {
-		return errors.NewError(fmt.Errorf("invalid custom ID"))
-	}
-
-	hostID, err := uuid.Parse(parts[2])
-	if err != nil {
-		return errors.NewError(err)
-	}
-
+func handleCancelButton(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
 	if event.GuildID() == nil {
 		return errors.NewError(fmt.Errorf("this command can only be used in a guild"))
 	}
-
-	if err := c.GormDB().Transaction(func(tx *gorm.DB) error {
-		var betHost models.BetHost
-		if err := tx.First(&betHost, "id = ?", hostID).Error; err != nil {
-			return err
-		}
-
-		// Check if entry is open
-		if betHost.Status != string(models.BetStatusEntry) {
-			if err := event.CreateMessage(discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.error.entry_closed")).
-				SetFlags(discord.MessageFlagEphemeral).
-				BuildCreate()); err != nil {
-				return err
-			}
-			return nil
-		}
-
-		// Check if user is already entered
-		var existingEntrant models.BetEntrant
-		result := tx.Where("host_id = ? AND user_id = ?", hostID, event.User().ID).First(&existingEntrant)
-		if result.Error != nil {
-			if !stderrors.Is(result.Error, gorm.ErrRecordNotFound) {
-				return result.Error
-			}
-			// No existing entrant, continue
-		} else {
-			if err := event.CreateMessage(discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.error.already_entered")).
-				SetFlags(discord.MessageFlagEphemeral).
-				BuildCreate()); err != nil {
-				return err
-			}
-			return nil
-		}
-
-		// Check and deduct entry fee if set
-		if betHost.EntryFee != nil && *betHost.EntryFee > 0 {
-			var currency models.Currency
-			if err := tx.FirstOrCreate(&currency, models.Currency{
-				UserID:  event.User().ID,
-				GuildID: *event.GuildID(),
-			}).Error; err != nil {
-				return err
-			}
-
-			cName := currencyCmd.GetCurrencyName(c, *event.GuildID())
-			if currency.Points < *betHost.EntryFee {
-				if err := event.CreateMessage(discordutil.NewMessageBuilder().
-					SetContent(i18n.TranslateText(locale, "command.bet.error.insufficient_entry_fee", map[string]any{
-						"currency_name": cName,
-						"fee":           *betHost.EntryFee,
-						"points":        currency.Points,
-					})).
-					SetFlags(discord.MessageFlagEphemeral).
-					BuildCreate()); err != nil {
-					return err
-				}
-				return nil
-			}
-
-			// Deduct entry fee
-			currency.Points -= *betHost.EntryFee
-			if err := tx.Save(&currency).Error; err != nil {
-				return err
-			}
-		}
-
-		// Create a new option for this entrant
-		optionText := event.User().EffectiveName()
-
-		option := &models.BetOption{
-			ID:         uuid.New(),
-			HostID:     hostID,
-			OptionText: optionText,
-			Index:      0, // Will be updated
-		}
-
-		// Get current max index
-		var maxIndex int
-		if err := tx.Model(&models.BetOption{}).Where("host_id = ?", hostID).Select("COALESCE(MAX(\"index\"), -1)").Scan(&maxIndex).Error; err != nil {
-			return err
-		}
-		option.Index = maxIndex + 1
-
-		if err := tx.Create(option).Error; err != nil {
-			return err
-		}
-
-		// Create entrant record
-		entrant := &models.BetEntrant{
-			ID:       uuid.New(),
-			HostID:   hostID,
-			UserID:   event.User().ID,
-			OptionID: option.ID,
-		}
-
-		if err := tx.Create(entrant).Error; err != nil {
-			return err
-		}
-
-		// Update the bet message
-		if err := updateBetMessage(c, tx, event.Client(), hostID, locale); err != nil {
-			return err
-		}
-
-		// Build response message
-		cName := currencyCmd.GetCurrencyName(c, *event.GuildID())
-		var responseMsg string
-		if betHost.EntryFee != nil && *betHost.EntryFee > 0 {
-			responseMsg = i18n.TranslateText(locale, "command.bet.message.entered_with_fee", map[string]any{
-				"currency_name": cName,
-				"fee":           *betHost.EntryFee,
-			})
-		} else {
-			responseMsg = i18n.TranslateText(locale, "command.bet.message.entered")
-		}
-
-		if err := event.CreateMessage(discordutil.NewMessageBuilder().
-			SetContent(responseMsg).
-			SetFlags(discord.MessageFlagEphemeral).
-			BuildCreate()); err != nil {
-			return err
-		}
-		return nil
-	}); err != nil {
-		return errors.NewError(err)
-	}
-	return nil
-}
-
-// handleStartVoteButton handles the start vote button click for race mode
-func handleStartVoteButton(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
-	locale := event.Locale()
-	parts := strings.Split(event.Data.CustomID(), ":")
-	if len(parts) < 3 {
-		return errors.NewError(fmt.Errorf("invalid custom ID"))
-	}
-
-	hostID, err := uuid.Parse(parts[2])
-	if err != nil {
-		return errors.NewError(err)
-	}
-
-	if err := c.GormDB().Transaction(func(tx *gorm.DB) error {
-		var betHost models.BetHost
-		if err := tx.First(&betHost, "id = ?", hostID).Error; err != nil {
-			return err
-		}
-
-		// Check if user is owner
-		if !betHost.IsOwner(event.User().ID) {
-			if err := event.CreateMessage(discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.error.only_organizer_start_vote")).
-				SetFlags(discord.MessageFlagEphemeral).
-				BuildCreate()); err != nil {
-				return err
-			}
-			return nil
-		}
-
-		// Check if still in entry phase
-		if betHost.Status != string(models.BetStatusEntry) {
-			if err := event.CreateMessage(discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.error.not_in_entry_phase")).
-				SetFlags(discord.MessageFlagEphemeral).
-				BuildCreate()); err != nil {
-				return err
-			}
-			return nil
-		}
-
-		// Check if there are at least 2 entrants
-		var entrantCount int64
-		if err := tx.Model(&models.BetEntrant{}).Where("host_id = ?", hostID).Count(&entrantCount).Error; err != nil {
-			return err
-		}
-		if entrantCount < 2 {
-			if err := event.CreateMessage(discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.error.min_entrants")).
-				SetComponents(discord.NewActionRow(
-					discord.NewDangerButton(
-						i18n.TranslateText(locale, "command.bet.button.cancel"),
-						fmt.Sprintf("bet:cancel_entry_btn:%s", hostID),
-					),
-				)).
-				SetFlags(discord.MessageFlagEphemeral).
-				BuildCreate()); err != nil {
-				return err
-			}
-			return nil
-		}
-
-		// Update status to voting
-		betHost.Status = string(models.BetStatusVoting)
-		if err := tx.Save(&betHost).Error; err != nil {
-			return err
-		}
-
-		// Update the bet message
-		if err := updateBetMessage(c, tx, event.Client(), hostID, locale); err != nil {
-			return err
-		}
-
-		if err := event.CreateMessage(discordutil.NewMessageBuilder().
-			SetContent(i18n.TranslateText(locale, "command.bet.message.vote_started")).
-			SetFlags(discord.MessageFlagEphemeral).
-			BuildCreate()); err != nil {
-			return err
-		}
-		return nil
-	}); err != nil {
-		return errors.NewError(err)
-	}
-	return nil
-}
-
-// handleBattleRoyaleConfig handles battle royale mode configuration
-func handleBattleRoyaleConfig(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
-	// Defer the response to acknowledge the interaction
 	if err := event.DeferCreateMessage(true); err != nil {
 		return errors.NewError(err)
 	}
 
 	locale := event.Locale()
-
-	title := event.Data.Text("title")
-
-	// Parse entry fee (required for battle royale)
-	entryFeeStr := event.Data.Text("entry_fee")
-	var entryFee int64
-	fee, err := strconv.ParseInt(entryFeeStr, 10, 64)
-	if err != nil || fee <= 0 {
-		if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
-			SetContent(i18n.TranslateText(locale, "command.bet.error.invalid_entry_fee_required")).
-			SetFlags(discord.MessageFlagEphemeral)); err != nil {
-			return errors.NewError(err)
-		}
-		return nil
-	}
-	entryFee = fee
-
-	// Parse prize pool (optional)
-	prizePoolStr, ok := event.Data.OptText("prize_pool")
-	var prizePool *int64
-	if ok && strings.TrimSpace(prizePoolStr) != "" {
-		pool, err := strconv.ParseInt(prizePoolStr, 10, 64)
-		if err != nil || pool < 0 {
-			if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.error.invalid_prize_pool")).
-				SetFlags(discord.MessageFlagEphemeral)); err != nil {
-				return errors.NewError(err)
-			}
-			return nil
-		}
-		if pool > 0 {
-			prizePool = &pool
-		}
-	}
-
-	// Parse entry deadline (optional)
-	entryDeadlineStr, ok := event.Data.OptText("entry_deadline")
-	var entryDeadline *time.Time
-	if ok && strings.TrimSpace(entryDeadlineStr) != "" {
-		mins, err := strconv.Atoi(entryDeadlineStr)
-		if err != nil {
-			if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.error.invalid_entry_deadline")).
-				SetFlags(discord.MessageFlagEphemeral)); err != nil {
-				return errors.NewError(err)
-			}
-			return nil
-		}
-		entryDeadline = new(time.Now().Add(time.Duration(mins) * time.Minute))
-	}
-
-	if event.GuildID() == nil {
-		return errors.NewError(fmt.Errorf("this command can only be used in a guild"))
-	}
-
-	// Check and deduct prize pool from organizer's points
-	if prizePool != nil && *prizePool > 0 {
-		var currency models.Currency
-		if err := c.GormDB().FirstOrCreate(&currency, models.Currency{
-			UserID:  event.User().ID,
-			GuildID: *event.GuildID(),
-		}).Error; err != nil {
-			return errors.NewError(err)
-		}
-
-		if currency.Points < *prizePool {
-			cName := currencyCmd.GetCurrencyName(c, *event.GuildID())
-			if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.error.insufficient_prize_pool", map[string]any{
-					"currency_name": cName,
-					"pool":          *prizePool,
-					"points":        currency.Points,
-				})).
-				SetFlags(discord.MessageFlagEphemeral)); err != nil {
-				return errors.NewError(err)
-			}
-			return nil
-		}
-
-		// Deduct prize pool from organizer
-		currency.Points -= *prizePool
-		if err := c.GormDB().Save(&currency).Error; err != nil {
-			return errors.NewError(err)
-		}
-	}
-
-	// Create bet host for battle royale mode
-	betHost := &models.BetHost{
-		ID:                  uuid.New(),
-		GuildID:             *event.GuildID(),
-		ChannelID:           event.Channel().ID(),
-		Title:               title,
-		Mode:                string(models.BetVoteTypeBattleRoyale),
-		Status:              string(models.BetStatusEntry), // Start with entry phase
-		OwnerID:             event.User().ID,
-		AllowVoteDestChange: false, // Not applicable for battle royale
-		EntryFee:            &entryFee,
-		PrizePool:           prizePool,
-		EntryDeadline:       entryDeadline,
-		VoteDeadline:        nil, // No voting in battle royale
-		Locale:              string(locale),
-	}
-
-	// Save to database
-	if err := c.GormDB().Create(betHost).Error; err != nil {
-		slog.Error("failed to create bet host", "error", err)
-		return errors.NewError(err)
-	}
-
-	// Create layout components (no options yet for battle royale mode)
-	layoutComponents, err := createBetLayout(c, betHost, []models.BetOption{}, c.GormDB(), locale)
+	cName := currencyCmd.GetCurrencyName(c, *event.GuildID())
+	sessionID, err := parseUUIDCustomIDPart(event.Data.CustomID(), 2)
 	if err != nil {
-		slog.Error("failed to create bet layout", "error", err)
 		return errors.NewError(err)
 	}
 
-	// Respond with the bet message using MessageBuilder with ComponentV2
-	msg, err := event.Client().Rest.CreateMessage(event.Channel().ID(), discordutil.NewMessageBuilder().
+	svc := NewService(c.GormDB())
+	session, err := svc.GetSession(sessionID)
+	if err != nil {
+		return respondDeferredDomainError(event, locale, cName, err)
+	}
+	if !canManageSession(c, event.Client(), *event.GuildID(), event.Member(), session) {
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.only_organizer_or_admin"))
+	}
+
+	view, settlement, err := svc.CancelSession(sessionID)
+	if err != nil {
+		return respondDeferredDomainError(event, locale, cName, err)
+	}
+
+	if err := updatePanelMessage(event.Client(), view, cName, sessionLocale(view.Session.Locale)); err != nil {
+		slog.Error("failed to update bet panel on cancel button", "sessionID", sessionID, "error", err)
+	}
+	go sendSettlementDMs(c.GormDB(), event.Client(), view.Session, settlement, cName)
+
+	return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.message.cancelled", map[string]any{
+		"currency_name": cName,
+		"amount":        settlement.TotalCreditOut,
+	}))
+}
+
+// --- Shared Helpers ---
+
+// canManageSession returns true if the user is the session organizer, has ManageGuild/Administrator,
+// or holds the custom `bet.admin` permission.
+func canManageSession(c *components.Components, client *bot.Client, guildID snowflake.ID, member *discord.ResolvedMember, session *models.BetSession) bool {
+	if member == nil {
+		return false
+	}
+	if session.IsOwner(member.User.ID) {
+		return true
+	}
+	if member.Permissions.Has(discord.PermissionAdministrator) || member.Permissions.Has(discord.PermissionManageGuild) {
+		return true
+	}
+	g, err := c.GuildCreateID(c.Ctx(), guildID)
+	if err != nil {
+		slog.Error("failed to load guild for bet admin permission check", "guildID", guildID, "error", err)
+		return false
+	}
+	return generic.PermissionCheck(c.Ctx(), c, g, client, *member, guildID, []generic.Permission{
+		generic.PermissionString("bet.admin"),
+	})
+}
+
+// postPanelOrCompensate posts the session panel to Discord; if posting fails, it compensates by cancelling
+// the session so any deducted prize pool is immediately refunded.
+func postPanelOrCompensate(svc *Service, client *bot.Client, view *SessionView, currencyName string, locale discord.Locale) error {
+	layout := buildSessionLayout(view, currencyName, locale)
+	msg, err := client.Rest.CreateMessage(view.Session.ChannelID, discordutil.NewMessageBuilder().
 		SetIsComponentsV2(true).
-		SetComponents(layoutComponents...).
+		SetComponents(layout...).
 		BuildCreate())
 	if err != nil {
-		slog.Error("failed to send bet message", "error", err)
-		return errors.NewError(err)
+		if _, _, cancelErr := svc.CancelSession(view.Session.ID); cancelErr != nil {
+			slog.Error("failed to compensate bet session after panel post failure", "sessionID", view.Session.ID, "error", cancelErr)
+		}
+		return err
 	}
-
-	// Update message ID
-	betHost.MessageID = msg.ID
-	if err := c.GormDB().Save(betHost).Error; err != nil {
-		slog.Error("failed to update bet message ID", "error", err)
+	if err := svc.SetMessageID(view.Session.ID, msg.ID); err != nil {
+		slog.Error("failed to save bet message ID", "sessionID", view.Session.ID, "messageID", msg.ID, "error", err)
 	}
+	return nil
+}
 
+func updatePanelMessage(client *bot.Client, view *SessionView, currencyName string, locale discord.Locale) error {
+	if client == nil || client.Rest == nil || view.Session.MessageID == 0 {
+		return nil
+	}
+	layout := buildSessionLayout(view, currencyName, locale)
+	_, err := client.Rest.UpdateMessage(view.Session.ChannelID, view.Session.MessageID, discordutil.NewMessageBuilder().
+		SetIsComponentsV2(true).
+		SetComponents(layout...).
+		BuildUpdate())
+	return err
+}
+
+func parseBoolCustomIDPart(customID string, idx int) (bool, error) {
+	parts := strings.Split(customID, ":")
+	if len(parts) <= idx {
+		return false, fmt.Errorf("invalid custom ID: %s", customID)
+	}
+	return strconv.ParseBool(parts[idx])
+}
+
+func parseUUIDCustomIDPart(customID string, idx int) (uuid.UUID, error) {
+	parts := strings.Split(customID, ":")
+	if len(parts) <= idx {
+		return uuid.Nil, fmt.Errorf("invalid custom ID: %s", customID)
+	}
+	return uuid.Parse(parts[idx])
+}
+
+func parseOptionalNonNegativeInt64(data discord.ModalSubmitInteractionData, field string) (int64, error) {
+	raw, ok := data.OptText(field)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return 0, nil
+	}
+	val, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || val < 0 {
+		return 0, ErrInvalidAmount
+	}
+	return val, nil
+}
+
+func parseOptionalDeadlineMinutes(data discord.ModalSubmitInteractionData, field string) (*time.Time, error) {
+	raw, ok := data.OptText(field)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	mins, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || mins <= 0 {
+		return nil, ErrInvalidDeadline
+	}
+	t := time.Now().Add(time.Duration(mins) * time.Minute)
+	return &t, nil
+}
+
+func respondEphemeralError(event any, content string) errors.Error {
 	if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
-		SetContent(i18n.TranslateText(locale, "command.bet.message.battle_royale_created")).
+		SetContent(content).
 		SetFlags(discord.MessageFlagEphemeral)); err != nil {
 		return errors.NewError(err)
 	}
-
 	return nil
 }
 
-// handleBattleRoyaleEntryButton handles the entry button click for battle royale mode
-func handleBattleRoyaleEntryButton(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
-	locale := event.Locale()
-	parts := strings.Split(event.Data.CustomID(), ":")
-	if len(parts) < 3 {
-		return errors.NewError(fmt.Errorf("invalid custom ID"))
-	}
-
-	hostID, err := uuid.Parse(parts[2])
-	if err != nil {
-		return errors.NewError(err)
-	}
-
-	if event.GuildID() == nil {
-		return errors.NewError(fmt.Errorf("this command can only be used in a guild"))
-	}
-
-	if err := c.GormDB().Transaction(func(tx *gorm.DB) error {
-		var betHost models.BetHost
-		if err := tx.First(&betHost, "id = ?", hostID).Error; err != nil {
-			return err
-		}
-
-		// Check if entry is open
-		if betHost.Status != string(models.BetStatusEntry) {
-			if err := event.CreateMessage(discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.error.entry_closed")).
-				SetFlags(discord.MessageFlagEphemeral).
-				BuildCreate()); err != nil {
-				return err
-			}
-			return nil
-		}
-
-		// Check if user is already entered
-		var existingEntrant models.BetEntrant
-		result := tx.Where("host_id = ? AND user_id = ?", hostID, event.User().ID).First(&existingEntrant)
-		if result.Error != nil {
-			if !stderrors.Is(result.Error, gorm.ErrRecordNotFound) {
-				return result.Error
-			}
-			// No existing entrant, continue
-		} else {
-			if err := event.CreateMessage(discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.error.already_entered_br")).
-				SetFlags(discord.MessageFlagEphemeral).
-				BuildCreate()); err != nil {
-				return err
-			}
-			return nil
-		}
-
-		// Check and deduct entry fee (required for battle royale)
-		if betHost.EntryFee == nil || *betHost.EntryFee <= 0 {
-			return fmt.Errorf("battle royale must have entry fee")
-		}
-
-		var currency models.Currency
-		if err := tx.FirstOrCreate(&currency, models.Currency{
-			UserID:  event.User().ID,
-			GuildID: *event.GuildID(),
-		}).Error; err != nil {
-			return err
-		}
-
-		cName := currencyCmd.GetCurrencyName(c, *event.GuildID())
-		if currency.Points < *betHost.EntryFee {
-			if err := event.CreateMessage(discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.error.insufficient_entry_fee", map[string]any{
-					"currency_name": cName,
-					"fee":           *betHost.EntryFee,
-					"points":        currency.Points,
-				})).
-				SetFlags(discord.MessageFlagEphemeral).
-				BuildCreate()); err != nil {
-				return err
-			}
-			return nil
-		}
-
-		// Deduct entry fee
-		currency.Points -= *betHost.EntryFee
-		if err := tx.Save(&currency).Error; err != nil {
-			return err
-		}
-
-		// Create a new option for this entrant
-		optionText := event.User().EffectiveName()
-
-		option := &models.BetOption{
-			ID:         uuid.New(),
-			HostID:     hostID,
-			OptionText: optionText,
-			Index:      0, // Will be updated
-		}
-
-		// Get current max index
-		var maxIndex int
-		if err := tx.Model(&models.BetOption{}).Where("host_id = ?", hostID).Select("COALESCE(MAX(\"index\"), -1)").Scan(&maxIndex).Error; err != nil {
-			return err
-		}
-		option.Index = maxIndex + 1
-
-		if err := tx.Create(option).Error; err != nil {
-			return err
-		}
-
-		// Create entrant record
-		entrant := &models.BetEntrant{
-			ID:       uuid.New(),
-			HostID:   hostID,
-			UserID:   event.User().ID,
-			OptionID: option.ID,
-		}
-
-		if err := tx.Create(entrant).Error; err != nil {
-			return err
-		}
-
-		// Update the bet message
-		if err := updateBetMessage(c, tx, event.Client(), hostID, locale); err != nil {
-			return err
-		}
-
-		responseMsg := i18n.TranslateText(locale, "command.bet.message.entered_br", map[string]any{
-			"currency_name": cName,
-			"fee":           *betHost.EntryFee,
-		})
-
-		if err := event.CreateMessage(discordutil.NewMessageBuilder().
-			SetContent(responseMsg).
-			SetFlags(discord.MessageFlagEphemeral).
-			BuildCreate()); err != nil {
-			return err
-		}
-		return nil
-	}); err != nil {
-		return errors.NewError(err)
-	}
-	return nil
+func respondDeferredText(event any, content string) errors.Error {
+	return respondEphemeralError(event, content)
 }
 
-// handleBattleRoyaleCloseEntryButton handles the close entry button click for battle royale mode
-func handleBattleRoyaleCloseEntryButton(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
-	locale := event.Locale()
-	parts := strings.Split(event.Data.CustomID(), ":")
-	if len(parts) < 3 {
-		return errors.NewError(fmt.Errorf("invalid custom ID"))
+func respondDeferredDomainError(event any, locale discord.Locale, currencyName string, err error) errors.Error {
+	var balErr *InsufficientBalanceError
+	if stderrors.As(err, &balErr) {
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.insufficient_balance", map[string]any{
+			"currency_name": currencyName,
+			"required":      balErr.Required,
+			"available":     balErr.Available,
+		}))
 	}
 
-	hostID, err := uuid.Parse(parts[2])
-	if err != nil {
+	switch {
+	case stderrors.Is(err, ErrSessionNotFound):
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.session_not_found"))
+	case stderrors.Is(err, ErrOptionNotFound):
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.option_not_found"))
+	case stderrors.Is(err, ErrInvalidTitle):
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.invalid_title"))
+	case stderrors.Is(err, ErrInvalidOptionCount):
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.invalid_option_count"))
+	case stderrors.Is(err, ErrOptionTooLong):
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.option_too_long"))
+	case stderrors.Is(err, ErrDuplicateOption):
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.duplicate_option"))
+	case stderrors.Is(err, ErrDeadlineOrder):
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.invalid_vote_deadline"))
+	case stderrors.Is(err, ErrEntryClosed):
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.entry_closed"))
+	case stderrors.Is(err, ErrAlreadyEntered):
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.already_entered"))
+	case stderrors.Is(err, ErrMaxEntrantsReached):
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.max_entrants"))
+	case stderrors.Is(err, ErrMinEntrantsRequired):
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.min_entrants"))
+	case stderrors.Is(err, ErrVotingClosed):
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.voting_closed"))
+	case stderrors.Is(err, ErrNoChange):
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.message.no_change"))
+	case stderrors.Is(err, ErrCannotDecreaseWager):
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.cannot_decrease"))
+	case stderrors.Is(err, ErrCannotChangeOption):
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.cannot_change_dest"))
+	case stderrors.Is(err, ErrNoWinnersSelected), stderrors.Is(err, ErrInvalidWinner):
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.no_winners_selected"))
+	case stderrors.Is(err, ErrInvalidTransition), stderrors.Is(err, ErrSessionTerminal):
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.invalid_transition"))
+	default:
 		return errors.NewError(err)
-	}
-
-	if err := c.GormDB().Transaction(func(tx *gorm.DB) error {
-		var betHost models.BetHost
-		if err := tx.First(&betHost, "id = ?", hostID).Error; err != nil {
-			return err
-		}
-
-		// Check if user is owner
-		if !betHost.IsOwner(event.User().ID) {
-			if err := event.CreateMessage(discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.error.only_organizer_close_entry")).
-				SetFlags(discord.MessageFlagEphemeral).
-				BuildCreate()); err != nil {
-				return err
-			}
-			return nil
-		}
-
-		// Check if still in entry phase
-		if betHost.Status != string(models.BetStatusEntry) {
-			if err := event.CreateMessage(discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.error.not_in_entry_phase")).
-				SetFlags(discord.MessageFlagEphemeral).
-				BuildCreate()); err != nil {
-				return err
-			}
-			return nil
-		}
-
-		// Check if there are at least 2 entrants
-		var entrantCount int64
-		if err := tx.Model(&models.BetEntrant{}).Where("host_id = ?", hostID).Count(&entrantCount).Error; err != nil {
-			return err
-		}
-		if entrantCount < 2 {
-			if err := event.CreateMessage(discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.error.min_entrants_br")).
-				SetComponents(discord.NewActionRow(
-					discord.NewDangerButton(
-						i18n.TranslateText(locale, "command.bet.button.cancel"),
-						fmt.Sprintf("bet:cancel_entry_btn:%s", hostID),
-					),
-				)).
-				SetFlags(discord.MessageFlagEphemeral).
-				BuildCreate()); err != nil {
-				return err
-			}
-			return nil
-		}
-
-		// Update status to closed (ready for result decision)
-		betHost.Status = string(models.BetStatusClosed)
-		if err := tx.Save(&betHost).Error; err != nil {
-			return err
-		}
-
-		// Update the bet message
-		if err := updateBetMessage(c, tx, event.Client(), hostID, locale); err != nil {
-			return err
-		}
-
-		if err := event.CreateMessage(discordutil.NewMessageBuilder().
-			SetContent(i18n.TranslateText(locale, "command.bet.message.entry_closed_br")).
-			SetFlags(discord.MessageFlagEphemeral).
-			BuildCreate()); err != nil {
-			return err
-		}
-		return nil
-	}); err != nil {
-		return errors.NewError(err)
-	}
-	return nil
-}
-
-// handleCancelEntryButton handles the cancel button click during entry phase
-func handleCancelEntryButton(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
-	locale := event.Locale()
-	parts := strings.Split(event.Data.CustomID(), ":")
-	if len(parts) < 3 {
-		return errors.NewError(fmt.Errorf("invalid custom ID"))
-	}
-
-	hostID, err := uuid.Parse(parts[2])
-	if err != nil {
-		return errors.NewError(err)
-	}
-
-	if event.GuildID() == nil {
-		return errors.NewError(fmt.Errorf("this command can only be used in a guild"))
-	}
-
-	if err := c.GormDB().Transaction(func(tx *gorm.DB) error {
-		var betHost models.BetHost
-		if err := tx.First(&betHost, "id = ?", hostID).Error; err != nil {
-			return err
-		}
-
-		// Check if user is owner
-		if !betHost.IsOwner(event.User().ID) {
-			if err := event.CreateMessage(discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.error.only_organizer_cancel")).
-				SetFlags(discord.MessageFlagEphemeral).
-				BuildCreate()); err != nil {
-				return err
-			}
-			return nil
-		}
-
-		// Check if still in entry phase
-		if betHost.Status != string(models.BetStatusEntry) {
-			if err := event.CreateMessage(discordutil.NewMessageBuilder().
-				SetContent(i18n.TranslateText(locale, "command.bet.error.cannot_cancel_after_entry")).
-				SetFlags(discord.MessageFlagEphemeral).
-				BuildCreate()); err != nil {
-				return err
-			}
-			return nil
-		}
-
-		// Refund entry fees to all entrants
-		var totalRefunded int64 = 0
-		if betHost.EntryFee != nil && *betHost.EntryFee > 0 {
-			var entrants []models.BetEntrant
-			tx.Where("host_id = ?", hostID).Find(&entrants)
-
-			for _, entrant := range entrants {
-				var currency models.Currency
-				tx.FirstOrCreate(&currency, models.Currency{
-					UserID:  entrant.UserID,
-					GuildID: betHost.GuildID,
-				})
-
-				currency.Points += *betHost.EntryFee
-				tx.Save(&currency)
-				totalRefunded += *betHost.EntryFee
-			}
-		}
-
-		// Refund prize pool to organizer
-		if betHost.PrizePool != nil && *betHost.PrizePool > 0 {
-			var currency models.Currency
-			tx.FirstOrCreate(&currency, models.Currency{
-				UserID:  betHost.OwnerID,
-				GuildID: betHost.GuildID,
-			})
-
-			currency.Points += *betHost.PrizePool
-			tx.Save(&currency)
-			totalRefunded += *betHost.PrizePool
-		}
-
-		// Update status to cancelled
-		betHost.Status = string(models.BetStatusCancelled)
-		if err := tx.Save(&betHost).Error; err != nil {
-			return err
-		}
-
-		// Update the bet message
-		if err := updateBetMessage(c, tx, event.Client(), hostID, locale); err != nil {
-			return err
-		}
-
-		cName := currencyCmd.GetCurrencyName(c, *event.GuildID())
-		if err := event.CreateMessage(discordutil.NewMessageBuilder().
-			SetContent(i18n.TranslateText(locale, "command.bet.message.cancelled", map[string]any{
-				"currency_name": cName,
-				"amount":        totalRefunded,
-			})).
-			SetFlags(discord.MessageFlagEphemeral).
-			BuildCreate()); err != nil {
-			return err
-		}
-		return nil
-	}); err != nil {
-		return errors.NewError(err)
-	}
-	return nil
-}
-
-type userDMInfo struct {
-	UserID            snowflake.ID
-	BetOptionText     string
-	BetAmount         int64
-	Winnings          int64
-	IsWinner          bool
-	IsEntrant         bool
-	EntryWinnings     int64
-	IsEntryWinner     bool
-	RefundedPrizePool int64
-}
-
-func sendDMNotifications(
-	db *gorm.DB,
-	client *bot.Client,
-	title string,
-	isCancelled bool,
-	winnerNames []string,
-	dmInfos map[snowflake.ID]*userDMInfo,
-	locale discord.Locale,
-	isRaceMode bool,
-	currencyName string,
-) {
-	if client == nil || client.Rest == nil {
-		return
-	}
-
-	var resultText string
-	if isCancelled {
-		resultText = i18n.TranslateText(locale, "command.bet.status.cancelled")
-	} else {
-		resultText = strings.Join(winnerNames, ", ")
-	}
-
-	for _, info := range dmInfos {
-		var user models.User
-		if err := db.First(&user, "id = ?", info.UserID).Error; err != nil {
-			user = models.User{
-				ID:        info.UserID,
-				DMEnabled: true,
-			}
-		}
-
-		var detailsBuilder strings.Builder
-
-		// ベット情報の構築
-		if info.BetAmount > 0 {
-			if isCancelled {
-				detailsBuilder.WriteString(i18n.TranslateText(locale, "command.bet.dm.body.cancel", map[string]any{
-					"option":        info.BetOptionText,
-					"amount":        info.BetAmount,
-					"currency_name": currencyName,
-				}))
-			} else if info.IsWinner {
-				detailsBuilder.WriteString(i18n.TranslateText(locale, "command.bet.dm.body.win", map[string]any{
-					"option":        info.BetOptionText,
-					"amount":        info.BetAmount,
-					"winnings":      info.Winnings,
-					"currency_name": currencyName,
-				}))
-			} else {
-				detailsBuilder.WriteString(i18n.TranslateText(locale, "command.bet.dm.body.lose", map[string]any{
-					"option":        info.BetOptionText,
-					"amount":        info.BetAmount,
-					"currency_name": currencyName,
-				}))
-			}
-		}
-
-		// レースモードのエントラント情報の構築
-		if isRaceMode && info.IsEntrant {
-			if detailsBuilder.Len() > 0 {
-				detailsBuilder.WriteString("\n")
-			}
-			if isCancelled {
-				detailsBuilder.WriteString(i18n.TranslateText(locale, "command.bet.dm.body.entrant.cancel", map[string]any{
-					"amount":        info.EntryWinnings,
-					"currency_name": currencyName,
-				}))
-			} else if info.IsEntryWinner || info.EntryWinnings > 0 {
-				detailsBuilder.WriteString(i18n.TranslateText(locale, "command.bet.dm.body.entrant.win", map[string]any{
-					"winnings":      info.EntryWinnings,
-					"currency_name": currencyName,
-				}))
-			} else {
-				detailsBuilder.WriteString(i18n.TranslateText(locale, "command.bet.dm.body.entrant.lose", map[string]any{
-					"currency_name": currencyName,
-				}))
-			}
-		}
-
-		// 主催者賞金プール返金情報の構築
-		if info.RefundedPrizePool > 0 {
-			if detailsBuilder.Len() > 0 {
-				detailsBuilder.WriteString("\n")
-			}
-			detailsBuilder.WriteString(i18n.TranslateText(locale, "command.bet.dm.body.organizer.cancel", map[string]any{
-				"amount":        info.RefundedPrizePool,
-				"currency_name": currencyName,
-			}))
-		}
-
-		// 送信テキストの組み立て
-		bodyText := i18n.TranslateText(locale, "command.bet.dm.body", map[string]any{
-			"title":   title,
-			"result":  resultText,
-			"details": detailsBuilder.String(),
-		})
-
-		// EmbedやContainerでリッチに送る
-		builder := discordutil.NewMessageBuilder().
-			SetIsComponentsV2(true).
-			SetComponents(
-				discord.NewContainer(
-					discord.NewTextDisplay(i18n.TranslateText(locale, "command.bet.dm.title")),
-					discord.NewTextDisplay(bodyText),
-				).WithAccentColor(0x3498DB),
-			)
-
-		if _, err := user.SendDM(client, builder.BuildCreate()); err != nil {
-			slog.Error("failed to send DM message", "userID", info.UserID, "error", err)
-		}
 	}
 }

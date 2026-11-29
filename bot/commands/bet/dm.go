@@ -1,0 +1,141 @@
+package bet
+
+import (
+	"log/slog"
+	"strings"
+
+	"github.com/disgoorg/disgo/bot"
+	"github.com/disgoorg/disgo/discord"
+	"gorm.io/gorm"
+
+	"github.com/sabafly/gobot/database/models"
+	"github.com/sabafly/gobot/internal/discordutil"
+	"github.com/sabafly/gobot/internal/i18n"
+)
+
+// sendSettlementDMs asynchronously sends settlement or cancellation result DMs to all involved users.
+// Runs outside any DB transaction; individual DM failures are logged and do not halt remaining notifications.
+func sendSettlementDMs(
+	db *gorm.DB,
+	client *bot.Client,
+	session models.BetSession,
+	res *SettlementResult,
+	currencyName string,
+) {
+	if client == nil || client.Rest == nil || res == nil || len(res.OrderedUserIDs) == 0 {
+		return
+	}
+
+	locale := discord.Locale(session.Locale)
+	if locale == "" {
+		locale = discord.LocaleJapanese
+	}
+
+	var resultText string
+	if res.Cancelled {
+		resultText = i18n.TranslateText(locale, "command.bet.status.cancelled")
+	} else {
+		resultText = strings.Join(res.WinnerLabels, ", ")
+	}
+
+	accentColor := statusColor[models.BetStatusFinished]
+	if res.Cancelled {
+		accentColor = statusColor[models.BetStatusCancelled]
+	}
+
+	for _, uid := range res.OrderedUserIDs {
+		info := res.UserSummaries[uid]
+		if info == nil {
+			continue
+		}
+
+		var lines []string
+		if info.WagerAmount > 0 {
+			switch {
+			case res.Cancelled:
+				lines = append(lines, i18n.TranslateText(locale, "command.bet.dm.body.cancel", map[string]any{
+					"option":        info.WagerOptionLabel,
+					"amount":        info.WagerAmount,
+					"currency_name": currencyName,
+				}))
+			case info.IsWagerWinner:
+				lines = append(lines, i18n.TranslateText(locale, "command.bet.dm.body.win", map[string]any{
+					"option":        info.WagerOptionLabel,
+					"amount":        info.WagerAmount,
+					"winnings":      info.WagerPayout,
+					"currency_name": currencyName,
+				}))
+			default:
+				lines = append(lines, i18n.TranslateText(locale, "command.bet.dm.body.lose", map[string]any{
+					"option":        info.WagerOptionLabel,
+					"amount":        info.WagerAmount,
+					"currency_name": currencyName,
+				}))
+			}
+		}
+
+		if session.Mode == models.BetModeRace && info.IsEntrant {
+			switch {
+			case res.Cancelled:
+				if info.EntryPayout > 0 {
+					lines = append(lines, i18n.TranslateText(locale, "command.bet.dm.body.entrant.cancel", map[string]any{
+						"amount":        info.EntryPayout,
+						"currency_name": currencyName,
+					}))
+				}
+			case info.IsEntryWinner:
+				lines = append(lines, i18n.TranslateText(locale, "command.bet.dm.body.entrant.win", map[string]any{
+					"winnings":      info.EntryPayout,
+					"currency_name": currencyName,
+				}))
+			default:
+				lines = append(lines, i18n.TranslateText(locale, "command.bet.dm.body.entrant.lose", map[string]any{
+					"currency_name": currencyName,
+				}))
+			}
+		}
+
+		if info.RefundedPrizePool > 0 {
+			key := "command.bet.dm.body.organizer.cancel"
+			if !res.Cancelled {
+				key = "command.bet.dm.body.organizer.no_winner_refund"
+			}
+			lines = append(lines, i18n.TranslateText(locale, key, map[string]any{
+				"amount":        info.RefundedPrizePool,
+				"currency_name": currencyName,
+			}))
+		}
+
+		if len(lines) == 0 {
+			continue
+		}
+
+		var user models.User
+		if err := db.First(&user, "id = ?", uid).Error; err != nil {
+			user = models.User{
+				ID:        uid,
+				DMEnabled: true,
+			}
+		}
+
+		bodyText := i18n.TranslateText(locale, "command.bet.dm.body", map[string]any{
+			"title":   session.Title,
+			"result":  resultText,
+			"details": strings.Join(lines, "\n"),
+		})
+
+		msg := discordutil.NewMessageBuilder().
+			SetIsComponentsV2(true).
+			SetComponents(
+				discord.NewContainer(
+					discord.NewTextDisplay(i18n.TranslateText(locale, "command.bet.dm.title")),
+					discord.NewTextDisplay(bodyText),
+				).WithAccentColor(accentColor),
+			).
+			BuildCreate()
+
+		if _, err := user.SendDM(client, msg); err != nil {
+			slog.Error("failed to send bet settlement DM", "userID", uid, "sessionID", session.ID, "error", err)
+		}
+	}
+}

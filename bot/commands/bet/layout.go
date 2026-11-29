@@ -2,13 +2,10 @@ package bet
 
 import (
 	"fmt"
-	"slices"
+	"strings"
 
 	"github.com/disgoorg/disgo/discord"
-	"gorm.io/gorm"
 
-	"github.com/sabafly/gobot/bot/commands/currency"
-	"github.com/sabafly/gobot/bot/components"
 	"github.com/sabafly/gobot/database/models"
 	"github.com/sabafly/gobot/internal/i18n"
 )
@@ -31,297 +28,225 @@ var (
 	}
 )
 
-func statusText(key models.BetStatus, locale discord.Locale) string {
-	return map[models.BetStatus]string{
-		models.BetStatusEntry:     i18n.TranslateText(locale, "command.bet.status.entry"),
-		models.BetStatusVoting:    i18n.TranslateText(locale, "command.bet.status.voting"),
-		models.BetStatusClosed:    i18n.TranslateText(locale, "command.bet.status.closed"),
-		models.BetStatusFinished:  i18n.TranslateText(locale, "command.bet.status.finished"),
-		models.BetStatusCancelled: i18n.TranslateText(locale, "command.bet.status.cancelled"),
-	}[key]
+func statusText(status models.BetStatus, locale discord.Locale) string {
+	switch status {
+	case models.BetStatusEntry:
+		return i18n.TranslateText(locale, "command.bet.status.entry")
+	case models.BetStatusVoting:
+		return i18n.TranslateText(locale, "command.bet.status.voting")
+	case models.BetStatusClosed:
+		return i18n.TranslateText(locale, "command.bet.status.closed")
+	case models.BetStatusFinished:
+		return i18n.TranslateText(locale, "command.bet.status.finished")
+	case models.BetStatusCancelled:
+		return i18n.TranslateText(locale, "command.bet.status.cancelled")
+	default:
+		return string(status)
+	}
 }
 
-func createBetLayout(c *components.Components, host *models.BetHost, options []models.BetOption, db *gorm.DB, locale discord.Locale) ([]discord.LayoutComponent, error) {
-	var layoutComponents []discord.LayoutComponent
-	cName := currency.GetCurrencyName(c, host.GuildID)
+func modeDisplayText(mode models.BetMode, locale discord.Locale) string {
+	switch mode {
+	case models.BetModePoll:
+		return i18n.TranslateText(locale, "command.bet.mode.poll")
+	case models.BetModeRace:
+		return i18n.TranslateText(locale, "command.bet.mode.race")
+	default:
+		return string(mode)
+	}
+}
 
-	// Header
+// buildSessionLayout builds the Discord Components V2 panel purely from a SessionView (no DB queries).
+// Total component count stays constant (<= 10) even with 25 options, safely within Discord's 40-component limit.
+func buildSessionLayout(view *SessionView, currencyName string, locale discord.Locale) []discord.LayoutComponent {
+	s := view.Session
 
-	headerComponent := discord.NewContainer().WithAccentColor(statusColor[models.BetStatus(host.Status)])
-
-	// Title
-	headerComponent = headerComponent.AddComponents(
-		discord.NewTextDisplay(fmt.Sprintf("# %s", host.Title)),
+	// 1. Header Container
+	header := discord.NewContainer().WithAccentColor(statusColor[s.Status])
+	header = header.AddComponents(
+		discord.NewTextDisplay(fmt.Sprintf("# %s", s.Title)),
+		discord.NewTextDisplay(fmt.Sprintf(
+			"%s %s %s\n%s <@%d> | %s %s",
+			i18n.TranslateText(locale, "command.bet.layout.status_label"),
+			statusEmoji[s.Status],
+			statusText(s.Status, locale),
+			i18n.TranslateText(locale, "command.bet.layout.organizer_label"),
+			s.OwnerID,
+			i18n.TranslateText(locale, "command.bet.layout.mode_label"),
+			modeDisplayText(s.Mode, locale),
+		)),
 	)
 
-	// Status
-	emoji := statusEmoji[models.BetStatus(host.Status)]
-	text := statusText(models.BetStatus(host.Status), locale)
-	headerComponent = headerComponent.AddComponents(
-		discord.NewTextDisplay(fmt.Sprintf("%s %s %s", i18n.TranslateText(locale, "command.bet.layout.status_label"), emoji, text)),
-	)
-
-	// Organizer and mode
-	modeText := modeDisplayText(host.Mode, locale)
-	headerComponent = headerComponent.AddComponents(
-		discord.NewTextDisplay(fmt.Sprintf("%s <@%d> | %s %s", i18n.TranslateText(locale, "command.bet.layout.organizer_label"), host.OwnerID, i18n.TranslateText(locale, "command.bet.layout.mode_label"), modeText)),
-	)
-
-	// Entry Fee (for race mode with entry fee)
-	if host.EntryFee != nil && *host.EntryFee > 0 {
-		headerComponent = headerComponent.AddComponents(
-			discord.NewTextDisplayf("%s %d %s", i18n.TranslateText(locale, "command.bet.layout.entry_fee_label"), *host.EntryFee, cName),
+	var metaLines []string
+	if s.Mode == models.BetModeRace && s.EntryFee > 0 {
+		metaLines = append(metaLines, fmt.Sprintf("%s %d %s",
+			i18n.TranslateText(locale, "command.bet.layout.entry_fee_label"), s.EntryFee, currencyName))
+	}
+	if s.PrizePool > 0 {
+		metaLines = append(metaLines, fmt.Sprintf("%s %d %s",
+			i18n.TranslateText(locale, "command.bet.layout.prize_pool_label"), s.PrizePool, currencyName))
+	}
+	if s.AllowVoteChange {
+		metaLines = append(metaLines, i18n.TranslateText(locale, "command.bet.layout.vote_change_allowed"))
+	}
+	if s.Mode == models.BetModeRace && s.EntryDeadline != nil && s.Status == models.BetStatusEntry {
+		ts := s.EntryDeadline.Unix()
+		metaLines = append(metaLines, fmt.Sprintf("%s %s (%s)",
+			i18n.TranslateText(locale, "command.bet.layout.entry_deadline_label"),
+			discord.FormattedTimestampMention(ts, discord.TimestampStyleShortDateShortTime),
+			discord.FormattedTimestampMention(ts, discord.TimestampStyleRelative),
+		))
+	}
+	if s.VoteDeadline != nil && (s.Status == models.BetStatusVoting || (s.Mode == models.BetModeRace && s.Status == models.BetStatusEntry)) {
+		ts := s.VoteDeadline.Unix()
+		metaLines = append(metaLines, fmt.Sprintf("%s %s (%s)",
+			i18n.TranslateText(locale, "command.bet.layout.deadline_label"),
+			discord.FormattedTimestampMention(ts, discord.TimestampStyleShortDateShortTime),
+			discord.FormattedTimestampMention(ts, discord.TimestampStyleRelative),
+		))
+	}
+	if len(metaLines) > 0 {
+		header = header.AddComponents(
+			discord.NewSmallSeparator(),
+			discord.NewTextDisplay(strings.Join(metaLines, "\n")),
 		)
 	}
 
-	// Prize Pool (organizer-contributed)
-	if host.PrizePool != nil && *host.PrizePool > 0 {
-		headerComponent = headerComponent.AddComponents(
-			discord.NewTextDisplayf("%s %d %s", i18n.TranslateText(locale, "command.bet.layout.prize_pool_label"), *host.PrizePool, cName),
-		)
-	}
-
-	// Entry Deadline (for race mode)
-	if (host.Mode == string(models.BetVoteTypeRace) || host.Mode == string(models.BetVoteTypeBattleRoyale)) && host.EntryDeadline != nil && host.Status == string(models.BetStatusEntry) {
-		headerComponent = headerComponent.AddComponents(
-			discord.NewLargeSeparator(),
-			discord.NewTextDisplayf("%s %s (%s)", i18n.TranslateText(locale, "command.bet.layout.entry_deadline_label"), discord.FormattedTimestampMention(host.EntryDeadline.Unix(), discord.TimestampStyleShortDateShortTime), discord.FormattedTimestampMention(host.EntryDeadline.Unix(), discord.TimestampStyleRelative)),
-		)
-	}
-
-	// Vote Deadline
-	if host.VoteDeadline != nil && (host.Status == string(models.BetStatusVoting) || (host.Mode == string(models.BetVoteTypeRace) && host.Status == string(models.BetStatusEntry))) {
-		headerComponent = headerComponent.AddComponents(
-			discord.NewLargeSeparator(),
-			discord.NewTextDisplayf("%s %s (%s)", i18n.TranslateText(locale, "command.bet.layout.deadline_label"), discord.FormattedTimestampMention(host.VoteDeadline.Unix(), discord.TimestampStyleShortDateShortTime), discord.FormattedTimestampMention(host.VoteDeadline.Unix(), discord.TimestampStyleRelative)),
-		)
-	}
-
-	layoutComponents = append(layoutComponents, headerComponent)
-
-	// Options with vote counts (or entrants for race/battle royale mode)
-	optionsComponent := discord.NewContainer().WithAccentColor(0x95A5A6) // Gray
-
-	if (host.Mode == string(models.BetVoteTypeRace) || host.Mode == string(models.BetVoteTypeBattleRoyale)) && host.Status == string(models.BetStatusEntry) {
-		// Race/Battle Royale mode in entry phase - show entrants
-		optionsComponent = optionsComponent.AddComponents(
+	// 2. Options / Entrants Container
+	body := discord.NewContainer().WithAccentColor(0x95A5A6)
+	if s.Mode == models.BetModeRace && s.Status == models.BetStatusEntry {
+		body = body.AddComponents(
 			discord.NewTextDisplay(i18n.TranslateText(locale, "command.bet.layout.entrants_title")),
-			discord.NewLargeSeparator(),
+			discord.NewSmallSeparator(),
 		)
-		if len(options) > 0 {
-			for i, opt := range options {
-				if i > 0 {
-					optionsComponent = optionsComponent.AddComponents(discord.NewSmallSeparator())
-				}
-
-				// Get entrant user info
-				var entrant models.BetEntrant
-				if err := db.Where("option_id = ?", opt.ID).First(&entrant).Error; err != nil {
-					return nil, fmt.Errorf("failed to get entrant: %w", err)
-				}
-
-				optionMarker := fmt.Sprintf("%d.", i+1)
-				text := discord.NewTextDisplay(fmt.Sprintf("%s <@%d>", optionMarker, entrant.UserID))
-				optionsComponent = optionsComponent.AddComponents(text)
-			}
-			optionsComponent = optionsComponent.AddComponents(
-				discord.NewLargeSeparator(),
-				discord.NewTextDisplay(i18n.TranslateText(locale, "command.bet.layout.total_entrants_label")+" "+
-					fmt.Sprintf("%d", len(options))),
-			)
-			// Show entry fee pool if applicable
-			if host.EntryFee != nil && *host.EntryFee > 0 {
-				entryPool := *host.EntryFee * int64(len(options))
-				optionsComponent = optionsComponent.AddComponents(
-					discord.NewTextDisplay(i18n.TranslateText(locale, "command.bet.layout.entry_pool_label") + " " +
-						fmt.Sprintf("%dpt", entryPool)),
-				)
-			}
-		} else {
-			optionsComponent = optionsComponent.AddComponents(
+		if len(view.Options) == 0 {
+			body = body.AddComponents(
 				discord.NewTextDisplay(i18n.TranslateText(locale, "command.bet.layout.no_entrants")),
 			)
-		}
-	} else if host.Mode == string(models.BetVoteTypeBattleRoyale) && (host.Status == string(models.BetStatusClosed) || host.Status == string(models.BetStatusFinished) || host.Status == string(models.BetStatusCancelled)) {
-		// Battle Royale mode after entry phase - show entrants with winners
-		optionsComponent = optionsComponent.AddComponents(
-			discord.NewTextDisplay(i18n.TranslateText(locale, "command.bet.layout.entrants_title")),
-			discord.NewLargeSeparator(),
-		)
-		if len(options) > 0 {
-			for i, opt := range options {
-				if i > 0 {
-					optionsComponent = optionsComponent.AddComponents(discord.NewSmallSeparator())
-				}
-
-				// Get entrant user info
-				var entrant models.BetEntrant
-				if err := db.Where("option_id = ?", opt.ID).First(&entrant).Error; err != nil {
-					return nil, fmt.Errorf("failed to get entrant: %w", err)
-				}
-
-				optionMarker := fmt.Sprintf("%d.", i+1)
-				winners := host.GetWinners()
-				if slices.Contains(winners, opt.ID) {
-					optionMarker = "🏆"
-				}
-
-				text := discord.NewTextDisplay(fmt.Sprintf("%s <@%d>", optionMarker, entrant.UserID))
-				optionsComponent = optionsComponent.AddComponents(text)
-			}
-			optionsComponent = optionsComponent.AddComponents(
-				discord.NewLargeSeparator(),
-				discord.NewTextDisplay(i18n.TranslateText(locale, "command.bet.layout.total_entrants_label")+" "+
-					fmt.Sprintf("%d", len(options))),
-			)
-			// Show entry fee pool
-			if host.EntryFee != nil && *host.EntryFee > 0 {
-				entryPool := *host.EntryFee * int64(len(options))
-				optionsComponent = optionsComponent.AddComponents(
-					discord.NewTextDisplay(i18n.TranslateText(locale, "command.bet.layout.entry_pool_label") + " " +
-						fmt.Sprintf("%dpt", entryPool)),
-				)
-			}
 		} else {
-			optionsComponent = optionsComponent.AddComponents(
-				discord.NewTextDisplay(i18n.TranslateText(locale, "command.bet.layout.no_entrants")),
+			var lines []string
+			for i, item := range view.Options {
+				lines = append(lines, fmt.Sprintf("%d. %s", i+1, formatOptionDisplay(s.Mode, item.Option)))
+			}
+			body = body.AddComponents(discord.NewTextDisplay(strings.Join(lines, "\n")))
+			summaryLines := []string{
+				fmt.Sprintf("%s %d / %d",
+					i18n.TranslateText(locale, "command.bet.layout.total_entrants_label"),
+					view.EntrantCount, models.MaxBetOptions),
+			}
+			if view.EntryFeePool > 0 {
+				summaryLines = append(summaryLines, fmt.Sprintf("%s %d %s",
+					i18n.TranslateText(locale, "command.bet.layout.entry_pool_label"),
+					view.EntryFeePool, currencyName))
+			}
+			body = body.AddComponents(
+				discord.NewSmallSeparator(),
+				discord.NewTextDisplay(strings.Join(summaryLines, "\n")),
 			)
 		}
 	} else {
-		// Normal poll mode or race mode in voting phase - show options with vote counts
-		optionsComponent = optionsComponent.AddComponents(
+		body = body.AddComponents(
 			discord.NewTextDisplay(i18n.TranslateText(locale, "command.bet.layout.options_title")),
-			discord.NewLargeSeparator(),
+			discord.NewSmallSeparator(),
 		)
-		if len(options) > 0 {
-			totalVotes := int64(0)
-			totalAmount := int64(0)
-
-			for i, opt := range options {
-				if i > 0 {
-					optionsComponent = optionsComponent.AddComponents(discord.NewSmallSeparator())
-				}
-
-				var voteCount int64
-				var amount int64
-				if err := db.Model(&models.Bet{}).Where("option_id = ?", opt.ID).Count(&voteCount).Error; err != nil {
-					return nil, fmt.Errorf("failed to count votes: %w", err)
-				}
-				if err := db.Model(&models.Bet{}).Where("option_id = ?", opt.ID).Select("COALESCE(SUM(amount), 0)").Scan(&amount).Error; err != nil {
-					return nil, fmt.Errorf("failed to sum amounts: %w", err)
-				}
-
-				totalVotes += voteCount
-				totalAmount += amount
-
-				optionMarker := fmt.Sprintf("%d.", i+1)
-				winners := host.GetWinners()
-				if slices.Contains(winners, opt.ID) {
-					optionMarker = "🏆"
-				}
-
-				// For race mode, show user mention instead of option text
-				var displayText string
-				if host.Mode == string(models.BetVoteTypeRace) {
-					var entrant models.BetEntrant
-					if err := db.Where("option_id = ?", opt.ID).First(&entrant).Error; err != nil {
-						return nil, fmt.Errorf("failed to get entrant for race mode: %w", err)
-					}
-					displayText = fmt.Sprintf("<@%d>", entrant.UserID)
-				} else {
-					displayText = opt.OptionText
-				}
-
-				text := discord.NewTextDisplay(fmt.Sprintf("%s %s - ", optionMarker, displayText) +
-					i18n.TranslateText(locale, "command.bet.layout.option_votes", map[string]any{
-						"currency_name": cName,
-						"votes":         voteCount,
-						"points":        amount,
-					}))
-				if host.Status == string(models.BetStatusVoting) {
-					optionsComponent = optionsComponent.AddComponents(discord.NewSection(text).
-						WithAccessory(discord.NewSecondaryButton(
-							i18n.TranslateText(locale, "command.bet.button.vote", map[string]any{
-								"option": opt.OptionText,
-							}),
-							fmt.Sprintf("bet:vote_btn:%s:%s", host.ID, opt.ID),
-						)),
-					)
-				} else {
-					optionsComponent = optionsComponent.AddComponents(text)
-				}
-			}
-			optionsComponent = optionsComponent.AddComponents(
-				discord.NewLargeSeparator(),
-				discord.NewTextDisplay(i18n.TranslateText(locale, "command.bet.layout.total_label")+" "+
-					i18n.TranslateText(locale, "command.bet.layout.votes_points", map[string]any{
-						"currency_name": cName,
-						"votes":         totalVotes,
-						"points":        totalAmount,
-					})),
-			)
-		} else {
-			optionsComponent = optionsComponent.AddComponents(
+		if len(view.Options) == 0 {
+			body = body.AddComponents(
 				discord.NewTextDisplay(i18n.TranslateText(locale, "command.bet.layout.no_options")),
 			)
+		} else {
+			var lines []string
+			for i, item := range view.Options {
+				marker := fmt.Sprintf("%d.", i+1)
+				if item.Option.IsWinner {
+					marker = "🏆"
+				}
+				display := formatOptionDisplay(s.Mode, item.Option)
+				stat := i18n.TranslateText(locale, "command.bet.layout.option_votes", map[string]any{
+					"currency_name": currencyName,
+					"votes":         item.WagerCount,
+					"points":        item.TotalAmount,
+				})
+				lines = append(lines, fmt.Sprintf("%s %s — %s", marker, display, stat))
+			}
+			body = body.AddComponents(discord.NewTextDisplay(strings.Join(lines, "\n")))
+
+			summaryLines := []string{
+				i18n.TranslateText(locale, "command.bet.layout.total_label") + " " +
+					i18n.TranslateText(locale, "command.bet.layout.votes_points", map[string]any{
+						"currency_name": currencyName,
+						"votes":         view.TotalWagers,
+						"points":        view.TotalBetPool,
+					}),
+			}
+			if view.EntryFeePool > 0 {
+				summaryLines = append(summaryLines, fmt.Sprintf("%s %d %s",
+					i18n.TranslateText(locale, "command.bet.layout.entry_pool_label"),
+					view.EntryFeePool, currencyName))
+			}
+			body = body.AddComponents(
+				discord.NewSmallSeparator(),
+				discord.NewTextDisplay(strings.Join(summaryLines, "\n")),
+			)
 		}
 	}
-	layoutComponents = append(layoutComponents, optionsComponent)
 
+	components := []discord.LayoutComponent{header, body}
+
+	// 3. Action Buttons (independent Cancel button avoids SelectMenu 25-option overflow)
 	actionRow := discord.NewActionRow()
-	switch models.BetStatus(host.Status) {
+	switch s.Status {
 	case models.BetStatusEntry:
-		// Add buttons if entry is active (for race mode)
-		if host.Mode == string(models.BetVoteTypeRace) {
-			actionRow = actionRow.AddComponents(discord.NewPrimaryButton(
+		actionRow = actionRow.AddComponents(
+			discord.NewPrimaryButton(
 				i18n.TranslateText(locale, "command.bet.button.entry"),
-				fmt.Sprintf("bet:entry_btn:%s", host.ID),
-			))
-			actionRow = actionRow.AddComponents(discord.NewSuccessButton(
+				fmt.Sprintf("bet:entry_btn:%s", s.ID),
+			),
+			discord.NewSuccessButton(
 				i18n.TranslateText(locale, "command.bet.button.start_vote"),
-				fmt.Sprintf("bet:start_vote_btn:%s", host.ID),
-			))
-		}
-		// Add buttons if entry is active (for battle royale mode)
-		if host.Mode == string(models.BetVoteTypeBattleRoyale) {
-			actionRow = actionRow.AddComponents(discord.NewPrimaryButton(
-				i18n.TranslateText(locale, "command.bet.button.entry_br"),
-				fmt.Sprintf("bet:br_entry_btn:%s", host.ID),
-			))
-			actionRow = actionRow.AddComponents(discord.NewSuccessButton(
-				i18n.TranslateText(locale, "command.bet.button.close_entry"),
-				fmt.Sprintf("bet:br_close_entry_btn:%s", host.ID),
-			))
-		}
+				fmt.Sprintf("bet:start_vote_btn:%s", s.ID),
+			),
+			discord.NewDangerButton(
+				i18n.TranslateText(locale, "command.bet.button.cancel"),
+				fmt.Sprintf("bet:cancel_btn:%s", s.ID),
+			),
+		)
 	case models.BetStatusVoting:
-		// Add buttons if voting is active
-		actionRow = actionRow.AddComponents(discord.NewDangerButton(
-			i18n.TranslateText(locale, "command.bet.button.close_vote"),
-			fmt.Sprintf("bet:close_vote_btn:%s", host.ID),
-		))
+		actionRow = actionRow.AddComponents(
+			discord.NewPrimaryButton(
+				i18n.TranslateText(locale, "command.bet.button.vote"),
+				fmt.Sprintf("bet:wager_btn:%s", s.ID),
+			),
+			discord.NewSecondaryButton(
+				i18n.TranslateText(locale, "command.bet.button.close_vote"),
+				fmt.Sprintf("bet:close_vote_btn:%s", s.ID),
+			),
+			discord.NewDangerButton(
+				i18n.TranslateText(locale, "command.bet.button.cancel"),
+				fmt.Sprintf("bet:cancel_btn:%s", s.ID),
+			),
+		)
 	case models.BetStatusClosed:
-		// Add buttons if voting is active
-		actionRow = actionRow.AddComponents(discord.NewSuccessButton(
-			i18n.TranslateText(locale, "command.bet.button.decide_result"),
-			fmt.Sprintf("bet:decide_btn:%s", host.ID),
-		))
+		actionRow = actionRow.AddComponents(
+			discord.NewSuccessButton(
+				i18n.TranslateText(locale, "command.bet.button.decide_result"),
+				fmt.Sprintf("bet:decide_btn:%s", s.ID),
+			),
+			discord.NewDangerButton(
+				i18n.TranslateText(locale, "command.bet.button.cancel"),
+				fmt.Sprintf("bet:cancel_btn:%s", s.ID),
+			),
+		)
 	}
 	if len(actionRow.Components) > 0 {
-		layoutComponents = append(layoutComponents, actionRow)
+		components = append(components, actionRow)
 	}
 
-	return layoutComponents, nil
+	return components
 }
 
-func modeDisplayText(mode string, locale discord.Locale) string {
-	switch mode {
-	case string(models.BetVoteTypeGuess):
-		return i18n.TranslateText(locale, "command.bet.vote_type.guess")
-	case string(models.BetVoteTypeRace):
-		return i18n.TranslateText(locale, "command.bet.vote_type.race")
-	case string(models.BetVoteTypeBattleRoyale):
-		return i18n.TranslateText(locale, "command.bet.vote_type.battle_royale")
-	default:
-		return mode
+func formatOptionDisplay(mode models.BetMode, opt models.BetSessionOption) string {
+	if mode == models.BetModeRace && opt.EntrantUserID != nil {
+		return fmt.Sprintf("<@%d>", *opt.EntrantUserID)
 	}
+	return opt.Label
 }
