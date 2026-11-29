@@ -320,8 +320,8 @@ func TestApp_RealServer_OAuthLogin_RBAC_CursorAndLogout(t *testing.T) {
 	// super_admin sees 5 built-in panels + 1 plugin (6 total); viewer without PermBBSRead sees 4 panels.
 	bbsPlugin := &stubPanel{id: "custom_plugin", title: "Plugin", perm: admin.PermBBSAdmin}
 	app.RegisterPanel(bbsPlugin)
-	if len(app.visiblePanels) != 6 {
-		t.Fatalf("expected 6 visible panels for super_admin, got %d", len(app.visiblePanels))
+	if len(app.visiblePanels) != 7 {
+		t.Fatalf("expected 7 visible panels for super_admin, got %d", len(app.visiblePanels))
 	}
 
 	savedPrincipal := app.principal

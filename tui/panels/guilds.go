@@ -40,6 +40,10 @@ const (
 	guildsSearchPrompt     = "Search: "
 	guildModalLocaleTag    = "guild.locale"
 	guildModalToggleBBSTag = "guild.bbs"
+	guildModalEditTag      = "guild.edit"
+	guildModalLeaveTag     = "guild.leave"
+	guildModalDeleteTag    = "guild.delete"
+	guildModalPruneExecTag = "guild.prune.exec"
 )
 
 type guildsLoadedMsg struct {
@@ -55,6 +59,21 @@ type guildDetailLoadedMsg struct {
 
 type guildUpdatedMsg struct {
 	Resp admin.GuildDetailResponse
+	Err  error
+}
+
+type guildLeftMsg struct {
+	GuildID string
+	Err     error
+}
+
+type guildDeletedMsg struct {
+	GuildID string
+	Err     error
+}
+
+type guildPruneResultMsg struct {
+	Resp admin.GuildPruneResponse
 	Err  error
 }
 
@@ -75,6 +94,7 @@ type GuildsPanel struct {
 	mutating         bool
 	errMsg           string
 
+	formModal    ui.FormModal
 	selectModal  ui.SelectModal
 	confirmModal ui.ConfirmModal
 	width        int
@@ -98,10 +118,13 @@ func (p *GuildsPanel) RequiredPermission() admin.Permission { return admin.PermG
 func (p *GuildsPanel) Close()                               {}
 
 func (p *GuildsPanel) CapturingInput() bool {
-	return p.searching || p.selectModal.Active || p.confirmModal.Active
+	return p.searching || p.formModal.Active || p.selectModal.Active || p.confirmModal.Active
 }
 
 func (p *GuildsPanel) Cursor() *tea.Cursor {
+	if p.formModal.Active {
+		return p.formModal.Cursor(p.width, p.height, p.theme)
+	}
 	if !p.searching || p.selectModal.Active || p.confirmModal.Active || !p.searchInput.Focused() {
 		return nil
 	}
@@ -124,8 +147,12 @@ func (p *GuildsPanel) ShortHelp(ctx ui.PanelContext) []key.Binding {
 	}
 	if ctx.HasPerm(admin.PermGuildsWrite) {
 		bindings = append(bindings,
+			key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "edit")),
 			key.NewBinding(key.WithKeys("l"), key.WithHelp("l", "locale")),
-			key.NewBinding(key.WithKeys("b"), key.WithHelp("b", "toggle bbs")),
+			key.NewBinding(key.WithKeys("b"), key.WithHelp("b", "bbs")),
+			key.NewBinding(key.WithKeys("X"), key.WithHelp("X", "leave")),
+			key.NewBinding(key.WithKeys("D"), key.WithHelp("D", "delete")),
+			key.NewBinding(key.WithKeys("P"), key.WithHelp("P", "prune")),
 		)
 	}
 	return bindings
@@ -137,6 +164,33 @@ func (p *GuildsPanel) Init(ctx ui.PanelContext) tea.Cmd {
 }
 
 func (p *GuildsPanel) Update(msg tea.Msg, ctx ui.PanelContext) (ui.Panel, tea.Cmd) {
+	if p.formModal.Active {
+		submitted, canceled, tag, vals, payload, cmd := p.formModal.Update(msg)
+		if canceled {
+			return p, cmd
+		}
+		if submitted && tag == guildModalEditTag {
+			gid, _ := payload.(string)
+			loc := strings.TrimSpace(vals["locale_override"])
+			if loc == "auto" {
+				loc = ""
+			}
+			bbsOn := vals["bbs_enabled"] == "true"
+			bumpOn := vals["bump_enabled"] == "true"
+			upOn := vals["up_enabled"] == "true"
+			lvlOff := vals["leveling_disabled"] == "true"
+			p.mutating = true
+			return p, p.updateGuildCmd(ctx.Client, gid, admin.UpdateGuildRequest{
+				LocaleOverride:   &loc,
+				BBSEnabled:       &bbsOn,
+				BumpEnabled:      &bumpOn,
+				UpEnabled:        &upOn,
+				LevelingDisabled: &lvlOff,
+			})
+		}
+		return p, cmd
+	}
+
 	if p.selectModal.Active {
 		opt, canceled, tag, payload := p.selectModal.Update(msg)
 		if canceled {
@@ -156,11 +210,27 @@ func (p *GuildsPanel) Update(msg tea.Msg, ctx ui.PanelContext) (ui.Panel, tea.Cm
 		if canceled {
 			return p, nil
 		}
-		if confirmed && tag == guildModalToggleBBSTag {
-			if g, ok := payload.(admin.GuildSummary); ok {
-				next := !g.BBSEnabled
+		if confirmed {
+			switch tag {
+			case guildModalToggleBBSTag:
+				if g, ok := payload.(admin.GuildSummary); ok {
+					next := !g.BBSEnabled
+					p.mutating = true
+					return p, p.updateGuildCmd(ctx.Client, g.ID, admin.UpdateGuildRequest{BBSEnabled: &next})
+				}
+			case guildModalLeaveTag:
+				if g, ok := payload.(admin.GuildSummary); ok {
+					p.mutating = true
+					return p, p.leaveGuildCmd(ctx.Client, g.ID)
+				}
+			case guildModalDeleteTag:
+				if g, ok := payload.(admin.GuildSummary); ok {
+					p.mutating = true
+					return p, p.deleteGuildCmd(ctx.Client, g.ID)
+				}
+			case guildModalPruneExecTag:
 				p.mutating = true
-				return p, p.updateGuildCmd(ctx.Client, g.ID, admin.UpdateGuildRequest{BBSEnabled: &next})
+				return p, p.pruneGuildsCmd(ctx.Client, false)
 			}
 		}
 		return p, nil
@@ -243,6 +313,72 @@ func (p *GuildsPanel) Update(msg tea.Msg, ctx ui.PanelContext) (ui.Panel, tea.Cm
 		}
 		p.rebuildDetail()
 		return p, ui.ShowToastCmd(ui.ToastSuccess, fmt.Sprintf("Updated guild %s", resp.Guild.Name))
+
+	case guildLeftMsg:
+		p.mutating = false
+		if m.Err != nil {
+			if adminclient.IsUnauthorized(m.Err) {
+				return p, func() tea.Msg { return ui.UnauthorizedMsg{Err: m.Err} }
+			}
+			return p, ui.ShowToastCmd(ui.ToastError, "Leave failed: "+m.Err.Error())
+		}
+		p.loadingList = true
+		return p, tea.Batch(
+			p.fetchGuildsCmd(ctx.Client, p.appliedQuery),
+			ui.ShowToastCmd(ui.ToastSuccess, fmt.Sprintf("Left guild %s", m.GuildID)),
+		)
+
+	case guildDeletedMsg:
+		p.mutating = false
+		if m.Err != nil {
+			if adminclient.IsUnauthorized(m.Err) {
+				return p, func() tea.Msg { return ui.UnauthorizedMsg{Err: m.Err} }
+			}
+			return p, ui.ShowToastCmd(ui.ToastError, "Delete failed: "+m.Err.Error())
+		}
+		p.loadingList = true
+		return p, tea.Batch(
+			p.fetchGuildsCmd(ctx.Client, p.appliedQuery),
+			ui.ShowToastCmd(ui.ToastSuccess, fmt.Sprintf("Deleted guild %s from DB", m.GuildID)),
+		)
+
+	case guildPruneResultMsg:
+		p.mutating = false
+		if m.Err != nil {
+			if adminclient.IsUnauthorized(m.Err) {
+				return p, func() tea.Msg { return ui.UnauthorizedMsg{Err: m.Err} }
+			}
+			return p, ui.ShowToastCmd(ui.ToastError, "Guild prune failed: "+m.Err.Error())
+		}
+		if m.Resp.DryRun {
+			if m.Resp.MatchedCount == 0 {
+				return p, ui.ShowToastCmd(ui.ToastInfo, "No unjoined DB guilds to prune.")
+			}
+			var sb strings.Builder
+			fmt.Fprintf(&sb, "Unjoined DB guilds to delete: %d\n\nPreview (up to 10):\n", m.Resp.MatchedCount)
+			limit := min(len(m.Resp.Candidates), 10)
+			for i := 0; i < limit; i++ {
+				c := m.Resp.Candidates[i]
+				fmt.Fprintf(&sb, "- %s (%s)\n", c.Name, c.ID)
+			}
+			if m.Resp.MatchedCount > limit {
+				fmt.Fprintf(&sb, "... and %d more", m.Resp.MatchedCount-limit)
+			}
+			p.confirmModal.Open(
+				guildModalPruneExecTag,
+				"Confirm Guild Prune",
+				sb.String(),
+				fmt.Sprintf("Prune %d Guilds", m.Resp.MatchedCount),
+				true,
+				nil,
+			)
+			return p, nil
+		}
+		p.loadingList = true
+		return p, tea.Batch(
+			p.fetchGuildsCmd(ctx.Client, p.appliedQuery),
+			ui.ShowToastCmd(ui.ToastSuccess, fmt.Sprintf("Pruned %d unjoined guilds", m.Resp.DeletedCount)),
+		)
 
 	case tea.KeyPressMsg:
 		if p.searching {
@@ -350,6 +486,73 @@ func (p *GuildsPanel) Update(msg tea.Msg, ctx ui.PanelContext) (ui.Panel, tea.Cm
 				g,
 			)
 			return p, nil
+		case "e":
+			g, ok := p.selectedGuild()
+			if !ok {
+				return p, nil
+			}
+			if !ctx.HasPerm(admin.PermGuildsWrite) {
+				return p, ui.ShowToastCmd(ui.ToastWarn, "Permission guilds.write required")
+			}
+			locOpts := append([]string{"auto"}, p.availableLocales...)
+			curLoc := g.LocaleOverride
+			if curLoc == "" {
+				curLoc = "auto"
+			}
+			p.formModal.SetSize(p.width, p.height, p.theme)
+			return p, p.formModal.Open(
+				guildModalEditTag,
+				"Edit Guild Settings",
+				fmt.Sprintf("%s (%s)", g.Name, g.ID),
+				[]ui.FormField{
+					{Key: "locale_override", Label: "Locale Override", Kind: ui.FieldCycle, Options: locOpts, Value: curLoc},
+					{Key: "bbs_enabled", Label: "BBS Enabled", Kind: ui.FieldBool, BoolVal: g.BBSEnabled},
+					{Key: "bump_enabled", Label: "Bump Reminder Enabled", Kind: ui.FieldBool, BoolVal: g.BumpEnabled},
+					{Key: "up_enabled", Label: "Dissoku Up Enabled", Kind: ui.FieldBool, BoolVal: g.UpEnabled},
+					{Key: "leveling_disabled", Label: "Leveling Disabled", Kind: ui.FieldBool, BoolVal: g.LevelingDisabled},
+				},
+				g.ID,
+			)
+		case "X":
+			g, ok := p.selectedGuild()
+			if !ok {
+				return p, nil
+			}
+			if !ctx.HasPerm(admin.PermGuildsWrite) {
+				return p, ui.ShowToastCmd(ui.ToastWarn, "Permission guilds.write required")
+			}
+			p.confirmModal.Open(
+				guildModalLeaveTag,
+				"Leave Discord Guild",
+				fmt.Sprintf("Guild: %s (%s)\nThe bot will immediately leave this Discord server.", g.Name, g.ID),
+				"Leave Guild",
+				true,
+				g,
+			)
+			return p, nil
+		case "D":
+			g, ok := p.selectedGuild()
+			if !ok {
+				return p, nil
+			}
+			if !ctx.HasPerm(admin.PermGuildsWrite) {
+				return p, ui.ShowToastCmd(ui.ToastWarn, "Permission guilds.write required")
+			}
+			p.confirmModal.Open(
+				guildModalDeleteTag,
+				"Delete Guild from Database",
+				fmt.Sprintf("Guild: %s (%s)\nThis permanently deletes the guild record from the database.", g.Name, g.ID),
+				"Delete DB Record",
+				true,
+				g,
+			)
+			return p, nil
+		case "P":
+			if !ctx.HasPerm(admin.PermGuildsWrite) {
+				return p, ui.ShowToastCmd(ui.ToastWarn, "Permission guilds.write required")
+			}
+			p.mutating = true
+			return p, p.pruneGuildsCmd(ctx.Client, true)
 		}
 	}
 
@@ -388,6 +591,9 @@ func (p *GuildsPanel) View(width, height int) string {
 		p.rebuildDetail()
 	}
 
+	if p.formModal.Active {
+		return p.formModal.View(width, height, p.theme)
+	}
 	if p.selectModal.Active {
 		return p.selectModal.View(width, height, p.theme)
 	}
@@ -533,17 +739,21 @@ func (p *GuildsPanel) rebuildDetail() {
 	lines := []string{
 		kv("Guild ID", g.ID),
 		kv("Name", g.Name),
-		kv("Cached", cachedStr),
+		kv("Cached (Joined)", cachedStr),
+		kv("In Database", fmt.Sprintf("%v", g.InDB)),
 		kv("Members", fmt.Sprintf("%d", g.MemberCount)),
 		kv("Preferred Loc", g.PreferredLocale),
 		kv("Override Loc", override),
 		kv("Effective Loc", g.EffectiveLocale),
 		kv("BBS Opt-In", bbsStr),
+		kv("Bump Enabled", fmt.Sprintf("%v", g.BumpEnabled)),
+		kv("Up Enabled", fmt.Sprintf("%v", g.UpEnabled)),
+		kv("Leveling Off", fmt.Sprintf("%v", g.LevelingDisabled)),
 		kv("BBS Mounts", fmt.Sprintf("%d", g.BBSMounts)),
 		kv("Forum Default", forumDef),
 		kv("Mod Log Ch", modLog),
 		"",
-		p.theme.MutedText.Render("Shortcuts: [l] set locale override  [b] toggle BBS  [J/K] scroll"),
+		p.theme.MutedText.Render("Shortcuts: [e] edit  [l] locale  [b] BBS  [X] leave  [D] delete  [P] prune"),
 	}
 	p.detailVP.SetContent(ui.WrapViewportText(strings.Join(lines, "\n"), wrapW))
 }
@@ -600,5 +810,41 @@ func (p *GuildsPanel) updateGuildCmd(client *adminclient.Client, guildID string,
 		defer cancel()
 		resp, err := client.UpdateGuild(reqCtx, guildID, req)
 		return guildUpdatedMsg{Resp: resp, Err: err}
+	}
+}
+
+func (p *GuildsPanel) leaveGuildCmd(client *adminclient.Client, guildID string) tea.Cmd {
+	return func() tea.Msg {
+		if client == nil {
+			return guildLeftMsg{GuildID: guildID, Err: fmt.Errorf("admin client not initialized")}
+		}
+		reqCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_, err := client.LeaveGuild(reqCtx, guildID)
+		return guildLeftMsg{GuildID: guildID, Err: err}
+	}
+}
+
+func (p *GuildsPanel) deleteGuildCmd(client *adminclient.Client, guildID string) tea.Cmd {
+	return func() tea.Msg {
+		if client == nil {
+			return guildDeletedMsg{GuildID: guildID, Err: fmt.Errorf("admin client not initialized")}
+		}
+		reqCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_, err := client.DeleteGuild(reqCtx, guildID)
+		return guildDeletedMsg{GuildID: guildID, Err: err}
+	}
+}
+
+func (p *GuildsPanel) pruneGuildsCmd(client *adminclient.Client, dryRun bool) tea.Cmd {
+	return func() tea.Msg {
+		if client == nil {
+			return guildPruneResultMsg{Err: fmt.Errorf("admin client not initialized")}
+		}
+		reqCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		resp, err := client.PruneGuilds(reqCtx, dryRun)
+		return guildPruneResultMsg{Resp: resp, Err: err}
 	}
 }

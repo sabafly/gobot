@@ -327,6 +327,11 @@ func (s *Service) GetStats(ctx context.Context) (*Stats, error) {
 	return s.Store.GetBBSStats(ctx)
 }
 
+// InspectPostForAdmin loads full moderation audit details for any post (for RBAC-authorized admins).
+func (s *Service) InspectPostForAdmin(ctx context.Context, postID uuid.UUID) (*AuditPostInfo, error) {
+	return s.Store.GetAuditPostInfo(ctx, postID)
+}
+
 // InspectReportForAdmin loads full moderation audit details for a report (for RBAC-authorized admins).
 func (s *Service) InspectReportForAdmin(ctx context.Context, reportID uuid.UUID) (*Report, *AuditPostInfo, error) {
 	rep, err := s.Store.GetReport(ctx, reportID)

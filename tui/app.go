@@ -135,6 +135,7 @@ func NewApp(opts AppOptions) *App {
 		a.RegisterPanel(panels.NewOverviewPanel(theme))
 		a.RegisterPanel(panels.NewLogsPanel(theme))
 		a.RegisterPanel(panels.NewGuildsPanel(theme))
+		a.RegisterPanel(panels.NewUsersPanel(theme))
 		a.RegisterPanel(panels.NewOpsAuditPanel(theme))
 		a.RegisterPanel(bbspanel.NewPanel(theme))
 	}

@@ -185,6 +185,12 @@ func (c *Client) ListBBSReports(ctx context.Context, filter admin.BBSReportFilte
 	return out, err
 }
 
+func (c *Client) InspectBBSPost(ctx context.Context, postID string) (admin.BBSPostInspectResponse, error) {
+	var out admin.BBSPostInspectResponse
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/bbs/posts/"+url.PathEscape(postID)+"/inspect", nil, &out)
+	return out, err
+}
+
 func (c *Client) InspectBBSReport(ctx context.Context, reportID string) (admin.BBSReportInspectResponse, error) {
 	var out admin.BBSReportInspectResponse
 	err := c.doJSON(ctx, http.MethodGet, "/api/v1/bbs/reports/"+url.PathEscape(reportID)+"/inspect", nil, &out)
