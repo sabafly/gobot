@@ -27,6 +27,13 @@ func sendSettlementDMs(
 	if client == nil || client.Rest == nil || res == nil || len(res.OrderedUserIDs) == 0 {
 		return
 	}
+	if db != nil {
+		sess := &gorm.Session{NewDB: true}
+		if db.Statement != nil {
+			sess.Context = db.Statement.Context
+		}
+		db = db.Session(sess)
+	}
 
 	locale := sessionLocale(session.Locale)
 	titleDisplay := i18n.TranslateText(locale, "command.bet.dm.title")

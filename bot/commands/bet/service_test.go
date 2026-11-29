@@ -1,6 +1,7 @@
 package bet
 
 import (
+	"context"
 	stderrors "errors"
 	"fmt"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/sabafly/gobot/database/models"
 )
@@ -514,5 +516,40 @@ func TestDiscordAPILimits_MaxLoadPanelListAndResult(t *testing.T) {
 		if pText > discordMaxTextDisplayTotal {
 			t.Errorf("list page %d TextDisplay runes %d exceeds Discord limit %d", idx, pText, discordMaxTextDisplayTotal)
 		}
+	}
+}
+
+func TestService_ReusingComponentsGormDBDoesNotLeakTableAcrossQueries(t *testing.T) {
+	db := setupTestDB(t)
+	// Simulate c.GormDB(), which returns a chainable DB (clone=2) with WithContext + Preload(clause.Associations).
+	componentsStyleDB := db.WithContext(context.Background()).Preload(clause.Associations)
+	svc := NewService(componentsStyleDB)
+
+	guildID := snowflake.ID(1000)
+	owner := snowflake.ID(1)
+	view, err := svc.CreatePoll(CreatePollInput{
+		GuildID:   guildID,
+		ChannelID: snowflake.ID(2000),
+		OwnerID:   owner,
+		Title:     "GormDB Reuse Test",
+		Options:   []string{"Opt1", "Opt2"},
+	})
+	if err != nil {
+		t.Fatalf("CreatePoll failed: %v", err)
+	}
+
+	// Exact sequence executed by handleCloseVoteButton: GetSession followed by CloseVoting on the same Service.
+	if _, err := svc.GetSession(view.Session.ID); err != nil {
+		t.Fatalf("GetSession failed: %v", err)
+	}
+	closedView, err := svc.CloseVoting(view.Session.ID)
+	if err != nil {
+		t.Fatalf("CloseVoting failed after GetSession (table leak regression): %v", err)
+	}
+	if closedView.Session.Status != models.BetStatusClosed {
+		t.Fatalf("expected closed status, got %s", closedView.Session.Status)
+	}
+	if len(closedView.Options) != 2 {
+		t.Fatalf("expected 2 options in closedView, got %d", len(closedView.Options))
 	}
 }

@@ -78,8 +78,16 @@ type Service struct {
 	db *gorm.DB
 }
 
-// NewService constructs a Service backed by the given GORM DB.
+// NewService constructs a Service backed by a clean GORM session (NewDB: true),
+// preventing Statement/Table/Preload state leakage when called with c.GormDB().
 func NewService(db *gorm.DB) *Service {
+	if db != nil {
+		sess := &gorm.Session{NewDB: true}
+		if db.Statement != nil {
+			sess.Context = db.Statement.Context
+		}
+		db = db.Session(sess)
+	}
 	return &Service{db: db}
 }
 
