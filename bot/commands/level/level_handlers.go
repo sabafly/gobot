@@ -33,6 +33,7 @@ import (
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
+	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 	"gorm.io/gorm"
 
@@ -407,21 +408,11 @@ func importMee6Handler(c *components.Components, event *events.ApplicationComman
 		return errors.NewError(errors.ErrorMessage("components.level.import-mee6.message.already", event))
 	}
 
-	var discordMembers []discord.Member
-	afterID := snowflake.ID(0)
-	for {
-		m, err := event.Client().Rest.GetMembers(*event.GuildID(), 1000, afterID)
-		if err != nil {
-			return errors.NewError(err)
-		}
-		discordMembers = append(discordMembers, m...)
-		if len(m) < 1000 {
-			break
-		}
-		afterID = m[len(m)-1].User.ID
+	if err := event.DeferCreateMessage(false); err != nil {
+		return errors.NewError(err)
 	}
 
-	slog.Info("mee6インポート", slog.Any("gid", event.GuildID()), slog.Int("member_count", len(discordMembers)))
+	slog.Info("mee6インポート開始", slog.Any("gid", event.GuildID()))
 
 	importedCount := 0
 	url := fmt.Sprintf("https://mee6.xyz/api/plugins/levels/leaderboard/%s", event.GuildID().String())
@@ -464,18 +455,27 @@ func importMee6Handler(c *components.Components, event *events.ApplicationComman
 			if err != nil {
 				return errors.NewError(err)
 			}
-			idx := slices.IndexFunc(discordMembers, func(m discord.Member) bool { return m.User.ID == pID })
-			if idx != -1 {
-				m, err := c.MemberCreate(c.Ctx(), discordMembers[idx].User, *event.GuildID())
-				if err != nil {
-					return errors.NewError(err)
+			dm, err := event.Client().Rest.GetMember(*event.GuildID(), pID)
+			if err != nil {
+				var restErr *rest.Error
+				if errors.As(err, &restErr) && restErr.Response != nil && restErr.Response.StatusCode == http.StatusNotFound {
+					continue
 				}
-				m.XP = xppoint.XP(player.Xp)
-				if err := c.GormDB().Save(m).Error; err != nil {
-					return errors.NewError(err)
-				}
-				importedCount++
+				slog.Warn("mee6インポート: メンバー取得に失敗したためスキップします", slog.Any("gid", event.GuildID()), slog.Any("user_id", pID), slog.Any("err", err))
+				continue
 			}
+			if dm == nil || dm.User.Bot || dm.User.System {
+				continue
+			}
+			m, err := c.MemberCreate(c.Ctx(), dm.User, *event.GuildID())
+			if err != nil {
+				return errors.NewError(err)
+			}
+			m.XP = xppoint.XP(player.Xp)
+			if err := c.GormDB().Save(m).Error; err != nil {
+				return errors.NewError(err)
+			}
+			importedCount++
 		}
 	}
 

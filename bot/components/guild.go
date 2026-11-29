@@ -216,28 +216,6 @@ func (c *Components) InitializeGuild(ctx context.Context, guild discord.Guild) e
 	return nil
 }
 
-func (c *Components) InitializeGuildMember(ctx context.Context, guildID snowflake.ID, members []discord.Member) error {
-	for _, member := range members {
-		if err := c.InitializeUser(ctx, member); err != nil {
-			slog.Error("ユーザーの初期化に失敗", "error", err, "user_id", member.User.ID)
-		}
-	}
-	return nil
-}
-
-func (c *Components) InitializeUser(ctx context.Context, member discord.Member) error {
-	if member.User.Bot || member.User.System {
-		return nil // Botやシステムユーザーは初期化しない
-	}
-	user := models.User{
-		ID: member.User.ID,
-	}
-	if err := c.GormDB().Where(user).FirstOrCreate(&user).Error; err != nil {
-		return err
-	}
-	return nil
-}
-
 func (c *Components) OnGuildUpdate() func(event *events.GuildUpdate) {
 	return func(event *events.GuildUpdate) {
 		slog.Info("ギルド更新", "id", event.Guild.ID, "name", event.Guild.Name)
