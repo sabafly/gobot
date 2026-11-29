@@ -5,21 +5,21 @@ on:
     branches:
       - main
     paths:
-      - 'website/**'
-      - 'bot/**'
-      - 'cmd/docgen/**'
-      - 'locales/**'
-      - '.github/workflows/website.yml'
+      - "website/**"
+      - "bot/**"
+      - "cmd/docgen/**"
+      - "locales/**"
+      - ".github/workflows/website.yml"
   pull_request:
     branches:
       - develop
       - main
     paths:
-      - 'website/**'
-      - 'bot/**'
-      - 'cmd/docgen/**'
-      - 'locales/**'
-      - '.github/workflows/website.yml'
+      - "website/**"
+      - "bot/**"
+      - "cmd/docgen/**"
+      - "locales/**"
+      - ".github/workflows/website.yml"
   workflow_dispatch:
 
 permissions:
@@ -46,7 +46,7 @@ jobs:
       - name: Setup Hugo
         uses: peaceiris/actions-hugo@v3
         with:
-          hugo-version: '0.170.1'
+          hugo-version: "0.170.1"
           extended: true
 
       - name: Generate command reference docs
@@ -74,6 +74,7 @@ jobs:
     needs: build
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
+    environment: preview
     permissions:
       contents: read
       pull-requests: write
@@ -143,6 +144,7 @@ jobs:
     needs: build
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    environment: production
     permissions:
       contents: read
       deployments: write
