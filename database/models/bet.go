@@ -63,6 +63,7 @@ type BetSession struct {
 	PrizePool       int64        `gorm:"not null;default:0;"`
 	EntryDeadline   *time.Time   `gorm:"index:idx_bet_session_status_entry"`
 	VoteDeadline    *time.Time   `gorm:"index:idx_bet_session_status_vote"`
+	PanelNeedsSync  bool         `gorm:"not null;default:false;index:idx_bet_session_panel_sync"`
 	Locale          string       `gorm:"type:varchar(10);not null;default:'ja';"`
 	CreatedAt       time.Time
 	UpdatedAt       time.Time

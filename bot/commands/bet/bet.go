@@ -164,6 +164,9 @@ func buildCommand() *generic.Command {
 			"bet:cancel_btn": generic.PComponentHandler{
 				ComponentHandler: handleCancelButton,
 			},
+			"bet:list_page": generic.PComponentHandler{
+				ComponentHandler: handleListPageButton,
+			},
 		},
 		Schedulers: []components.Scheduler{
 			{

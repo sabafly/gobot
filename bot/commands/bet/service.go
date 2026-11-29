@@ -3,6 +3,7 @@ package bet
 import (
 	stderrors "errors"
 	"fmt"
+	"math/big"
 	"slices"
 	"strings"
 	"time"
@@ -95,7 +96,8 @@ type CreatePollInput struct {
 	Locale          string
 }
 
-// CreatePoll creates a new poll session in voting status, atomically deducting PrizePool if > 0.
+// CreatePoll creates a new poll session in voting status, atomically deducting PrizePool if > 0,
+// and builds the returned SessionView inside the same transaction.
 func (s *Service) CreatePoll(in CreatePollInput) (*SessionView, error) {
 	title := strings.TrimSpace(in.Title)
 	if title == "" || utf8.RuneCountInString(title) > models.MaxBetTitleLength {
@@ -123,6 +125,7 @@ func (s *Service) CreatePoll(in CreatePollInput) (*SessionView, error) {
 		Locale:          defaultLocale(in.Locale),
 	}
 
+	var view *SessionView
 	err = s.db.Transaction(func(tx *gorm.DB) error {
 		if in.PrizePool > 0 {
 			if err := deductCurrencyTx(tx, in.OwnerID, in.GuildID, in.PrizePool); err != nil {
@@ -143,13 +146,14 @@ func (s *Service) CreatePoll(in CreatePollInput) (*SessionView, error) {
 				return err
 			}
 		}
-		return nil
+		var err error
+		view, err = getSessionViewTx(tx, session.ID)
+		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-
-	return s.GetSessionView(session.ID)
+	return view, nil
 }
 
 // CreateRaceInput holds parameters for creating a race session.
@@ -166,7 +170,8 @@ type CreateRaceInput struct {
 	Locale          string
 }
 
-// CreateRace creates a new race session in entry status, atomically deducting PrizePool if > 0.
+// CreateRace creates a new race session in entry status, atomically deducting PrizePool if > 0,
+// and builds the returned SessionView inside the same transaction.
 func (s *Service) CreateRace(in CreateRaceInput) (*SessionView, error) {
 	title := strings.TrimSpace(in.Title)
 	if title == "" || utf8.RuneCountInString(title) > models.MaxBetTitleLength {
@@ -198,26 +203,50 @@ func (s *Service) CreateRace(in CreateRaceInput) (*SessionView, error) {
 		Locale:          defaultLocale(in.Locale),
 	}
 
+	var view *SessionView
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		if in.PrizePool > 0 {
 			if err := deductCurrencyTx(tx, in.OwnerID, in.GuildID, in.PrizePool); err != nil {
 				return err
 			}
 		}
-		return tx.Create(session).Error
+		if err := tx.Create(session).Error; err != nil {
+			return err
+		}
+		var err error
+		view, err = getSessionViewTx(tx, session.ID)
+		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-
-	return s.GetSessionView(session.ID)
+	return view, nil
 }
 
 // SetMessageID records the Discord message ID for a newly posted session panel.
 func (s *Service) SetMessageID(sessionID uuid.UUID, messageID snowflake.ID) error {
 	return s.db.Model(&models.BetSession{}).
 		Where("id = ?", sessionID).
-		Update("message_id", messageID).Error
+		Updates(map[string]any{
+			"message_id":       messageID,
+			"panel_needs_sync": false,
+		}).Error
+}
+
+// MarkPanelSynced clears PanelNeedsSync once the Discord panel message has been updated.
+func (s *Service) MarkPanelSynced(sessionID uuid.UUID) error {
+	return s.db.Model(&models.BetSession{}).
+		Where("id = ?", sessionID).
+		Update("panel_needs_sync", false).Error
+}
+
+// FindSessionsNeedingPanelSync returns IDs of sessions whose panel update needs retrying.
+func (s *Service) FindSessionsNeedingPanelSync() ([]uuid.UUID, error) {
+	var ids []uuid.UUID
+	err := s.db.Model(&models.BetSession{}).
+		Where("panel_needs_sync = ? AND message_id != 0", true).
+		Pluck("id", &ids).Error
+	return ids, err
 }
 
 // EnterRace registers a user as a competitor in an open race session.
@@ -227,13 +256,18 @@ func (s *Service) EnterRace(sessionID uuid.UUID, userID snowflake.ID, displayNam
 		label = fmt.Sprintf("User %d", userID)
 	}
 	label = truncateRunes(label, models.MaxBetOptionLabelLength)
+	now := time.Now()
 
+	var view *SessionView
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		session, err := lockSessionTx(tx, sessionID)
 		if err != nil {
 			return err
 		}
 		if session.Mode != models.BetModeRace || session.Status != models.BetStatusEntry {
+			return ErrEntryClosed
+		}
+		if session.EntryDeadline != nil && !now.Before(*session.EntryDeadline) {
 			return ErrEntryClosed
 		}
 
@@ -259,8 +293,11 @@ func (s *Service) EnterRace(sessionID uuid.UUID, userID snowflake.ID, displayNam
 			return ErrMaxEntrantsReached
 		}
 
-		// Deduct entry fee if applicable
+		// Verify total pool will not overflow int64 before deducting entry fee
 		if session.EntryFee > 0 {
+			if err := checkSessionPoolCapTx(tx, session, 0, totalOptions+1); err != nil {
+				return err
+			}
 			if err := deductCurrencyTx(tx, userID, session.GuildID, session.EntryFee); err != nil {
 				return err
 			}
@@ -282,17 +319,28 @@ func (s *Service) EnterRace(sessionID uuid.UUID, userID snowflake.ID, displayNam
 			Label:         label,
 			EntrantUserID: &uid,
 		}
-		return tx.Create(opt).Error
+		if err := tx.Create(opt).Error; err != nil {
+			return err
+		}
+
+		if err := tx.Model(&models.BetSession{}).
+			Where("id = ?", sessionID).
+			Update("panel_needs_sync", true).Error; err != nil {
+			return err
+		}
+
+		view, err = getSessionViewTx(tx, sessionID)
+		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-
-	return s.GetSessionView(sessionID)
+	return view, nil
 }
 
 // StartVoting transitions a race session from entry -> voting if at least 2 entrants joined.
 func (s *Service) StartVoting(sessionID uuid.UUID) (*SessionView, error) {
+	var view *SessionView
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		session, err := lockSessionTx(tx, sessionID)
 		if err != nil {
@@ -314,19 +362,23 @@ func (s *Service) StartVoting(sessionID uuid.UUID) (*SessionView, error) {
 
 		res := tx.Model(&models.BetSession{}).
 			Where("id = ? AND status = ?", sessionID, models.BetStatusEntry).
-			Update("status", models.BetStatusVoting)
+			Updates(map[string]any{
+				"status":           models.BetStatusVoting,
+				"panel_needs_sync": true,
+			})
 		if res.Error != nil {
 			return res.Error
 		}
 		if res.RowsAffected == 0 {
 			return ErrInvalidTransition
 		}
-		return nil
+		view, err = getSessionViewTx(tx, sessionID)
+		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-	return s.GetSessionView(sessionID)
+	return view, nil
 }
 
 // PlaceWagerResult reports whether a wager was newly created or updated.
@@ -341,7 +393,9 @@ func (s *Service) PlaceWager(sessionID uuid.UUID, userID snowflake.ID, optionID 
 	if amount <= 0 {
 		return nil, ErrInvalidAmount
 	}
+	now := time.Now()
 
+	var view *SessionView
 	updated := false
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		session, err := lockSessionTx(tx, sessionID)
@@ -349,6 +403,9 @@ func (s *Service) PlaceWager(sessionID uuid.UUID, userID snowflake.ID, optionID 
 			return err
 		}
 		if session.Status != models.BetStatusVoting {
+			return ErrVotingClosed
+		}
+		if session.VoteDeadline != nil && !now.Before(*session.VoteDeadline) {
 			return ErrVotingClosed
 		}
 
@@ -363,6 +420,15 @@ func (s *Service) PlaceWager(sessionID uuid.UUID, userID snowflake.ID, optionID 
 			return ErrOptionNotFound
 		}
 
+		var entrantCount int64
+		if session.Mode == models.BetModeRace && session.EntryFee > 0 {
+			if err := tx.Model(&models.BetSessionOption{}).
+				Where("session_id = ? AND entrant_user_id IS NOT NULL", sessionID).
+				Count(&entrantCount).Error; err != nil {
+				return err
+			}
+		}
+
 		var existing models.BetWager
 		res := tx.Where("session_id = ? AND user_id = ?", sessionID, userID).First(&existing)
 		if res.Error != nil && !stderrors.Is(res.Error, gorm.ErrRecordNotFound) {
@@ -370,7 +436,6 @@ func (s *Service) PlaceWager(sessionID uuid.UUID, userID snowflake.ID, optionID 
 		}
 
 		if res.Error == nil {
-			// Update existing wager
 			if existing.Amount == amount && existing.OptionID == optionID {
 				return ErrNoChange
 			}
@@ -383,6 +448,9 @@ func (s *Service) PlaceWager(sessionID uuid.UUID, userID snowflake.ID, optionID 
 
 			diff := amount - existing.Amount
 			if diff > 0 {
+				if err := checkSessionPoolCapTx(tx, session, diff, entrantCount); err != nil {
+					return err
+				}
 				if err := deductCurrencyTx(tx, userID, session.GuildID, diff); err != nil {
 					return err
 				}
@@ -394,31 +462,39 @@ func (s *Service) PlaceWager(sessionID uuid.UUID, userID snowflake.ID, optionID 
 				return err
 			}
 			updated = true
-			return nil
+		} else {
+			if err := checkSessionPoolCapTx(tx, session, amount, entrantCount); err != nil {
+				return err
+			}
+			if err := deductCurrencyTx(tx, userID, session.GuildID, amount); err != nil {
+				return err
+			}
+
+			wager := &models.BetWager{
+				ID:        uuid.New(),
+				SessionID: sessionID,
+				UserID:    userID,
+				OptionID:  optionID,
+				Amount:    amount,
+			}
+			if err := tx.Create(wager).Error; err != nil {
+				return err
+			}
 		}
 
-		// Create new wager
-		if err := deductCurrencyTx(tx, userID, session.GuildID, amount); err != nil {
+		if err := tx.Model(&models.BetSession{}).
+			Where("id = ?", sessionID).
+			Update("panel_needs_sync", true).Error; err != nil {
 			return err
 		}
 
-		wager := &models.BetWager{
-			ID:        uuid.New(),
-			SessionID: sessionID,
-			UserID:    userID,
-			OptionID:  optionID,
-			Amount:    amount,
-		}
-		return tx.Create(wager).Error
+		view, err = getSessionViewTx(tx, sessionID)
+		return err
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	view, err := s.GetSessionView(sessionID)
-	if err != nil {
-		return nil, err
-	}
 	return &PlaceWagerResult{
 		View:    view,
 		Updated: updated,
@@ -428,6 +504,7 @@ func (s *Service) PlaceWager(sessionID uuid.UUID, userID snowflake.ID, optionID 
 
 // CloseVoting transitions a session from voting -> closed.
 func (s *Service) CloseVoting(sessionID uuid.UUID) (*SessionView, error) {
+	var view *SessionView
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		session, err := lockSessionTx(tx, sessionID)
 		if err != nil {
@@ -438,27 +515,33 @@ func (s *Service) CloseVoting(sessionID uuid.UUID) (*SessionView, error) {
 		}
 		res := tx.Model(&models.BetSession{}).
 			Where("id = ? AND status = ?", sessionID, models.BetStatusVoting).
-			Update("status", models.BetStatusClosed)
+			Updates(map[string]any{
+				"status":           models.BetStatusClosed,
+				"panel_needs_sync": true,
+			})
 		if res.Error != nil {
 			return res.Error
 		}
 		if res.RowsAffected == 0 {
 			return ErrInvalidTransition
 		}
-		return nil
+		view, err = getSessionViewTx(tx, sessionID)
+		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-	return s.GetSessionView(sessionID)
+	return view, nil
 }
 
-// SettleSession transitions a closed session to finished, marks winners, and credits all payouts atomically.
+// SettleSession transitions a closed session to finished, marks winners, credits all payouts atomically,
+// and builds the final SessionView inside the same transaction so post-commit failures cannot lose notifications.
 func (s *Service) SettleSession(sessionID uuid.UUID, winnerOptionIDs []uuid.UUID) (*SessionView, *SettlementResult, error) {
 	if len(winnerOptionIDs) == 0 {
 		return nil, nil, ErrNoWinnersSelected
 	}
 
+	var view *SessionView
 	var settlement *SettlementResult
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		session, err := lockSessionTx(tx, sessionID)
@@ -488,16 +571,19 @@ func (s *Service) SettleSession(sessionID uuid.UUID, winnerOptionIDs []uuid.UUID
 			WinnerOptionIDs: winnerOptionIDs,
 		})
 		if err != nil {
+			if stderrors.Is(err, ErrPoolOverflow) {
+				return ErrPoolOverflow
+			}
 			return ErrInvalidWinner
 		}
 
-		// Conditional transition guard to prevent double settlement
 		now := time.Now()
 		res := tx.Model(&models.BetSession{}).
 			Where("id = ? AND status = ?", sessionID, models.BetStatusClosed).
 			Updates(map[string]any{
-				"status":     models.BetStatusFinished,
-				"settled_at": &now,
+				"status":           models.BetStatusFinished,
+				"settled_at":       &now,
+				"panel_needs_sync": true,
 			})
 		if res.Error != nil {
 			return res.Error
@@ -506,16 +592,17 @@ func (s *Service) SettleSession(sessionID uuid.UUID, winnerOptionIDs []uuid.UUID
 			return ErrInvalidTransition
 		}
 
-		// Mark winner options
 		if err := tx.Model(&models.BetSessionOption{}).
 			Where("session_id = ? AND id IN ?", sessionID, winnerOptionIDs).
 			Update("is_winner", true).Error; err != nil {
 			return err
 		}
 
-		// Credit payouts and organizer refund (if zero winners)
 		for _, uid := range calc.OrderedUserIDs {
-			credit := calc.UserSummaries[uid].TotalCredit()
+			credit, err := calc.UserSummaries[uid].TotalCreditChecked()
+			if err != nil {
+				return err
+			}
 			if credit > 0 {
 				if err := currencyCmd.AddCurrencyTx(tx, uid, session.GuildID, credit); err != nil {
 					return err
@@ -523,22 +610,23 @@ func (s *Service) SettleSession(sessionID uuid.UUID, winnerOptionIDs []uuid.UUID
 			}
 		}
 
+		view, err = getSessionViewTx(tx, sessionID)
+		if err != nil {
+			return err
+		}
 		settlement = calc
 		return nil
 	})
 	if err != nil {
 		return nil, nil, err
 	}
-
-	view, err := s.GetSessionView(sessionID)
-	if err != nil {
-		return nil, nil, err
-	}
 	return view, settlement, nil
 }
 
-// CancelSession transitions any non-terminal session (entry/voting/closed) to cancelled and refunds all funds atomically.
+// CancelSession transitions any non-terminal session (entry/voting/closed) to cancelled, refunds all funds atomically,
+// and builds the final SessionView inside the same transaction.
 func (s *Service) CancelSession(sessionID uuid.UUID) (*SessionView, *SettlementResult, error) {
+	var view *SessionView
 	var settlement *SettlementResult
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		session, err := lockSessionTx(tx, sessionID)
@@ -558,7 +646,7 @@ func (s *Service) CancelSession(sessionID uuid.UUID) (*SessionView, *SettlementR
 			return err
 		}
 
-		calc := CalculateCancellation(SettlementInput{
+		calc, err := CalculateCancellation(SettlementInput{
 			Mode:      session.Mode,
 			OwnerID:   session.OwnerID,
 			PrizePool: session.PrizePool,
@@ -566,13 +654,17 @@ func (s *Service) CancelSession(sessionID uuid.UUID) (*SessionView, *SettlementR
 			Options:   options,
 			Wagers:    wagers,
 		})
+		if err != nil {
+			return err
+		}
 
 		now := time.Now()
 		res := tx.Model(&models.BetSession{}).
 			Where("id = ? AND status = ?", sessionID, session.Status).
 			Updates(map[string]any{
-				"status":     models.BetStatusCancelled,
-				"settled_at": &now,
+				"status":           models.BetStatusCancelled,
+				"settled_at":       &now,
+				"panel_needs_sync": true,
 			})
 		if res.Error != nil {
 			return res.Error
@@ -582,7 +674,10 @@ func (s *Service) CancelSession(sessionID uuid.UUID) (*SessionView, *SettlementR
 		}
 
 		for _, uid := range calc.OrderedUserIDs {
-			credit := calc.UserSummaries[uid].TotalCredit()
+			credit, err := calc.UserSummaries[uid].TotalCreditChecked()
+			if err != nil {
+				return err
+			}
 			if credit > 0 {
 				if err := currencyCmd.AddCurrencyTx(tx, uid, session.GuildID, credit); err != nil {
 					return err
@@ -590,14 +685,13 @@ func (s *Service) CancelSession(sessionID uuid.UUID) (*SessionView, *SettlementR
 			}
 		}
 
+		view, err = getSessionViewTx(tx, sessionID)
+		if err != nil {
+			return err
+		}
 		settlement = calc
 		return nil
 	})
-	if err != nil {
-		return nil, nil, err
-	}
-
-	view, err := s.GetSessionView(sessionID)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -605,10 +699,11 @@ func (s *Service) CancelSession(sessionID uuid.UUID) (*SessionView, *SettlementR
 }
 
 // ProcessExpiredEntry handles a single race session whose entry_deadline has passed.
-// Moves to voting if >= 2 entrants; otherwise cancels and refunds.
+// Moves to voting if >= 2 entrants; otherwise cancels and refunds. View is built inside the transaction.
 func (s *Service) ProcessExpiredEntry(sessionID uuid.UUID, now time.Time) (*SessionView, *SettlementResult, bool, error) {
-	var transitioned bool
+	var view *SessionView
 	var settlement *SettlementResult
+	var transitioned bool
 
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		session, err := lockSessionTx(tx, sessionID)
@@ -630,29 +725,42 @@ func (s *Service) ProcessExpiredEntry(sessionID uuid.UUID, now time.Time) (*Sess
 		if len(options) >= models.MinBetOptions {
 			res := tx.Model(&models.BetSession{}).
 				Where("id = ? AND status = ?", sessionID, models.BetStatusEntry).
-				Update("status", models.BetStatusVoting)
+				Updates(map[string]any{
+					"status":           models.BetStatusVoting,
+					"panel_needs_sync": true,
+				})
 			if res.Error != nil {
 				return res.Error
 			}
-			transitioned = res.RowsAffected > 0
+			if res.RowsAffected == 0 {
+				return nil
+			}
+			view, err = getSessionViewTx(tx, sessionID)
+			if err != nil {
+				return err
+			}
+			transitioned = true
 			return nil
 		}
 
-		// Fewer than 2 entrants -> cancel and refund entry fees + prize pool
-		calc := CalculateCancellation(SettlementInput{
+		calc, err := CalculateCancellation(SettlementInput{
 			Mode:      session.Mode,
 			OwnerID:   session.OwnerID,
 			PrizePool: session.PrizePool,
 			EntryFee:  session.EntryFee,
 			Options:   options,
 		})
+		if err != nil {
+			return err
+		}
 
 		settledAt := now
 		res := tx.Model(&models.BetSession{}).
 			Where("id = ? AND status = ?", sessionID, models.BetStatusEntry).
 			Updates(map[string]any{
-				"status":     models.BetStatusCancelled,
-				"settled_at": &settledAt,
+				"status":           models.BetStatusCancelled,
+				"settled_at":       &settledAt,
+				"panel_needs_sync": true,
 			})
 		if res.Error != nil {
 			return res.Error
@@ -662,7 +770,10 @@ func (s *Service) ProcessExpiredEntry(sessionID uuid.UUID, now time.Time) (*Sess
 		}
 
 		for _, uid := range calc.OrderedUserIDs {
-			credit := calc.UserSummaries[uid].TotalCredit()
+			credit, err := calc.UserSummaries[uid].TotalCreditChecked()
+			if err != nil {
+				return err
+			}
 			if credit > 0 {
 				if err := currencyCmd.AddCurrencyTx(tx, uid, session.GuildID, credit); err != nil {
 					return err
@@ -670,6 +781,10 @@ func (s *Service) ProcessExpiredEntry(sessionID uuid.UUID, now time.Time) (*Sess
 			}
 		}
 
+		view, err = getSessionViewTx(tx, sessionID)
+		if err != nil {
+			return err
+		}
 		settlement = calc
 		transitioned = true
 		return nil
@@ -680,16 +795,13 @@ func (s *Service) ProcessExpiredEntry(sessionID uuid.UUID, now time.Time) (*Sess
 	if !transitioned {
 		return nil, nil, false, nil
 	}
-
-	view, err := s.GetSessionView(sessionID)
-	if err != nil {
-		return nil, nil, false, err
-	}
 	return view, settlement, true, nil
 }
 
 // ProcessExpiredVoting handles a single session whose vote_deadline has passed (voting -> closed).
+// View is built inside the transaction so post-commit failures cannot lose panel sync.
 func (s *Service) ProcessExpiredVoting(sessionID uuid.UUID, now time.Time) (*SessionView, bool, error) {
+	var view *SessionView
 	var transitioned bool
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		session, err := lockSessionTx(tx, sessionID)
@@ -704,11 +816,21 @@ func (s *Service) ProcessExpiredVoting(sessionID uuid.UUID, now time.Time) (*Ses
 		}
 		res := tx.Model(&models.BetSession{}).
 			Where("id = ? AND status = ?", sessionID, models.BetStatusVoting).
-			Update("status", models.BetStatusClosed)
+			Updates(map[string]any{
+				"status":           models.BetStatusClosed,
+				"panel_needs_sync": true,
+			})
 		if res.Error != nil {
 			return res.Error
 		}
-		transitioned = res.RowsAffected > 0
+		if res.RowsAffected == 0 {
+			return nil
+		}
+		view, err = getSessionViewTx(tx, sessionID)
+		if err != nil {
+			return err
+		}
+		transitioned = true
 		return nil
 	})
 	if err != nil {
@@ -716,10 +838,6 @@ func (s *Service) ProcessExpiredVoting(sessionID uuid.UUID, now time.Time) (*Ses
 	}
 	if !transitioned {
 		return nil, false, nil
-	}
-	view, err := s.GetSessionView(sessionID)
-	if err != nil {
-		return nil, false, err
 	}
 	return view, true, nil
 }
@@ -798,10 +916,24 @@ func (s *Service) ListRecentSessions(guildID snowflake.ID, limit int) ([]models.
 	return sessions, err
 }
 
-// GetSessionView loads a session, its ordered options, and aggregated wager stats in 3 constant queries (no N+1).
+// GetSessionView loads a consistent snapshot of a session, its ordered options, and aggregated wager stats
+// inside a single transaction (3 constant queries, no N+1, no cross-state skew).
 func (s *Service) GetSessionView(sessionID uuid.UUID) (*SessionView, error) {
+	var view *SessionView
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		var err error
+		view, err = getSessionViewTx(tx, sessionID)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return view, nil
+}
+
+func getSessionViewTx(tx *gorm.DB, sessionID uuid.UUID) (*SessionView, error) {
 	var session models.BetSession
-	if err := s.db.First(&session, "id = ?", sessionID).Error; err != nil {
+	if err := tx.First(&session, "id = ?", sessionID).Error; err != nil {
 		if stderrors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, ErrSessionNotFound
 		}
@@ -809,7 +941,7 @@ func (s *Service) GetSessionView(sessionID uuid.UUID) (*SessionView, error) {
 	}
 
 	var options []models.BetSessionOption
-	if err := s.db.Where("session_id = ?", sessionID).Order("position ASC").Find(&options).Error; err != nil {
+	if err := tx.Where("session_id = ?", sessionID).Order("position ASC").Find(&options).Error; err != nil {
 		return nil, err
 	}
 
@@ -819,7 +951,7 @@ func (s *Service) GetSessionView(sessionID uuid.UUID) (*SessionView, error) {
 		TotalAmount int64
 	}
 	var aggs []wagerAgg
-	if err := s.db.Model(&models.BetWager{}).
+	if err := tx.Model(&models.BetWager{}).
 		Select("option_id, COUNT(*) as wager_count, COALESCE(SUM(amount), 0) as total_amount").
 		Where("session_id = ?", sessionID).
 		Group("option_id").
@@ -836,6 +968,7 @@ func (s *Service) GetSessionView(sessionID uuid.UUID) (*SessionView, error) {
 		Session: session,
 		Options: make([]OptionSummary, len(options)),
 	}
+	totalBetPoolBig := big.NewInt(0)
 	for i, opt := range options {
 		a := aggMap[opt.ID]
 		view.Options[i] = OptionSummary{
@@ -844,22 +977,52 @@ func (s *Service) GetSessionView(sessionID uuid.UUID) (*SessionView, error) {
 			TotalAmount: a.TotalAmount,
 		}
 		view.TotalWagers += a.WagerCount
-		view.TotalBetPool += a.TotalAmount
+		totalBetPoolBig.Add(totalBetPoolBig, big.NewInt(a.TotalAmount))
 		if opt.EntrantUserID != nil {
 			view.EntrantCount++
 		}
 	}
+	var err error
+	view.TotalBetPool, err = bigToInt64(totalBetPoolBig)
+	if err != nil {
+		return nil, err
+	}
 	if session.Mode == models.BetModeRace && session.EntryFee > 0 {
-		view.EntryFeePool = session.EntryFee * view.EntrantCount
+		entryPoolBig := new(big.Int).Mul(big.NewInt(session.EntryFee), big.NewInt(view.EntrantCount))
+		view.EntryFeePool, err = bigToInt64(entryPoolBig)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return view, nil
+}
+
+// checkSessionPoolCapTx ensures that adding additionalWager / entrants will keep the combined
+// bet pool + prize pool + entry fee pool strictly within int64 bounds before any deduction occurs.
+func checkSessionPoolCapTx(tx *gorm.DB, session *models.BetSession, additionalWager int64, nextEntrantCount int64) error {
+	var wagers []models.BetWager
+	if err := tx.Select("amount").Where("session_id = ?", session.ID).Find(&wagers).Error; err != nil {
+		return err
+	}
+
+	totalBig := big.NewInt(session.PrizePool)
+	for _, w := range wagers {
+		totalBig.Add(totalBig, big.NewInt(w.Amount))
+	}
+	totalBig.Add(totalBig, big.NewInt(additionalWager))
+	if session.Mode == models.BetModeRace && session.EntryFee > 0 && nextEntrantCount > 0 {
+		entryPoolBig := new(big.Int).Mul(big.NewInt(session.EntryFee), big.NewInt(nextEntrantCount))
+		totalBig.Add(totalBig, entryPoolBig)
+	}
+	_, err := bigToInt64(totalBig)
+	return err
 }
 
 // lockSessionTx loads a BetSession with row-level locking on dialects that support FOR UPDATE.
 func lockSessionTx(tx *gorm.DB, sessionID uuid.UUID) (*models.BetSession, error) {
 	var session models.BetSession
 	q := tx
-	if tx.Dialector.Name() != "sqlite" {
+	if tx.Name() != "sqlite" {
 		q = q.Clauses(clause.Locking{Strength: "UPDATE"})
 	}
 	if err := q.First(&session, "id = ?", sessionID).Error; err != nil {
@@ -959,11 +1122,17 @@ func defaultLocale(locale string) string {
 }
 
 func truncateRunes(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
 	if utf8.RuneCountInString(s) <= max {
 		return s
 	}
 	runes := []rune(s)
-	return string(runes[:max])
+	if max == 1 {
+		return "…"
+	}
+	return string(runes[:max-1]) + "…"
 }
 
 // ParseWinnerIDs parses and deduplicates winner option UUID strings.

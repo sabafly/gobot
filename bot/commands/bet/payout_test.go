@@ -1,6 +1,8 @@
 package bet
 
 import (
+	stderrors "errors"
+	"math"
 	"testing"
 
 	"github.com/disgoorg/snowflake/v2"
@@ -18,8 +20,6 @@ func TestCalculateSettlement_PollProportionalLargestRemainder(t *testing.T) {
 	u3 := snowflake.ID(3)
 	uLoser := snowflake.ID(4)
 
-	// 3 winning bettors each bet 10 on A, 1 loser bets 1 on B => total pool = 31 + prizePool 0 = 31.
-	// 31 / 3 = 10 remainder 1 -> u1 (smallest UserID) gets 11, u2 gets 10, u3 gets 10. Sum == 31!
 	res, err := CalculateSettlement(SettlementInput{
 		Mode:      models.BetModePoll,
 		OwnerID:   owner,
@@ -68,8 +68,6 @@ func TestCalculateSettlement_ZeroWinnersBurnAndRefundPrizePool(t *testing.T) {
 	owner := snowflake.ID(999)
 	bettor := snowflake.ID(10)
 
-	// Nobody bet on optA (the winner); bettor bet 500 on optB; owner put 1000 prize pool.
-	// Spec §5.3: totalBetPool (500) is burned, prizePool (1000) is refunded to owner.
 	res, err := CalculateSettlement(SettlementInput{
 		Mode:      models.BetModePoll,
 		OwnerID:   owner,
@@ -110,8 +108,6 @@ func TestCalculateSettlement_RaceMultipleWinnersAndEntryPool(t *testing.T) {
 	owner := snowflake.ID(100)
 	bettor := snowflake.ID(200)
 
-	// EntryFee=101 * 3 entrants = 303 entry pool; e1 & e2 tie as winners => e1 gets 152, e2 gets 151.
-	// bettor bet 400 on opt1, plus prizePool 200 => bettor gets 600.
 	res, err := CalculateSettlement(SettlementInput{
 		Mode:      models.BetModeRace,
 		OwnerID:   owner,
@@ -158,7 +154,7 @@ func TestCalculateCancellation_FullRefunds(t *testing.T) {
 	owner := snowflake.ID(100)
 	bettor := snowflake.ID(200)
 
-	res := CalculateCancellation(SettlementInput{
+	res, err := CalculateCancellation(SettlementInput{
 		Mode:      models.BetModeRace,
 		OwnerID:   owner,
 		PrizePool: 500,
@@ -171,6 +167,9 @@ func TestCalculateCancellation_FullRefunds(t *testing.T) {
 			{UserID: bettor, OptionID: opt1, Amount: 300},
 		},
 	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
 
 	if !res.Cancelled {
 		t.Fatal("expected Cancelled=true")
@@ -186,6 +185,60 @@ func TestCalculateCancellation_FullRefunds(t *testing.T) {
 	}
 	if res.TotalCreditOut != 1000 {
 		t.Errorf("expected TotalCreditOut=1000, got %d", res.TotalCreditOut)
+	}
+}
+
+func TestCalculateSettlement_OverflowRejectedExplicitly(t *testing.T) {
+	opt1 := uuid.New()
+	opt2 := uuid.New()
+	e1 := snowflake.ID(1)
+	e2 := snowflake.ID(2)
+	huge := int64(1) << 62
+
+	// 2 entrants * 2^62 = 2^63 > MaxInt64 -> must return ErrPoolOverflow, never negative wraparound
+	_, err := CalculateSettlement(SettlementInput{
+		Mode:     models.BetModeRace,
+		OwnerID:  snowflake.ID(99),
+		EntryFee: huge,
+		Options: []models.BetSessionOption{
+			{ID: opt1, Label: "E1", Position: 0, EntrantUserID: &e1},
+			{ID: opt2, Label: "E2", Position: 1, EntrantUserID: &e2},
+		},
+		WinnerOptionIDs: []uuid.UUID{opt1, opt2},
+	})
+	if !stderrors.Is(err, ErrPoolOverflow) {
+		t.Fatalf("expected ErrPoolOverflow for entry fee pool overflow, got %v", err)
+	}
+
+	// Same user pays 2^62 entry fee + 2^62 wager -> cancellation TotalCredit overflows MaxInt64
+	_, err = CalculateCancellation(SettlementInput{
+		Mode:     models.BetModeRace,
+		OwnerID:  snowflake.ID(99),
+		EntryFee: huge,
+		Options: []models.BetSessionOption{
+			{ID: opt1, Label: "E1", Position: 0, EntrantUserID: &e1},
+		},
+		Wagers: []models.BetWager{
+			{UserID: e1, OptionID: opt1, Amount: huge},
+		},
+	})
+	if !stderrors.Is(err, ErrPoolOverflow) {
+		t.Fatalf("expected ErrPoolOverflow for cancellation user credit overflow, got %v", err)
+	}
+
+	// TotalBetPool overflow
+	_, err = CalculateSettlement(SettlementInput{
+		Mode:    models.BetModePoll,
+		OwnerID: snowflake.ID(99),
+		Options: []models.BetSessionOption{{ID: opt1, Label: "A"}},
+		Wagers: []models.BetWager{
+			{UserID: e1, OptionID: opt1, Amount: math.MaxInt64 - 10},
+			{UserID: e2, OptionID: opt1, Amount: 100},
+		},
+		WinnerOptionIDs: []uuid.UUID{opt1},
+	})
+	if !stderrors.Is(err, ErrPoolOverflow) {
+		t.Fatalf("expected ErrPoolOverflow for TotalBetPool overflow, got %v", err)
 	}
 }
 

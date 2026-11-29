@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/snowflake/v2"
@@ -111,6 +112,27 @@ func getSeasonEarned(t *testing.T, db *gorm.DB, seasonID uuid.UUID, userID snowf
 	return su.PointsEarned
 }
 
+// countLayoutComponentsAndText recursively counts every component (including children) and sums TextDisplay runes.
+func countLayoutComponentsAndText(comps []discord.LayoutComponent) (totalComponents int, totalTextRunes int) {
+	for _, c := range comps {
+		totalComponents++
+		switch v := c.(type) {
+		case discord.ContainerComponent:
+			for _, sub := range v.Components {
+				totalComponents++
+				if td, ok := sub.(discord.TextDisplayComponent); ok {
+					totalTextRunes += utf8.RuneCountInString(td.Content)
+				}
+			}
+		case discord.ActionRowComponent:
+			totalComponents += len(v.Components)
+		case discord.TextDisplayComponent:
+			totalTextRunes += utf8.RuneCountInString(v.Content)
+		}
+	}
+	return totalComponents, totalTextRunes
+}
+
 func TestService_PollFullLifecycleAndDoubleSettleGuard(t *testing.T) {
 	db := setupTestDB(t)
 	svc := NewService(db)
@@ -190,7 +212,6 @@ func TestService_PollFullLifecycleAndDoubleSettleGuard(t *testing.T) {
 	if getBalance(t, db, guildID, u1) != 1400 {
 		t.Fatalf("expected u1 final balance=1400, got %d", getBalance(t, db, guildID, u1))
 	}
-	// Season net P&L check: u1 staked -300, won +700 => net +400; u2 staked -200 => net -200; owner -200
 	if got := getSeasonEarned(t, db, season.ID, u1); got != 400 {
 		t.Errorf("expected u1 season net=+400, got %d", got)
 	}
@@ -203,6 +224,87 @@ func TestService_PollFullLifecycleAndDoubleSettleGuard(t *testing.T) {
 	}
 	if _, _, err := svc.CancelSession(view.Session.ID); !stderrors.Is(err, ErrSessionTerminal) {
 		t.Fatalf("expected ErrSessionTerminal on cancel after finish, got %v", err)
+	}
+}
+
+func TestService_DeadlinesEnforcedBeforeSchedulerRuns(t *testing.T) {
+	db := setupTestDB(t)
+	svc := NewService(db)
+	guildID := snowflake.ID(1000)
+	owner := snowflake.ID(1)
+	u1 := snowflake.ID(2)
+	seedBalance(t, db, guildID, u1, 1000)
+
+	past := time.Now().Add(-1 * time.Minute)
+	raceView, err := svc.CreateRace(CreateRaceInput{
+		GuildID:       guildID,
+		ChannelID:     snowflake.ID(2000),
+		OwnerID:       owner,
+		Title:         "Expired Entry Race",
+		EntryDeadline: &past,
+	})
+	if err != nil {
+		t.Fatalf("CreateRace: %v", err)
+	}
+	if _, err := svc.EnterRace(raceView.Session.ID, u1, "LateRunner"); !stderrors.Is(err, ErrEntryClosed) {
+		t.Fatalf("expected ErrEntryClosed when entry_deadline passed, got %v", err)
+	}
+
+	pollView, err := svc.CreatePoll(CreatePollInput{
+		GuildID:      guildID,
+		ChannelID:    snowflake.ID(2000),
+		OwnerID:      owner,
+		Title:        "Expired Vote Poll",
+		Options:      []string{"A", "B"},
+		VoteDeadline: &past,
+	})
+	if err != nil {
+		t.Fatalf("CreatePoll: %v", err)
+	}
+	if _, err := svc.PlaceWager(pollView.Session.ID, u1, pollView.Options[0].Option.ID, 100); !stderrors.Is(err, ErrVotingClosed) {
+		t.Fatalf("expected ErrVotingClosed when vote_deadline passed, got %v", err)
+	}
+}
+
+func TestService_PanelNeedsSyncFlagLifecycle(t *testing.T) {
+	db := setupTestDB(t)
+	svc := NewService(db)
+	guildID := snowflake.ID(1000)
+
+	view, err := svc.CreatePoll(CreatePollInput{
+		GuildID:   guildID,
+		ChannelID: snowflake.ID(2000),
+		OwnerID:   snowflake.ID(1),
+		Title:     "Resync Test",
+		Options:   []string{"A", "B"},
+	})
+	if err != nil {
+		t.Fatalf("CreatePoll: %v", err)
+	}
+	if err := svc.SetMessageID(view.Session.ID, snowflake.ID(99999)); err != nil {
+		t.Fatalf("SetMessageID: %v", err)
+	}
+	if _, err := svc.CloseVoting(view.Session.ID); err != nil {
+		t.Fatalf("CloseVoting: %v", err)
+	}
+
+	ids, err := svc.FindSessionsNeedingPanelSync()
+	if err != nil {
+		t.Fatalf("FindSessionsNeedingPanelSync: %v", err)
+	}
+	if len(ids) != 1 || ids[0] != view.Session.ID {
+		t.Fatalf("expected session %s to need panel sync, got %v", view.Session.ID, ids)
+	}
+
+	if err := svc.MarkPanelSynced(view.Session.ID); err != nil {
+		t.Fatalf("MarkPanelSynced: %v", err)
+	}
+	ids, err = svc.FindSessionsNeedingPanelSync()
+	if err != nil {
+		t.Fatalf("FindSessionsNeedingPanelSync after mark: %v", err)
+	}
+	if len(ids) != 0 {
+		t.Fatalf("expected 0 sessions needing sync after MarkPanelSynced, got %d", len(ids))
 	}
 }
 
@@ -230,7 +332,6 @@ func TestService_AllowVoteChangeFalseRejectsSwitch(t *testing.T) {
 	if _, err := svc.PlaceWager(view.Session.ID, u1, view.Options[1].Option.ID, 200); !stderrors.Is(err, ErrCannotChangeOption) {
 		t.Fatalf("expected ErrCannotChangeOption, got %v", err)
 	}
-	// Increasing on the same option must still succeed
 	if _, err := svc.PlaceWager(view.Session.ID, u1, view.Options[0].Option.ID, 250); err != nil {
 		t.Fatalf("increase on same option failed: %v", err)
 	}
@@ -255,7 +356,7 @@ func TestService_RaceEntryDeadlineCancelRefundsPrizePoolEvenWithoutEntryFee(t *t
 		t.Fatalf("create season: %v", err)
 	}
 
-	past := time.Now().Add(-2 * time.Minute)
+	future := time.Now().Add(5 * time.Minute)
 	view, err := svc.CreateRace(CreateRaceInput{
 		GuildID:       guildID,
 		ChannelID:     channelID,
@@ -263,7 +364,7 @@ func TestService_RaceEntryDeadlineCancelRefundsPrizePoolEvenWithoutEntryFee(t *t
 		Title:         "Zero-fee Race",
 		EntryFee:      0,
 		PrizePool:     400,
-		EntryDeadline: &past,
+		EntryDeadline: &future,
 	})
 	if err != nil {
 		t.Fatalf("CreateRace failed: %v", err)
@@ -276,12 +377,16 @@ func TestService_RaceEntryDeadlineCancelRefundsPrizePoolEvenWithoutEntryFee(t *t
 		t.Fatalf("EnterRace failed: %v", err)
 	}
 
-	updatedView, settlement, transitioned, err := svc.ProcessExpiredEntry(view.Session.ID, time.Now())
+	// Simulate deadline elapsed by passing future + 1 minute
+	updatedView, settlement, transitioned, err := svc.ProcessExpiredEntry(view.Session.ID, future.Add(time.Minute))
 	if err != nil {
 		t.Fatalf("ProcessExpiredEntry failed: %v", err)
 	}
-	if !transitioned || updatedView.Session.Status != models.BetStatusCancelled {
-		t.Fatalf("expected cancelled transition, got transitioned=%v status=%v", transitioned, updatedView.Session.Status)
+	if !transitioned || updatedView == nil {
+		t.Fatalf("expected transitioned=true and non-nil updatedView, got transitioned=%v updatedView=%v", transitioned, updatedView)
+	}
+	if updatedView.Session.Status != models.BetStatusCancelled {
+		t.Fatalf("expected cancelled status, got %v", updatedView.Session.Status)
 	}
 	if settlement == nil || settlement.TotalCreditOut != 400 {
 		t.Fatalf("expected 400 refund, got %+v", settlement)
@@ -289,7 +394,6 @@ func TestService_RaceEntryDeadlineCancelRefundsPrizePoolEvenWithoutEntryFee(t *t
 	if getBalance(t, db, guildID, owner) != 1000 {
 		t.Fatalf("expected owner balance restored to 1000, got %d", getBalance(t, db, guildID, owner))
 	}
-	// Season net P&L after full cancel must be strictly 0
 	if got := getSeasonEarned(t, db, season.ID, owner); got != 0 {
 		t.Errorf("expected owner season net=0 after cancel, got %d", got)
 	}
@@ -319,38 +423,96 @@ func TestService_InsufficientBalanceDoesNotCreateSession(t *testing.T) {
 	}
 
 	var count int64
-	db.Model(&models.BetSession{}).Count(&count)
+	if err := db.Model(&models.BetSession{}).Count(&count).Error; err != nil {
+		t.Fatalf("failed to count sessions: %v", err)
+	}
 	if count != 0 {
 		t.Fatalf("expected 0 sessions created on insufficient balance, got %d", count)
 	}
 }
 
-func TestLayout_25OptionsStaysWithinDiscordComponentLimit(t *testing.T) {
+func TestDiscordAPILimits_MaxLoadPanelListAndResult(t *testing.T) {
+	// 1. 25 options each with 80-char label + 100-char title
+	longLabel := strings.Repeat("あ", models.MaxBetOptionLabelLength)
+	longTitle := strings.Repeat("題", models.MaxBetTitleLength)
 	opts := make([]OptionSummary, models.MaxBetOptions)
+	winnerLabels := make([]string, models.MaxBetOptions)
 	for i := range opts {
 		opts[i] = OptionSummary{
 			Option: models.BetSessionOption{
 				ID:       uuid.New(),
 				Position: i,
-				Label:    fmt.Sprintf("Option %d", i+1),
+				Label:    longLabel,
+				IsWinner: true,
 			},
-			WagerCount:  int64(i),
-			TotalAmount: int64(i * 100),
+			WagerCount:  999,
+			TotalAmount: 9999999,
 		}
+		winnerLabels[i] = longLabel
 	}
 	view := &SessionView{
 		Session: models.BetSession{
-			ID:      uuid.New(),
-			OwnerID: snowflake.ID(1),
-			Title:   "Max Options Poll",
-			Mode:    models.BetModePoll,
-			Status:  models.BetStatusVoting,
+			ID:              uuid.New(),
+			OwnerID:         snowflake.ID(1),
+			Title:           longTitle,
+			Mode:            models.BetModePoll,
+			Status:          models.BetStatusVoting,
+			AllowVoteChange: true,
+			PrizePool:       9999999,
 		},
-		Options: opts,
+		Options:      opts,
+		TotalWagers:  24975,
+		TotalBetPool: 249999975,
 	}
 
-	layout := buildSessionLayout(view, "pt", discord.LocaleJapanese)
+	layout := buildSessionLayout(view, "通貨名", discord.LocaleJapanese)
 	if len(layout) != 3 {
-		t.Fatalf("expected 3 top-level layout components (header, body, actionRow), got %d", len(layout))
+		t.Fatalf("expected 3 top-level layout components, got %d", len(layout))
+	}
+	totalComps, totalText := countLayoutComponentsAndText(layout)
+	if totalComps > discordMaxComponentsTotal {
+		t.Errorf("panel total components %d exceeds Discord limit %d", totalComps, discordMaxComponentsTotal)
+	}
+	if totalText > discordMaxTextDisplayTotal {
+		t.Errorf("panel total TextDisplay runes %d exceeds Discord limit %d", totalText, discordMaxTextDisplayTotal)
+	}
+
+	// 2. 25 winners x 80-char labels -> settlement announcement must stay <= 2,000 chars
+	announcement := buildSettlementAnnouncement(&SettlementResult{
+		WinnerLabels: winnerLabels,
+		TotalBetPool: 249999975,
+		PrizePool:    9999999,
+		EntryFeePool: 100000,
+	}, "通貨名", discord.LocaleJapanese)
+	if n := utf8.RuneCountInString(announcement); n > discordMaxMessageContentChars {
+		t.Errorf("settlement announcement length %d exceeds Discord 2,000-char Content limit", n)
+	}
+
+	// 3. /bet list with 25 sessions each with 100-char title + jump links -> every page <= 4,000 chars & <= 40 components
+	sessions := make([]models.BetSession, 25)
+	for i := range sessions {
+		sessions[i] = models.BetSession{
+			ID:        uuid.New(),
+			GuildID:   snowflake.ID(123456789012345678),
+			ChannelID: snowflake.ID(234567890123456789),
+			MessageID: snowflake.ID(345678901234567890),
+			Title:     longTitle,
+			Mode:      models.BetModeRace,
+			Status:    models.BetStatusVoting,
+		}
+	}
+	pages := buildListPages(sessions, discord.LocaleJapanese)
+	if len(pages) < 2 {
+		t.Fatalf("expected 25 max-length sessions to be split across >= 2 pages, got %d", len(pages))
+	}
+	for idx := range pages {
+		pageLayout := buildListPageLayout(pages, idx, discord.LocaleJapanese)
+		pComps, pText := countLayoutComponentsAndText(pageLayout)
+		if pComps > discordMaxComponentsTotal {
+			t.Errorf("list page %d components %d exceeds Discord limit %d", idx, pComps, discordMaxComponentsTotal)
+		}
+		if pText > discordMaxTextDisplayTotal {
+			t.Errorf("list page %d TextDisplay runes %d exceeds Discord limit %d", idx, pText, discordMaxTextDisplayTotal)
+		}
 	}
 }

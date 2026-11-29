@@ -4,9 +4,11 @@ import (
 	stderrors "errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/discord"
@@ -23,6 +25,24 @@ import (
 	"github.com/sabafly/gobot/internal/i18n"
 )
 
+const (
+	// maxDeadlineMinutes prevents time.Duration(mins) * time.Minute from overflowing int64.
+	maxDeadlineMinutes = math.MaxInt64 / int64(time.Minute)
+	setMessageRetries  = 3
+)
+
+// panelPostError distinguishes whether compensation cancellation succeeded after a panel post or SetMessageID failure.
+type panelPostError struct {
+	SessionID           uuid.UUID
+	Compensated         bool
+	CompensationFailure error
+	Cause               error
+}
+
+func (e *panelPostError) Error() string {
+	return fmt.Sprintf("panel post failed for session %s (compensated=%t): %v", e.SessionID, e.Compensated, e.Cause)
+}
+
 // --- Slash Command Handlers ---
 
 func handleCreateCommand(_ *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
@@ -38,41 +58,41 @@ func handleCreateCommand(_ *components.Components, event *events.ApplicationComm
 		customID := fmt.Sprintf("bet:create_poll:%t", allowVoteChange)
 		if err := event.Modal(discordutil.NewModalCreateBuilder().
 			SetCustomID(customID).
-			SetTitle(i18n.TranslateText(locale, "command.bet.modal.create_poll.title")).
+			SetTitle(truncateRunes(i18n.TranslateText(locale, "command.bet.modal.create_poll.title"), discordMaxModalTitleChars)).
 			SetComponents(
-				discord.NewLabel(i18n.TranslateText(locale, "command.bet.modal.create_poll.input.title.label"),
+				discord.NewLabel(truncateRunes(i18n.TranslateText(locale, "command.bet.modal.create_poll.input.title.label"), discordMaxLabelChars),
 					discord.TextInputComponent{
 						CustomID:    "title",
 						Style:       discord.TextInputStyleShort,
-						Placeholder: i18n.TranslateText(locale, "command.bet.modal.create_poll.input.title.placeholder"),
+						Placeholder: truncateRunes(i18n.TranslateText(locale, "command.bet.modal.create_poll.input.title.placeholder"), 100),
 						Required:    true,
 						MinLength:   new(1),
 						MaxLength:   models.MaxBetTitleLength,
-						Value:       title,
+						Value:       truncateRunes(title, models.MaxBetTitleLength),
 					}),
-				discord.NewLabel(i18n.TranslateText(locale, "command.bet.modal.create_poll.input.options.label"),
+				discord.NewLabel(truncateRunes(i18n.TranslateText(locale, "command.bet.modal.create_poll.input.options.label"), discordMaxLabelChars),
 					discord.TextInputComponent{
 						CustomID:    "options",
 						Style:       discord.TextInputStyleParagraph,
-						Placeholder: i18n.TranslateText(locale, "command.bet.modal.create_poll.input.options.placeholder"),
+						Placeholder: truncateRunes(i18n.TranslateText(locale, "command.bet.modal.create_poll.input.options.placeholder"), 100),
 						Required:    true,
 						MinLength:   new(3),
 						MaxLength:   4000,
 					}),
-				discord.NewLabel(i18n.TranslateText(locale, "command.bet.modal.create_poll.input.prize_pool.label"),
+				discord.NewLabel(truncateRunes(i18n.TranslateText(locale, "command.bet.modal.create_poll.input.prize_pool.label"), discordMaxLabelChars),
 					discord.TextInputComponent{
 						CustomID:    "prize_pool",
 						Style:       discord.TextInputStyleShort,
-						Placeholder: i18n.TranslateText(locale, "command.bet.modal.create_poll.input.prize_pool.placeholder"),
+						Placeholder: truncateRunes(i18n.TranslateText(locale, "command.bet.modal.create_poll.input.prize_pool.placeholder"), 100),
 						Required:    false,
 						MinLength:   new(1),
 						MaxLength:   12,
 					}),
-				discord.NewLabel(i18n.TranslateText(locale, "command.bet.modal.create_poll.input.deadline.label"),
+				discord.NewLabel(truncateRunes(i18n.TranslateText(locale, "command.bet.modal.create_poll.input.deadline.label"), discordMaxLabelChars),
 					discord.TextInputComponent{
 						CustomID:    "vote_deadline",
 						Style:       discord.TextInputStyleShort,
-						Placeholder: i18n.TranslateText(locale, "command.bet.modal.create_poll.input.deadline.placeholder"),
+						Placeholder: truncateRunes(i18n.TranslateText(locale, "command.bet.modal.create_poll.input.deadline.placeholder"), 100),
 						Required:    false,
 						MinLength:   new(1),
 						MaxLength:   10,
@@ -87,50 +107,50 @@ func handleCreateCommand(_ *components.Components, event *events.ApplicationComm
 		customID := fmt.Sprintf("bet:create_race:%t", allowVoteChange)
 		if err := event.Modal(discordutil.NewModalCreateBuilder().
 			SetCustomID(customID).
-			SetTitle(i18n.TranslateText(locale, "command.bet.modal.create_race.title")).
+			SetTitle(truncateRunes(i18n.TranslateText(locale, "command.bet.modal.create_race.title"), discordMaxModalTitleChars)).
 			SetComponents(
-				discord.NewLabel(i18n.TranslateText(locale, "command.bet.modal.create_race.input.title.label"),
+				discord.NewLabel(truncateRunes(i18n.TranslateText(locale, "command.bet.modal.create_race.input.title.label"), discordMaxLabelChars),
 					discord.TextInputComponent{
 						CustomID:    "title",
 						Style:       discord.TextInputStyleShort,
-						Placeholder: i18n.TranslateText(locale, "command.bet.modal.create_race.input.title.placeholder"),
+						Placeholder: truncateRunes(i18n.TranslateText(locale, "command.bet.modal.create_race.input.title.placeholder"), 100),
 						Required:    true,
 						MinLength:   new(1),
 						MaxLength:   models.MaxBetTitleLength,
-						Value:       title,
+						Value:       truncateRunes(title, models.MaxBetTitleLength),
 					}),
-				discord.NewLabel(i18n.TranslateText(locale, "command.bet.modal.create_race.input.entry_fee.label"),
+				discord.NewLabel(truncateRunes(i18n.TranslateText(locale, "command.bet.modal.create_race.input.entry_fee.label"), discordMaxLabelChars),
 					discord.TextInputComponent{
 						CustomID:    "entry_fee",
 						Style:       discord.TextInputStyleShort,
-						Placeholder: i18n.TranslateText(locale, "command.bet.modal.create_race.input.entry_fee.placeholder"),
+						Placeholder: truncateRunes(i18n.TranslateText(locale, "command.bet.modal.create_race.input.entry_fee.placeholder"), 100),
 						Required:    false,
 						MinLength:   new(1),
 						MaxLength:   12,
 					}),
-				discord.NewLabel(i18n.TranslateText(locale, "command.bet.modal.create_race.input.prize_pool.label"),
+				discord.NewLabel(truncateRunes(i18n.TranslateText(locale, "command.bet.modal.create_race.input.prize_pool.label"), discordMaxLabelChars),
 					discord.TextInputComponent{
 						CustomID:    "prize_pool",
 						Style:       discord.TextInputStyleShort,
-						Placeholder: i18n.TranslateText(locale, "command.bet.modal.create_race.input.prize_pool.placeholder"),
+						Placeholder: truncateRunes(i18n.TranslateText(locale, "command.bet.modal.create_race.input.prize_pool.placeholder"), 100),
 						Required:    false,
 						MinLength:   new(1),
 						MaxLength:   12,
 					}),
-				discord.NewLabel(i18n.TranslateText(locale, "command.bet.modal.create_race.input.entry_deadline.label"),
+				discord.NewLabel(truncateRunes(i18n.TranslateText(locale, "command.bet.modal.create_race.input.entry_deadline.label"), discordMaxLabelChars),
 					discord.TextInputComponent{
 						CustomID:    "entry_deadline",
 						Style:       discord.TextInputStyleShort,
-						Placeholder: i18n.TranslateText(locale, "command.bet.modal.create_race.input.entry_deadline.placeholder"),
+						Placeholder: truncateRunes(i18n.TranslateText(locale, "command.bet.modal.create_race.input.entry_deadline.placeholder"), 100),
 						Required:    false,
 						MinLength:   new(1),
 						MaxLength:   10,
 					}),
-				discord.NewLabel(i18n.TranslateText(locale, "command.bet.modal.create_race.input.vote_deadline.label"),
+				discord.NewLabel(truncateRunes(i18n.TranslateText(locale, "command.bet.modal.create_race.input.vote_deadline.label"), discordMaxLabelChars),
 					discord.TextInputComponent{
 						CustomID:    "vote_deadline",
 						Style:       discord.TextInputStyleShort,
-						Placeholder: i18n.TranslateText(locale, "command.bet.modal.create_race.input.vote_deadline.placeholder"),
+						Placeholder: truncateRunes(i18n.TranslateText(locale, "command.bet.modal.create_race.input.vote_deadline.placeholder"), 100),
 						Required:    false,
 						MinLength:   new(1),
 						MaxLength:   10,
@@ -162,32 +182,46 @@ func handleListCommand(c *components.Components, event *events.ApplicationComman
 		return respondEphemeralError(event, i18n.TranslateText(locale, "command.bet.message.list_empty"))
 	}
 
-	var lines []string
-	for _, s := range sessions {
-		link := ""
-		if s.MessageID != 0 {
-			link = fmt.Sprintf(" — [Jump](https://discord.com/channels/%d/%d/%d)", s.GuildID, s.ChannelID, s.MessageID)
-		}
-		lines = append(lines, fmt.Sprintf("%s **%s** (%s / %s)%s",
-			statusEmoji[s.Status],
-			s.Title,
-			modeDisplayText(s.Mode, locale),
-			statusText(s.Status, locale),
-			link,
-		))
-	}
-
-	container := discord.NewContainer(
-		discord.NewTextDisplay(i18n.TranslateText(locale, "command.bet.message.list_title")),
-		discord.NewSmallSeparator(),
-		discord.NewTextDisplay(strings.Join(lines, "\n")),
-	).WithAccentColor(0x3498DB)
+	pages := buildListPages(sessions, locale)
+	layout := buildListPageLayout(pages, 0, locale)
 
 	if err := event.CreateMessage(discordutil.NewMessageBuilder().
 		SetIsComponentsV2(true).
-		SetComponents(container).
+		SetComponents(layout...).
 		SetFlags(discord.MessageFlagEphemeral).
 		BuildCreate()); err != nil {
+		return errors.NewError(err)
+	}
+	return nil
+}
+
+func handleListPageButton(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
+	if event.GuildID() == nil {
+		return errors.NewError(fmt.Errorf("this command can only be used in a guild"))
+	}
+	locale := event.Locale()
+	parts := strings.Split(event.Data.CustomID(), ":")
+	if len(parts) < 3 {
+		return errors.NewError(fmt.Errorf("invalid custom ID: %s", event.Data.CustomID()))
+	}
+	pageIdx, err := strconv.Atoi(parts[2])
+	if err != nil {
+		pageIdx = 0
+	}
+
+	svc := NewService(c.GormDB())
+	sessions, err := svc.ListActiveSessions(*event.GuildID(), 25)
+	if err != nil {
+		return errors.NewError(err)
+	}
+
+	pages := buildListPages(sessions, locale)
+	layout := buildListPageLayout(pages, pageIdx, locale)
+
+	if err := event.UpdateMessage(discordutil.NewMessageBuilder().
+		SetIsComponentsV2(true).
+		SetComponents(layout...).
+		BuildUpdate()); err != nil {
 		return errors.NewError(err)
 	}
 	return nil
@@ -221,7 +255,6 @@ func handleInfoCommand(c *components.Components, event *events.ApplicationComman
 		return errors.NewError(err)
 	}
 
-	// Reuse panel header + body (without interactive buttons) plus user's wager info
 	panelComponents := buildSessionLayout(view, cName, locale)
 	infoComponents := make([]discord.LayoutComponent, 0, 3)
 	for _, comp := range panelComponents {
@@ -244,6 +277,7 @@ func handleInfoCommand(c *components.Components, event *events.ApplicationComman
 		myInfo += fmt.Sprintf("\n[Jump](https://discord.com/channels/%d/%d/%d)",
 			view.Session.GuildID, view.Session.ChannelID, view.Session.MessageID)
 	}
+	myInfo = truncateRunes(myInfo, 300)
 	infoComponents = append(infoComponents, discord.NewContainer(
 		discord.NewTextDisplay(myInfo),
 	).WithAccentColor(0x5865F2))
@@ -287,26 +321,19 @@ func handleCancelCommand(c *components.Components, event *events.ApplicationComm
 		return errors.NewError(err)
 	}
 
+	cName := currencyCmd.GetCurrencyName(c, *event.GuildID())
 	view, settlement, err := svc.CancelSession(sessionID)
 	if err != nil {
-		return respondDeferredDomainError(event, locale, currencyCmd.GetCurrencyName(c, *event.GuildID()), err)
+		return respondDeferredDomainError(event, locale, cName, err)
 	}
 
-	cName := currencyCmd.GetCurrencyName(c, *event.GuildID())
-	if err := updatePanelMessage(event.Client(), view, cName, sessionLocale(view.Session.Locale)); err != nil {
-		slog.Error("failed to update bet panel on /bet cancel", "sessionID", sessionID, "error", err)
-	}
+	syncPanelMessage(svc, event.Client(), view, cName, sessionLocale(view.Session.Locale))
 	go sendSettlementDMs(c.GormDB(), event.Client(), view.Session, settlement, cName)
 
-	if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
-		SetContent(i18n.TranslateText(locale, "command.bet.message.cancelled", map[string]any{
-			"currency_name": cName,
-			"amount":        settlement.TotalCreditOut,
-		})).
-		SetFlags(discord.MessageFlagEphemeral)); err != nil {
-		return errors.NewError(err)
-	}
-	return nil
+	return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.message.cancelled", map[string]any{
+		"currency_name": cName,
+		"amount":        settlement.TotalCreditOut,
+	}))
 }
 
 // --- Autocomplete Handlers ---
@@ -343,7 +370,7 @@ func sessionAutocomplete(c *components.Components, event *events.AutocompleteInt
 		if query != "" && !strings.Contains(strings.ToLower(s.Title), query) && !strings.Contains(strings.ToLower(s.ID.String()), query) {
 			continue
 		}
-		name := truncateRunes(fmt.Sprintf("%s %s (%s)", statusEmoji[s.Status], s.Title, s.Mode), 100)
+		name := truncateRunes(fmt.Sprintf("%s %s (%s)", statusEmoji[s.Status], s.Title, s.Mode), discordMaxAutocompleteName)
 		choices = append(choices, discord.AutocompleteChoiceString{
 			Name:  name,
 			Value: s.ID.String(),
@@ -381,9 +408,14 @@ func handleCreatePollModal(c *components.Components, event *events.ModalSubmitIn
 		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.invalid_prize_pool"))
 	}
 
-	voteDeadline, err := parseOptionalDeadlineMinutes(event.Data, "vote_deadline")
+	voteMins, err := parseOptionalDeadlineMinutes(event.Data, "vote_deadline")
 	if err != nil {
 		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.invalid_deadline"))
+	}
+	var voteDeadline *time.Time
+	if voteMins != nil {
+		t := time.Now().Add(time.Duration(*voteMins) * time.Minute)
+		voteDeadline = &t
 	}
 
 	rawOptions := strings.Split(event.Data.Text("options"), "\n")
@@ -404,8 +436,7 @@ func handleCreatePollModal(c *components.Components, event *events.ModalSubmitIn
 	}
 
 	if err := postPanelOrCompensate(svc, event.Client(), view, cName, locale); err != nil {
-		slog.Error("failed to post poll panel (compensated)", "sessionID", view.Session.ID, "error", err)
-		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.post_failed"))
+		return respondPanelPostError(event, locale, err)
 	}
 
 	return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.message.created"))
@@ -437,14 +468,30 @@ func handleCreateRaceModal(c *components.Components, event *events.ModalSubmitIn
 		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.invalid_prize_pool"))
 	}
 
-	entryDeadline, err := parseOptionalDeadlineMinutes(event.Data, "entry_deadline")
+	entryMins, err := parseOptionalDeadlineMinutes(event.Data, "entry_deadline")
 	if err != nil {
 		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.invalid_entry_deadline"))
 	}
 
-	voteDeadline, err := parseOptionalDeadlineMinutes(event.Data, "vote_deadline")
+	voteMins, err := parseOptionalDeadlineMinutes(event.Data, "vote_deadline")
 	if err != nil {
 		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.invalid_vote_deadline"))
+	}
+
+	// Compare raw minutes before generating timestamps so identical values (e.g. 30 and 30) are always rejected.
+	if entryMins != nil && voteMins != nil && *voteMins <= *entryMins {
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.invalid_vote_deadline"))
+	}
+
+	now := time.Now()
+	var entryDeadline, voteDeadline *time.Time
+	if entryMins != nil {
+		t := now.Add(time.Duration(*entryMins) * time.Minute)
+		entryDeadline = &t
+	}
+	if voteMins != nil {
+		t := now.Add(time.Duration(*voteMins) * time.Minute)
+		voteDeadline = &t
 	}
 
 	svc := NewService(c.GormDB())
@@ -465,8 +512,7 @@ func handleCreateRaceModal(c *components.Components, event *events.ModalSubmitIn
 	}
 
 	if err := postPanelOrCompensate(svc, event.Client(), view, cName, locale); err != nil {
-		slog.Error("failed to post race panel (compensated)", "sessionID", view.Session.ID, "error", err)
-		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.post_failed"))
+		return respondPanelPostError(event, locale, err)
 	}
 
 	return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.message.race_created"))
@@ -510,9 +556,7 @@ func handleWagerModal(c *components.Components, event *events.ModalSubmitInterac
 		return respondDeferredDomainError(event, locale, cName, err)
 	}
 
-	if err := updatePanelMessage(event.Client(), res.View, cName, sessionLocale(res.View.Session.Locale)); err != nil {
-		slog.Error("failed to update bet panel after wager", "sessionID", sessionID, "error", err)
-	}
+	syncPanelMessage(svc, event.Client(), res.View, cName, sessionLocale(res.View.Session.Locale))
 
 	msgKey := "command.bet.message.voted"
 	if res.Updated {
@@ -565,41 +609,47 @@ func handleDecideModal(c *components.Components, event *events.ModalSubmitIntera
 		return respondDeferredDomainError(event, locale, cName, err)
 	}
 
-	if err := updatePanelMessage(event.Client(), view, cName, sessionLocale(view.Session.Locale)); err != nil {
-		slog.Error("failed to update bet panel after settlement", "sessionID", sessionID, "error", err)
-	}
+	syncPanelMessage(svc, event.Client(), view, cName, sessionLocale(view.Session.Locale))
 	go sendSettlementDMs(c.GormDB(), event.Client(), view.Session, settlement, cName)
+
+	resultMsg := buildSettlementAnnouncement(settlement, cName, locale)
+	if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
+		SetContent(resultMsg)); err != nil {
+		return errors.NewError(err)
+	}
+	return nil
+}
+
+// buildSettlementAnnouncement builds the public result message strictly within Discord's 2,000-char Content limit.
+func buildSettlementAnnouncement(settlement *SettlementResult, currencyName string, locale discord.Locale) string {
+	// Reserve 450 runes for the surrounding localized template and numeric pool values.
+	winnersText := formatWinnerSummary(settlement.WinnerLabels, resultContentBudget-450, locale)
 
 	var resultMsg string
 	if settlement.BurnedBetPool > 0 {
 		resultMsg = i18n.TranslateText(locale, "command.bet.message.result_no_winners", map[string]any{
-			"currency_name": cName,
-			"winners":       strings.Join(settlement.WinnerLabels, ", "),
+			"currency_name": currencyName,
+			"winners":       winnersText,
 			"burned_pool":   settlement.BurnedBetPool,
 			"entry_pool":    settlement.EntryFeePool,
 			"prize_pool":    settlement.PrizePool,
 		})
 	} else if settlement.EntryFeePool > 0 || settlement.PrizePool > 0 {
 		resultMsg = i18n.TranslateText(locale, "command.bet.message.result_with_pools", map[string]any{
-			"currency_name": cName,
-			"winners":       strings.Join(settlement.WinnerLabels, ", "),
+			"currency_name": currencyName,
+			"winners":       winnersText,
 			"total_pool":    settlement.TotalBetPool,
 			"entry_pool":    settlement.EntryFeePool,
 			"prize_pool":    settlement.PrizePool,
 		})
 	} else {
 		resultMsg = i18n.TranslateText(locale, "command.bet.message.result", map[string]any{
-			"currency_name": cName,
-			"winners":       strings.Join(settlement.WinnerLabels, ", "),
+			"currency_name": currencyName,
+			"winners":       winnersText,
 			"total_pool":    settlement.TotalBetPool,
 		})
 	}
-
-	if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
-		SetContent(resultMsg)); err != nil {
-		return errors.NewError(err)
-	}
-	return nil
+	return truncateRunes(resultMsg, discordMaxMessageContentChars)
 }
 
 // --- Component (Button) Handlers ---
@@ -625,9 +675,7 @@ func handleEntryButton(c *components.Components, event *events.ComponentInteract
 		return respondDeferredDomainError(event, locale, cName, err)
 	}
 
-	if err := updatePanelMessage(event.Client(), view, cName, sessionLocale(view.Session.Locale)); err != nil {
-		slog.Error("failed to update bet panel after race entry", "sessionID", sessionID, "error", err)
-	}
+	syncPanelMessage(svc, event.Client(), view, cName, sessionLocale(view.Session.Locale))
 
 	if view.Session.EntryFee > 0 {
 		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.message.entered_with_fee", map[string]any{
@@ -667,9 +715,7 @@ func handleStartVoteButton(c *components.Components, event *events.ComponentInte
 		return respondDeferredDomainError(event, locale, cName, err)
 	}
 
-	if err := updatePanelMessage(event.Client(), view, cName, sessionLocale(view.Session.Locale)); err != nil {
-		slog.Error("failed to update bet panel on start vote", "sessionID", sessionID, "error", err)
-	}
+	syncPanelMessage(svc, event.Client(), view, cName, sessionLocale(view.Session.Locale))
 
 	return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.message.vote_started"))
 }
@@ -692,7 +738,7 @@ func handleWagerButton(c *components.Components, event *events.ComponentInteract
 		}
 		return errors.NewError(err)
 	}
-	if view.Session.Status != models.BetStatusVoting {
+	if view.Session.Status != models.BetStatusVoting || (view.Session.VoteDeadline != nil && !time.Now().Before(*view.Session.VoteDeadline)) {
 		return respondEphemeralError(event, i18n.TranslateText(locale, "command.bet.error.voting_closed"))
 	}
 	if len(view.Options) == 0 {
@@ -721,10 +767,17 @@ func handleWagerButton(c *components.Components, event *events.ComponentInteract
 		"total_amount":  view.TotalBetPool,
 	}))
 
-	selectOptions := make([]discord.StringSelectMenuOption, 0, len(view.Options))
+	selectOptions := make([]discord.StringSelectMenuOption, 0, min(len(view.Options), models.MaxBetOptions))
 	for _, item := range view.Options {
+		if len(selectOptions) >= models.MaxBetOptions {
+			break
+		}
+		label := truncateRunes(item.Option.Label, discordMaxSelectLabelChars)
+		if utf8.RuneCountInString(label) == 0 {
+			label = fmt.Sprintf("#%d", item.Option.Position+1)
+		}
 		opt := discord.StringSelectMenuOption{
-			Label: truncateRunes(item.Option.Label, 100),
+			Label: label,
 			Value: item.Option.ID.String(),
 		}
 		if existing != nil && existing.OptionID == item.Option.ID {
@@ -735,26 +788,26 @@ func handleWagerButton(c *components.Components, event *events.ComponentInteract
 
 	if err := event.Modal(discordutil.NewModalCreateBuilder().
 		SetCustomID(fmt.Sprintf("bet:wager:%s", sessionID)).
-		SetTitle(truncateRunes(i18n.TranslateText(locale, "command.bet.modal.vote.title"), 45)).
+		SetTitle(truncateRunes(i18n.TranslateText(locale, "command.bet.modal.vote.title"), discordMaxModalTitleChars)).
 		SetComponents(
-			discord.NewTextDisplay(strings.Join(statusLines, "\n")),
-			discord.NewLabel(i18n.TranslateText(locale, "command.bet.modal.vote.input.option.label"),
+			discord.NewTextDisplay(truncateRunes(strings.Join(statusLines, "\n"), 1000)),
+			discord.NewLabel(truncateRunes(i18n.TranslateText(locale, "command.bet.modal.vote.input.option.label"), discordMaxLabelChars),
 				discord.StringSelectMenuComponent{
 					CustomID:    "option",
-					Placeholder: i18n.TranslateText(locale, "command.bet.modal.vote.input.option.placeholder"),
+					Placeholder: truncateRunes(i18n.TranslateText(locale, "command.bet.modal.vote.input.option.placeholder"), 150),
 					Options:     selectOptions,
 					MinValues:   new(1),
 					MaxValues:   1,
 				}),
-			discord.NewLabel(i18n.TranslateText(locale, "command.bet.modal.vote.input.amount.label"),
+			discord.NewLabel(truncateRunes(i18n.TranslateText(locale, "command.bet.modal.vote.input.amount.label"), discordMaxLabelChars),
 				discord.TextInputComponent{
 					CustomID:    "amount",
 					Style:       discord.TextInputStyleShort,
-					Placeholder: i18n.TranslateText(locale, "command.bet.modal.vote.input.amount.placeholder"),
+					Placeholder: truncateRunes(i18n.TranslateText(locale, "command.bet.modal.vote.input.amount.placeholder"), 100),
 					Required:    true,
 					MinLength:   new(1),
 					MaxLength:   12,
-					Value:       defaultAmount,
+					Value:       truncateRunes(defaultAmount, 12),
 				}),
 		).
 		Build()); err != nil {
@@ -792,9 +845,8 @@ func handleCloseVoteButton(c *components.Components, event *events.ComponentInte
 		return respondDeferredDomainError(event, locale, cName, err)
 	}
 
-	if err := updatePanelMessage(event.Client(), view, cName, sessionLocale(view.Session.Locale)); err != nil {
-		slog.Error("failed to update bet panel on close vote", "sessionID", sessionID, "error", err)
-	}
+	// If panel update fails transiently, PanelNeedsSync remains true and the scheduler will retry automatically.
+	syncPanelMessage(svc, event.Client(), view, cName, sessionLocale(view.Session.Locale))
 
 	return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.message.closed"))
 }
@@ -824,11 +876,17 @@ func handleDecideButton(c *components.Components, event *events.ComponentInterac
 		return respondEphemeralError(event, i18n.TranslateText(locale, "command.bet.error.invalid_transition"))
 	}
 
-	// Only real options (max 25) appear here; cancellation is handled by the dedicated Cancel button / /bet cancel.
-	selectOptions := make([]discord.StringSelectMenuOption, 0, len(view.Options))
+	selectOptions := make([]discord.StringSelectMenuOption, 0, min(len(view.Options), models.MaxBetOptions))
 	for _, item := range view.Options {
+		if len(selectOptions) >= models.MaxBetOptions {
+			break
+		}
+		label := truncateRunes(item.Option.Label, discordMaxSelectLabelChars)
+		if utf8.RuneCountInString(label) == 0 {
+			label = fmt.Sprintf("#%d", item.Option.Position+1)
+		}
 		selectOptions = append(selectOptions, discord.StringSelectMenuOption{
-			Label: truncateRunes(item.Option.Label, 100),
+			Label: label,
 			Value: item.Option.ID.String(),
 		})
 	}
@@ -838,12 +896,12 @@ func handleDecideButton(c *components.Components, event *events.ComponentInterac
 
 	if err := event.Modal(discordutil.NewModalCreateBuilder().
 		SetCustomID(fmt.Sprintf("bet:decide:%s", sessionID)).
-		SetTitle(i18n.TranslateText(locale, "command.bet.modal.decide.title")).
+		SetTitle(truncateRunes(i18n.TranslateText(locale, "command.bet.modal.decide.title"), discordMaxModalTitleChars)).
 		SetComponents(
-			discord.NewLabel(i18n.TranslateText(locale, "command.bet.modal.decide.input.winner.label"),
+			discord.NewLabel(truncateRunes(i18n.TranslateText(locale, "command.bet.modal.decide.input.winner.label"), discordMaxLabelChars),
 				discord.StringSelectMenuComponent{
 					CustomID:    "winner",
-					Placeholder: i18n.TranslateText(locale, "command.bet.modal.decide.input.winner.placeholder"),
+					Placeholder: truncateRunes(i18n.TranslateText(locale, "command.bet.modal.decide.input.winner.placeholder"), 150),
 					Options:     selectOptions,
 					MinValues:   new(1),
 					MaxValues:   len(selectOptions),
@@ -884,9 +942,7 @@ func handleCancelButton(c *components.Components, event *events.ComponentInterac
 		return respondDeferredDomainError(event, locale, cName, err)
 	}
 
-	if err := updatePanelMessage(event.Client(), view, cName, sessionLocale(view.Session.Locale)); err != nil {
-		slog.Error("failed to update bet panel on cancel button", "sessionID", sessionID, "error", err)
-	}
+	syncPanelMessage(svc, event.Client(), view, cName, sessionLocale(view.Session.Locale))
 	go sendSettlementDMs(c.GormDB(), event.Client(), view.Session, settlement, cName)
 
 	return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.message.cancelled", map[string]any{
@@ -919,8 +975,9 @@ func canManageSession(c *components.Components, client *bot.Client, guildID snow
 	})
 }
 
-// postPanelOrCompensate posts the session panel to Discord; if posting fails, it compensates by cancelling
-// the session so any deducted prize pool is immediately refunded.
+// postPanelOrCompensate posts the session panel to Discord and persists its message ID (with bounded retries).
+// If posting or saving the message ID fails permanently, it cleans up any posted message and attempts to cancel
+// and refund the session, reporting accurately whether compensation succeeded.
 func postPanelOrCompensate(svc *Service, client *bot.Client, view *SessionView, currencyName string, locale discord.Locale) error {
 	layout := buildSessionLayout(view, currencyName, locale)
 	msg, err := client.Rest.CreateMessage(view.Session.ChannelID, discordutil.NewMessageBuilder().
@@ -928,15 +985,46 @@ func postPanelOrCompensate(svc *Service, client *bot.Client, view *SessionView, 
 		SetComponents(layout...).
 		BuildCreate())
 	if err != nil {
-		if _, _, cancelErr := svc.CancelSession(view.Session.ID); cancelErr != nil {
+		_, _, cancelErr := svc.CancelSession(view.Session.ID)
+		if cancelErr != nil {
 			slog.Error("failed to compensate bet session after panel post failure", "sessionID", view.Session.ID, "error", cancelErr)
+			return &panelPostError{SessionID: view.Session.ID, Compensated: false, CompensationFailure: cancelErr, Cause: err}
 		}
-		return err
+		return &panelPostError{SessionID: view.Session.ID, Compensated: true, Cause: err}
 	}
-	if err := svc.SetMessageID(view.Session.ID, msg.ID); err != nil {
-		slog.Error("failed to save bet message ID", "sessionID", view.Session.ID, "messageID", msg.ID, "error", err)
+
+	var saveErr error
+	for attempt := 1; attempt <= setMessageRetries; attempt++ {
+		if saveErr = svc.SetMessageID(view.Session.ID, msg.ID); saveErr == nil {
+			return nil
+		}
+		slog.Warn("retrying SetMessageID for bet session", "sessionID", view.Session.ID, "messageID", msg.ID, "attempt", attempt, "error", saveErr)
 	}
-	return nil
+
+	// Unable to save message ID: delete the orphaned Discord panel and cancel/refund the session.
+	if delErr := client.Rest.DeleteMessage(view.Session.ChannelID, msg.ID); delErr != nil {
+		slog.Error("failed to delete orphaned bet panel after SetMessageID failure", "sessionID", view.Session.ID, "messageID", msg.ID, "error", delErr)
+	}
+	_, _, cancelErr := svc.CancelSession(view.Session.ID)
+	if cancelErr != nil {
+		slog.Error("failed to compensate bet session after SetMessageID failure", "sessionID", view.Session.ID, "error", cancelErr)
+		return &panelPostError{SessionID: view.Session.ID, Compensated: false, CompensationFailure: cancelErr, Cause: saveErr}
+	}
+	return &panelPostError{SessionID: view.Session.ID, Compensated: true, Cause: saveErr}
+}
+
+func respondPanelPostError(event any, locale discord.Locale, err error) errors.Error {
+	var postErr *panelPostError
+	if stderrors.As(err, &postErr) {
+		slog.Error("bet panel post/persist failed", "sessionID", postErr.SessionID, "compensated", postErr.Compensated, "error", postErr.Cause)
+		if postErr.Compensated {
+			return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.post_failed"))
+		}
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.post_failed_uncompensated", map[string]any{
+			"session_id": postErr.SessionID.String(),
+		}))
+	}
+	return errors.NewError(err)
 }
 
 func updatePanelMessage(client *bot.Client, view *SessionView, currencyName string, locale discord.Locale) error {
@@ -979,22 +1067,22 @@ func parseOptionalNonNegativeInt64(data discord.ModalSubmitInteractionData, fiel
 	return val, nil
 }
 
-func parseOptionalDeadlineMinutes(data discord.ModalSubmitInteractionData, field string) (*time.Time, error) {
+// parseOptionalDeadlineMinutes parses a positive integer number of minutes and rejects values that would overflow time.Duration.
+func parseOptionalDeadlineMinutes(data discord.ModalSubmitInteractionData, field string) (*int64, error) {
 	raw, ok := data.OptText(field)
 	if !ok || strings.TrimSpace(raw) == "" {
 		return nil, nil
 	}
-	mins, err := strconv.Atoi(strings.TrimSpace(raw))
-	if err != nil || mins <= 0 {
+	mins, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || mins <= 0 || mins > maxDeadlineMinutes {
 		return nil, ErrInvalidDeadline
 	}
-	t := time.Now().Add(time.Duration(mins) * time.Minute)
-	return &t, nil
+	return &mins, nil
 }
 
 func respondEphemeralError(event any, content string) errors.Error {
 	if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
-		SetContent(content).
+		SetContent(truncateRunes(content, discordMaxMessageContentChars)).
 		SetFlags(discord.MessageFlagEphemeral)); err != nil {
 		return errors.NewError(err)
 	}
@@ -1048,6 +1136,8 @@ func respondDeferredDomainError(event any, locale discord.Locale, currencyName s
 		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.cannot_change_dest"))
 	case stderrors.Is(err, ErrNoWinnersSelected), stderrors.Is(err, ErrInvalidWinner):
 		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.no_winners_selected"))
+	case stderrors.Is(err, ErrPoolOverflow):
+		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.pool_overflow"))
 	case stderrors.Is(err, ErrInvalidTransition), stderrors.Is(err, ErrSessionTerminal):
 		return respondDeferredText(event, i18n.TranslateText(locale, "command.bet.error.invalid_transition"))
 	default:

@@ -1,8 +1,10 @@
 package bet
 
 import (
+	stderrors "errors"
 	"log/slog"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/discord"
@@ -14,7 +16,7 @@ import (
 )
 
 // sendSettlementDMs asynchronously sends settlement or cancellation result DMs to all involved users.
-// Runs outside any DB transaction; individual DM failures are logged and do not halt remaining notifications.
+// Runs outside any DB transaction; DB lookup errors (other than ErrRecordNotFound) skip DM to protect opt-out privacy.
 func sendSettlementDMs(
 	db *gorm.DB,
 	client *bot.Client,
@@ -26,16 +28,15 @@ func sendSettlementDMs(
 		return
 	}
 
-	locale := discord.Locale(session.Locale)
-	if locale == "" {
-		locale = discord.LocaleJapanese
-	}
+	locale := sessionLocale(session.Locale)
+	titleDisplay := i18n.TranslateText(locale, "command.bet.dm.title")
+	bodyBudget := max(discordMaxTextDisplayTotal-utf8.RuneCountInString(titleDisplay)-50, 500)
 
 	var resultText string
 	if res.Cancelled {
 		resultText = i18n.TranslateText(locale, "command.bet.status.cancelled")
 	} else {
-		resultText = strings.Join(res.WinnerLabels, ", ")
+		resultText = formatWinnerSummary(res.WinnerLabels, 1000, locale)
 	}
 
 	accentColor := statusColor[models.BetStatusFinished]
@@ -112,9 +113,14 @@ func sendSettlementDMs(
 
 		var user models.User
 		if err := db.First(&user, "id = ?", uid).Error; err != nil {
-			user = models.User{
-				ID:        uid,
-				DMEnabled: true,
+			if stderrors.Is(err, gorm.ErrRecordNotFound) {
+				user = models.User{
+					ID:        uid,
+					DMEnabled: true,
+				}
+			} else {
+				slog.Error("failed to query user DM preference; skipping bet settlement DM", "userID", uid, "sessionID", session.ID, "error", err)
+				continue
 			}
 		}
 
@@ -123,12 +129,13 @@ func sendSettlementDMs(
 			"result":  resultText,
 			"details": strings.Join(lines, "\n"),
 		})
+		bodyText = truncateRunes(bodyText, bodyBudget)
 
 		msg := discordutil.NewMessageBuilder().
 			SetIsComponentsV2(true).
 			SetComponents(
 				discord.NewContainer(
-					discord.NewTextDisplay(i18n.TranslateText(locale, "command.bet.dm.title")),
+					discord.NewTextDisplay(titleDisplay),
 					discord.NewTextDisplay(bodyText),
 				).WithAccentColor(accentColor),
 			).

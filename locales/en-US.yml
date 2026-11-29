@@ -122,6 +122,11 @@ strings:
   command.bet.dm.body.entrant.cancel: "- Race Entry ➔ **Cancelled**\n  Entry Fee Refund: `{{.amount}}` {{.currency_name}}"
   command.bet.dm.body.organizer.cancel: "- Organizer Prize Pool ➔ **Cancelled**\n  Refund: `{{.amount}}` {{.currency_name}}"
   command.bet.dm.body.organizer.no_winner_refund: "- Organizer Prize Pool ➔ **Refunded (No Winning Bets)**\n  Refund: `{{.amount}}` {{.currency_name}}"
+  command.bet.button.prev_page: "◀ Prev"
+  command.bet.button.next_page: "Next ▶"
+  command.bet.message.winners_more: " ... (+{{.count}} more)"
+  command.bet.error.post_failed_uncompensated: "Failed to post/save the betting panel and automatic cancellation also failed. Please retry cancellation with `/bet cancel` using session ID `{{.session_id}}`."
+  command.bet.error.pool_overflow: "This amount cannot be accepted because the session pool total would exceed the maximum limit."
   command.play.high-and-low.finish.unknown: "❓ Unknown result"
   components.message.suffix.warn.message.1: "You haven't added a suffix yet, lol"
   components.message.suffix.warn.message.2: 'Please add "{{.suffix}}" as your suffix, lol'

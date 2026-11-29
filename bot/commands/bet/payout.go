@@ -1,7 +1,9 @@
 package bet
 
 import (
+	stderrors "errors"
 	"fmt"
+	"math"
 	"math/big"
 	"slices"
 	"sort"
@@ -11,6 +13,9 @@ import (
 
 	"github.com/sabafly/gobot/database/models"
 )
+
+// ErrPoolOverflow is returned when a pool total or individual credit would exceed math.MaxInt64.
+var ErrPoolOverflow = stderrors.New("bet pool or payout exceeds int64 limit")
 
 // SettlementInput captures all immutable inputs required to compute a settlement or cancellation.
 type SettlementInput struct {
@@ -37,9 +42,21 @@ type UserSettlementSummary struct {
 	RefundedPrizePool int64
 }
 
-// TotalCredit returns the total currency amount to credit back to the user.
+// TotalCreditChecked computes the sum of all credits for this user using big.Int and rejects int64 overflow.
+func (u *UserSettlementSummary) TotalCreditChecked() (int64, error) {
+	sum := new(big.Int).SetInt64(u.WagerPayout)
+	sum.Add(sum, big.NewInt(u.EntryPayout))
+	sum.Add(sum, big.NewInt(u.RefundedPrizePool))
+	return bigToInt64(sum)
+}
+
+// TotalCredit returns the total currency amount to credit back to the user (validated during settlement/cancellation).
 func (u *UserSettlementSummary) TotalCredit() int64 {
-	return u.WagerPayout + u.EntryPayout + u.RefundedPrizePool
+	v, err := u.TotalCreditChecked()
+	if err != nil {
+		return math.MaxInt64
+	}
+	return v
 }
 
 // SettlementResult is the deterministic output of CalculateSettlement or CalculateCancellation.
@@ -56,14 +73,7 @@ type SettlementResult struct {
 }
 
 // CalculateSettlement computes deterministic payouts for a finished session according to docs/specs/bet.md §5.3.
-//
-// Rules:
-//   - If at least one wager matches a winning option:
-//     (totalBetPool + prizePool) is distributed proportionally across winning wagers using the Largest Remainder Method.
-//   - If no wager matches any winning option (zero winners):
-//     totalBetPool is burned (not refunded), and prizePool is refunded to OwnerID.
-//   - For race mode with entryFee > 0:
-//     entryFeePool (= entryFee * entrantCount) is split equally across winning entrants, with remainder distributed by UserID ascending.
+// All sums and multiplications use math/big and fail explicitly if any pool or credit overflows int64.
 func CalculateSettlement(in SettlementInput) (*SettlementResult, error) {
 	if len(in.WinnerOptionIDs) == 0 {
 		return nil, fmt.Errorf("winner option IDs must not be empty")
@@ -74,7 +84,6 @@ func CalculateSettlement(in SettlementInput) (*SettlementResult, error) {
 		optionByID[opt.ID] = opt
 	}
 
-	// Deduplicate and validate winner IDs, preserving option order for display labels.
 	winnerSet := make(map[uuid.UUID]struct{}, len(in.WinnerOptionIDs))
 	for _, wid := range in.WinnerOptionIDs {
 		if _, ok := optionByID[wid]; !ok {
@@ -115,12 +124,12 @@ func CalculateSettlement(in SettlementInput) (*SettlementResult, error) {
 		}
 	}
 
-	var totalBetPool int64
-	var winnersBetTotal int64
+	totalBetPoolBig := big.NewInt(0)
+	winnersBetTotalBig := big.NewInt(0)
 	winningWagers := make([]models.BetWager, 0)
 
 	for _, w := range in.Wagers {
-		totalBetPool += w.Amount
+		totalBetPoolBig.Add(totalBetPoolBig, big.NewInt(w.Amount))
 		s := getSummary(w.UserID)
 		s.WagerAmount = w.Amount
 		if opt, ok := optionByID[w.OptionID]; ok {
@@ -128,9 +137,14 @@ func CalculateSettlement(in SettlementInput) (*SettlementResult, error) {
 		}
 		if _, isWin := winnerSet[w.OptionID]; isWin {
 			s.IsWagerWinner = true
-			winnersBetTotal += w.Amount
+			winnersBetTotalBig.Add(winnersBetTotalBig, big.NewInt(w.Amount))
 			winningWagers = append(winningWagers, w)
 		}
+	}
+
+	totalBetPool, err := bigToInt64(totalBetPoolBig)
+	if err != nil {
+		return nil, err
 	}
 
 	res := &SettlementResult{
@@ -142,47 +156,82 @@ func CalculateSettlement(in SettlementInput) (*SettlementResult, error) {
 	}
 
 	// 1. Wager pool + prize pool distribution
-	if winnersBetTotal > 0 {
-		distributable := totalBetPool + in.PrizePool
-		shares := distributeProportionalLargestRemainder(distributable, winningWagers)
+	if winnersBetTotalBig.Sign() > 0 {
+		distributableBig := new(big.Int).Add(totalBetPoolBig, big.NewInt(in.PrizePool))
+		shares, err := distributeProportionalLargestRemainderBig(distributableBig, winnersBetTotalBig, winningWagers)
+		if err != nil {
+			return nil, err
+		}
 		for uid, share := range shares {
-			getSummary(uid).WagerPayout += share
+			next, err := safeAddInt64(getSummary(uid).WagerPayout, share)
+			if err != nil {
+				return nil, err
+			}
+			getSummary(uid).WagerPayout = next
 		}
 	} else {
-		// Zero winning wagers: burn totalBetPool, refund prizePool to organizer.
 		res.BurnedBetPool = totalBetPool
 		if in.PrizePool > 0 {
-			getSummary(in.OwnerID).RefundedPrizePool += in.PrizePool
+			next, err := safeAddInt64(getSummary(in.OwnerID).RefundedPrizePool, in.PrizePool)
+			if err != nil {
+				return nil, err
+			}
+			getSummary(in.OwnerID).RefundedPrizePool = next
 		}
 	}
 
-	// 2. Race entry fee pool distribution
+	// 2. Race entry fee pool distribution using big.Int
 	if in.Mode == models.BetModeRace && in.EntryFee > 0 && entrantCount > 0 {
-		res.EntryFeePool = in.EntryFee * entrantCount
+		entryFeePoolBig := new(big.Int).Mul(big.NewInt(in.EntryFee), big.NewInt(entrantCount))
+		entryFeePool, err := bigToInt64(entryFeePoolBig)
+		if err != nil {
+			return nil, err
+		}
+		res.EntryFeePool = entryFeePool
+
 		if len(winningEntrants) > 0 {
 			slices.Sort(winningEntrants)
-			base := res.EntryFeePool / int64(len(winningEntrants))
-			rem := res.EntryFeePool % int64(len(winningEntrants))
+			countBig := big.NewInt(int64(len(winningEntrants)))
+			baseBig, remBig := new(big.Int).QuoRem(entryFeePoolBig, countBig, new(big.Int))
+			rem := remBig.Int64()
 			for i, uid := range winningEntrants {
-				payout := base
+				payoutBig := new(big.Int).Set(baseBig)
 				if int64(i) < rem {
-					payout++
+					payoutBig.Add(payoutBig, big.NewInt(1))
 				}
-				getSummary(uid).EntryPayout += payout
+				payout, err := bigToInt64(payoutBig)
+				if err != nil {
+					return nil, err
+				}
+				next, err := safeAddInt64(getSummary(uid).EntryPayout, payout)
+				if err != nil {
+					return nil, err
+				}
+				getSummary(uid).EntryPayout = next
 			}
 		}
 	}
 
 	res.OrderedUserIDs = sortedUserIDs(summaries)
+	totalCreditBig := big.NewInt(0)
 	for _, uid := range res.OrderedUserIDs {
-		res.TotalCreditOut += summaries[uid].TotalCredit()
+		credit, err := summaries[uid].TotalCreditChecked()
+		if err != nil {
+			return nil, err
+		}
+		totalCreditBig.Add(totalCreditBig, big.NewInt(credit))
+	}
+	res.TotalCreditOut, err = bigToInt64(totalCreditBig)
+	if err != nil {
+		return nil, err
 	}
 
 	return res, nil
 }
 
-// CalculateCancellation computes full refunds for all wagers, entry fees, and organizer prize pool.
-func CalculateCancellation(in SettlementInput) *SettlementResult {
+// CalculateCancellation computes full refunds for all wagers, entry fees, and organizer prize pool,
+// rejecting any int64 overflow rather than silently wrapping.
+func CalculateCancellation(in SettlementInput) (*SettlementResult, error) {
 	optionByID := make(map[uuid.UUID]models.BetSessionOption, len(in.Options))
 	for _, opt := range in.Options {
 		optionByID[opt.ID] = opt
@@ -198,18 +247,22 @@ func CalculateCancellation(in SettlementInput) *SettlementResult {
 		return s
 	}
 
-	var totalBetPool int64
+	totalBetPoolBig := big.NewInt(0)
 	for _, w := range in.Wagers {
-		totalBetPool += w.Amount
+		totalBetPoolBig.Add(totalBetPoolBig, big.NewInt(w.Amount))
 		s := getSummary(w.UserID)
 		s.WagerAmount = w.Amount
-		s.WagerPayout += w.Amount
+		next, err := safeAddInt64(s.WagerPayout, w.Amount)
+		if err != nil {
+			return nil, err
+		}
+		s.WagerPayout = next
 		if opt, ok := optionByID[w.OptionID]; ok {
 			s.WagerOptionLabel = opt.Label
 		}
 	}
 
-	var entryFeePool int64
+	entryFeePoolBig := big.NewInt(0)
 	for _, opt := range in.Options {
 		if opt.EntrantUserID != nil {
 			uid := *opt.EntrantUserID
@@ -217,14 +270,31 @@ func CalculateCancellation(in SettlementInput) *SettlementResult {
 			s.IsEntrant = true
 			if in.EntryFee > 0 {
 				s.EntryFeePaid = in.EntryFee
-				s.EntryPayout += in.EntryFee
-				entryFeePool += in.EntryFee
+				next, err := safeAddInt64(s.EntryPayout, in.EntryFee)
+				if err != nil {
+					return nil, err
+				}
+				s.EntryPayout = next
+				entryFeePoolBig.Add(entryFeePoolBig, big.NewInt(in.EntryFee))
 			}
 		}
 	}
 
 	if in.PrizePool > 0 {
-		getSummary(in.OwnerID).RefundedPrizePool += in.PrizePool
+		next, err := safeAddInt64(getSummary(in.OwnerID).RefundedPrizePool, in.PrizePool)
+		if err != nil {
+			return nil, err
+		}
+		getSummary(in.OwnerID).RefundedPrizePool = next
+	}
+
+	totalBetPool, err := bigToInt64(totalBetPoolBig)
+	if err != nil {
+		return nil, err
+	}
+	entryFeePool, err := bigToInt64(entryFeePoolBig)
+	if err != nil {
+		return nil, err
 	}
 
 	res := &SettlementResult{
@@ -235,44 +305,51 @@ func CalculateCancellation(in SettlementInput) *SettlementResult {
 		UserSummaries: summaries,
 	}
 	res.OrderedUserIDs = sortedUserIDs(summaries)
+	totalCreditBig := big.NewInt(0)
 	for _, uid := range res.OrderedUserIDs {
-		res.TotalCreditOut += summaries[uid].TotalCredit()
+		credit, err := summaries[uid].TotalCreditChecked()
+		if err != nil {
+			return nil, err
+		}
+		totalCreditBig.Add(totalCreditBig, big.NewInt(credit))
 	}
-	return res
+	res.TotalCreditOut, err = bigToInt64(totalCreditBig)
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
 }
 
-// distributeProportionalLargestRemainder distributes totalPool proportionally to wagers[i].Amount
-// using exact big.Int arithmetic (preventing int64 overflow) and the Largest Remainder Method.
+// distributeProportionalLargestRemainderBig distributes totalPool proportionally to wagers[i].Amount
+// using exact big.Int arithmetic and the Largest Remainder Method.
 // Ties in remainder are broken deterministically by ascending UserID.
-func distributeProportionalLargestRemainder(totalPool int64, wagers []models.BetWager) map[snowflake.ID]int64 {
+func distributeProportionalLargestRemainderBig(totalPool, totalBet *big.Int, wagers []models.BetWager) (map[snowflake.ID]int64, error) {
 	type item struct {
 		userID    snowflake.ID
-		floor     int64
+		floor     *big.Int
 		remainder *big.Int
 	}
 
-	totalBet := big.NewInt(0)
-	for _, w := range wagers {
-		totalBet.Add(totalBet, big.NewInt(w.Amount))
-	}
-
-	poolBig := big.NewInt(totalPool)
 	items := make([]item, len(wagers))
-	var sumFloor int64
+	sumFloor := big.NewInt(0)
 
 	for i, w := range wagers {
-		num := new(big.Int).Mul(big.NewInt(w.Amount), poolBig)
+		num := new(big.Int).Mul(big.NewInt(w.Amount), totalPool)
 		q, r := new(big.Int).QuoRem(num, totalBet, new(big.Int))
-		floorVal := q.Int64()
-		sumFloor += floorVal
+		sumFloor.Add(sumFloor, q)
 		items[i] = item{
 			userID:    w.UserID,
-			floor:     floorVal,
+			floor:     q,
 			remainder: r,
 		}
 	}
 
-	leftover := totalPool - sumFloor
+	leftoverBig := new(big.Int).Sub(totalPool, sumFloor)
+	leftover, err := bigToInt64(leftoverBig)
+	if err != nil {
+		return nil, err
+	}
+
 	sort.Slice(items, func(i, j int) bool {
 		cmp := items[i].remainder.Cmp(items[j].remainder)
 		if cmp != 0 {
@@ -283,13 +360,38 @@ func distributeProportionalLargestRemainder(totalPool int64, wagers []models.Bet
 
 	result := make(map[snowflake.ID]int64, len(items))
 	for i, it := range items {
-		share := it.floor
+		shareBig := new(big.Int).Set(it.floor)
 		if int64(i) < leftover {
-			share++
+			shareBig.Add(shareBig, big.NewInt(1))
 		}
-		result[it.userID] += share
+		share, err := bigToInt64(shareBig)
+		if err != nil {
+			return nil, err
+		}
+		next, err := safeAddInt64(result[it.userID], share)
+		if err != nil {
+			return nil, err
+		}
+		result[it.userID] = next
 	}
-	return result
+	return result, nil
+}
+
+func bigToInt64(v *big.Int) (int64, error) {
+	if v.Sign() < 0 || !v.IsInt64() {
+		return 0, ErrPoolOverflow
+	}
+	return v.Int64(), nil
+}
+
+func safeAddInt64(a, b int64) (int64, error) {
+	if b > 0 && a > math.MaxInt64-b {
+		return 0, ErrPoolOverflow
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return 0, ErrPoolOverflow
+	}
+	return a + b, nil
 }
 
 func sortedUserIDs(summaries map[snowflake.ID]*UserSettlementSummary) []snowflake.ID {
