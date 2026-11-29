@@ -35,7 +35,7 @@ languages:
           pageRef: /docs/commands
           weight: 2
         - name: 利用規約・ポリシー
-          pageRef: /bbs
+          pageRef: /legal
           weight: 3
         - name: 検索
           weight: 4
@@ -67,7 +67,7 @@ languages:
           pageRef: /docs/commands
           weight: 2
         - name: Legal
-          pageRef: /bbs
+          pageRef: /legal
           weight: 3
         - name: Search
           weight: 4
