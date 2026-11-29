@@ -597,6 +597,12 @@ func (s *Server) registerRoutes() {
 	s.handle(http.MethodDelete, "/api/v1/bbs/config/slip-events/{id}", s.withAuth(PermBBSAdmin, s.handleBBSDeleteSlipEvent))
 }
 
+func sanitizeLogValue(v string) string {
+	v = strings.ReplaceAll(v, "\n", "")
+	v = strings.ReplaceAll(v, "\r", "")
+	return v
+}
+
 // Handler returns the root HTTP handler wrapped with panic recovery, CORS/Origin enforcement, and security headers.
 func (s *Server) Handler() http.Handler {
 	callbackPath := s.basePath + "/api/v1/auth/discord/callback"
@@ -604,7 +610,7 @@ func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if rec := recover(); rec != nil {
-				slog.Error("admin HTTP handler panic recovered", "path", r.URL.Path, "panic", rec)
+				slog.Error("admin HTTP handler panic recovered", "path", sanitizeLogValue(r.URL.Path), "panic", rec)
 				writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
 			}
 		}()

@@ -22,12 +22,14 @@ package federation
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"net/url"
 	"os"
@@ -387,10 +389,13 @@ func NewTokenCipher(secret []byte) (*TokenCipher, error) {
 	if len(secret) == 0 {
 		return nil, errors.New("federation: empty cipher secret")
 	}
-	h := sha256.New()
-	_, _ = h.Write([]byte("gobot:bbs:federation:token:v1:"))
-	_, _ = h.Write(secret)
-	key := h.Sum(nil)
+
+	kdf := hkdf.New(sha256.New, secret, []byte("gobot:bbs:federation:token:v1:"), []byte("aes-256-gcm-key"))
+	key := make([]byte, 32)
+	if _, err := io.ReadFull(kdf, key); err != nil {
+		return nil, err
+	}
+
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err

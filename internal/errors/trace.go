@@ -26,6 +26,7 @@ import (
 	"log/slog"
 	"runtime"
 	"runtime/debug"
+	"strings"
 
 	"github.com/google/uuid"
 
@@ -65,6 +66,12 @@ func NewError(err error) Error {
 	return newError(err, 2)
 }
 
+func sanitizeForLog(s string) string {
+	s = strings.ReplaceAll(s, "\n", "")
+	s = strings.ReplaceAll(s, "\r", "")
+	return s
+}
+
 func newError(err error, skip int) *errorImpl {
 	if ei, ok := errors.AsType[*errorImpl](err); ok {
 		return ei
@@ -85,7 +92,10 @@ func newError(err error, skip int) *errorImpl {
 	}
 	var debugInfo string
 	if restErr, ok := errors.AsType[*rest.Error](e); ok {
-		e := fmt.Errorf("%w\nurl: %s\nrq: %s\nrs: %s\nhd: %v", restErr, restErr.Request.URL, string(restErr.RqBody), string(restErr.RsBody), restErr.Response.Header)
+		safeURL := sanitizeForLog(restErr.Request.URL)
+		safeRqBody := sanitizeForLog(string(restErr.RqBody))
+		safeRsBody := sanitizeForLog(string(restErr.RsBody))
+		e := fmt.Errorf("%w\nurl: %s\nrq: %s\nrs: %s\nhd: %v", restErr, safeURL, safeRqBody, safeRsBody, restErr.Response.Header)
 		slog.Error("request info", "err", e)
 		debugInfo = e.Error()
 	}

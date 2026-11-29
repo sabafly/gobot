@@ -343,8 +343,9 @@ func validateRequestedScopes(peer PeerConfig, rawScope string) ([]string, error)
 }
 
 func redirectOAuthError(w http.ResponseWriter, r *http.Request, redirectURI, errCode, state string) {
-	u, err := url.Parse(redirectURI)
-	if err != nil {
+	normalizedRedirectURI := strings.ReplaceAll(strings.TrimSpace(redirectURI), "\\", "/")
+	u, err := url.Parse(normalizedRedirectURI)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
 		renderStatusPage(w, http.StatusBadRequest, false, "Authorization Error", errCode, "")
 		return
 	}

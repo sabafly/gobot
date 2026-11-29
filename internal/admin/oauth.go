@@ -289,9 +289,14 @@ func (m *OAuthManager) HandleCallback(ctx context.Context, code, state, oauthErr
 	}
 
 	if oauthErr != "" {
-		msg := oauthErr
-		if oauthErrDesc != "" {
-			msg = oauthErr + ": " + oauthErrDesc
+		safeOAuthErr := strings.ReplaceAll(oauthErr, "\n", "")
+		safeOAuthErr = strings.ReplaceAll(safeOAuthErr, "\r", "")
+		safeOAuthErrDesc := strings.ReplaceAll(oauthErrDesc, "\n", "")
+		safeOAuthErrDesc = strings.ReplaceAll(safeOAuthErrDesc, "\r", "")
+
+		msg := safeOAuthErr
+		if safeOAuthErrDesc != "" {
+			msg = safeOAuthErr + ": " + safeOAuthErrDesc
 		}
 		return failPending(msg, fmt.Errorf("%w: %s", ErrOAuthUnauthorized, msg))
 	}

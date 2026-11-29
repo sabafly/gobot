@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -549,6 +550,10 @@ func (s *Server) handleListPosts(w http.ResponseWriter, r *http.Request, peer Pe
 			return
 		}
 		afterRes = v
+		if afterRes > math.MaxInt32 {
+			writeAPIError(w, http.StatusBadRequest, CodeInvalidInput, "invalid after_res")
+			return
+		}
 		hasAfterRes = true
 		offset = int(afterRes)
 		limit = 1000
