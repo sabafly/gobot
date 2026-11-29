@@ -186,7 +186,7 @@ func run() error {
 			sharding.WithAutoScaling(true),
 			sharding.WithGatewayConfigOpts(
 				gateway.WithAutoReconnect(true),
-				gateway.WithIntents(gateway.IntentsGuild.Remove(gateway.IntentGuildPresences), gateway.IntentsPrivileged.Remove(gateway.IntentGuildPresences)),
+				gateway.WithIntents(gateway.IntentsGuild.Remove(gateway.IntentGuildPresences, gateway.IntentGuildMembers), gateway.IntentMessageContent),
 				gateway.WithLogger(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
 					AddSource: true,
 					Level:     slog.LevelInfo,
