@@ -193,7 +193,7 @@ func buildCommand() *generic.Command {
 						Options: []discord.ApplicationCommandOptionSubCommand{
 							{
 								Name:                     "name",
-								Description:              "ギルドの通貨名（表示名）を設定・表示します。(管理者のみ)",
+								Description:              "サーバーの通貨名（表示名）を設定・表示します。(管理者のみ)",
 								DescriptionLocalizations: i18n.TranslateTextMap("command.currency.config-name.description"),
 								Options: []discord.ApplicationCommandOption{
 									discord.ApplicationCommandOptionString{
@@ -238,7 +238,7 @@ func buildCommand() *generic.Command {
 					},
 					discord.ApplicationCommandOptionSubCommand{
 						Name:                     "reset",
-						Description:              "ギルド内の全員の通貨を一括リセットします。(管理者のみ)",
+						Description:              "サーバー内の全員の通貨を一括リセットします。(管理者のみ)",
 						DescriptionLocalizations: i18n.TranslateTextMap("command.currency.reset.description"),
 						Options: []discord.ApplicationCommandOption{
 							discord.ApplicationCommandOptionInt{

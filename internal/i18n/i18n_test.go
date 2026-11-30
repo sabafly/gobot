@@ -783,7 +783,7 @@ func TestLocaleComponentTemplatesParity(t *testing.T) {
 		}
 	}
 	rendered := joined.String()
-	if !strings.Contains(rendered, "TestGuild Settings") || !strings.Contains(rendered, "**Guild Language**: English (US) (en-US) (Overridden)") {
+	if !strings.Contains(rendered, "TestGuild Settings") || !strings.Contains(rendered, "**Server Language**: English (US) (en-US) (Overridden)") {
 		t.Fatalf("unexpected rendered en-US settings view:\n%s", rendered)
 	}
 }

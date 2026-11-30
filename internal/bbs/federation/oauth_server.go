@@ -41,6 +41,7 @@ import (
 
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/google/uuid"
+	"golang.org/x/net/idna"
 
 	"github.com/sabafly/gobot/internal/bbs"
 )
@@ -376,7 +377,7 @@ func (m *oauthManager) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 
 	peer, ok := m.srv.peerByID(clientID)
 	if !ok {
-		renderStatusPage(w, http.StatusBadRequest, false, "連携エラー / Invalid Client", "指定された client_id (peer) が登録されていません。", clientID)
+		renderStatusPage(w, http.StatusBadRequest, false, "連携エラー / Invalid Client", "指定された連携先クライアントが登録されていません。", clientID)
 		return
 	}
 	if !peer.AllowWrite && !peer.EffectiveAllowReport() {
@@ -384,7 +385,7 @@ func (m *oauthManager) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if redirectURI == "" || !slices.Contains(peer.RedirectURIs, redirectURI) {
-		renderStatusPage(w, http.StatusBadRequest, false, "リダイレクト先不正 / Invalid Redirect URI", "redirect_uri が本番側で許可された URI と一致しません。", "")
+		renderStatusPage(w, http.StatusBadRequest, false, "リダイレクト先不正 / Invalid Redirect URI", "redirect_uri が許可された URI と一致しません。", "")
 		return
 	}
 	if responseType != "code" {
@@ -534,7 +535,7 @@ func (m *oauthManager) handleDiscordCallback(w http.ResponseWriter, r *http.Requ
 	}
 	if banned {
 		deleteTx()
-		renderStatusPage(w, http.StatusForbidden, false, "利用制限中 / Globally Banned", "この Discord アカウントは本番掲示板でグローバル規制中のため連携を許可できません。", "")
+		renderStatusPage(w, http.StatusForbidden, false, "利用制限中 / Globally Banned", "この Discord アカウントはこの掲示板でグローバル規制中のため連携を許可できません。", "")
 		return
 	}
 
@@ -633,7 +634,7 @@ func (m *oauthManager) renderConsentForm(w http.ResponseWriter, r *http.Request,
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'")
+	w.Header().Set("Content-Security-Policy", consentFormActionCSP(tx.RedirectURI))
 	w.WriteHeader(http.StatusOK)
 	_ = consentPageTmpl.Execute(w, map[string]any{
 		"ActionURL":      m.srv.basePath + "/api/v1/bbs/federation/oauth/consent",
@@ -677,7 +678,7 @@ func (m *oauthManager) handleConsentPost(w http.ResponseWriter, r *http.Request)
 		delete(m.txByID, tx.TxID)
 		m.mu.Unlock()
 		m.clearSessionCookie(w)
-		redirectOAuthError(w, r, tx.RedirectURI, "access_denied", tx.ClientState)
+		redirectConsentError(w, r, tx.RedirectURI, "access_denied", tx.ClientState)
 		return
 	}
 	if decision != "approve" {
@@ -708,7 +709,7 @@ func (m *oauthManager) handleConsentPost(w http.ResponseWriter, r *http.Request)
 		delete(m.txByID, tx.TxID)
 		m.mu.Unlock()
 		m.clearSessionCookie(w)
-		renderStatusPage(w, http.StatusForbidden, false, "利用制限中 / Globally Banned", "この Discord アカウントは本番掲示板でグローバル規制中です。", "")
+		renderStatusPage(w, http.StatusForbidden, false, "利用制限中 / Globally Banned", "この Discord アカウントはこの掲示板でグローバル規制中です。", "")
 		return
 	}
 
@@ -766,7 +767,7 @@ func (m *oauthManager) handleConsentPost(w http.ResponseWriter, r *http.Request)
 		cq.Set("state", tx.ClientState)
 	}
 	cbURL.RawQuery = cq.Encode()
-	http.Redirect(w, r, cbURL.String(), http.StatusFound)
+	redirectFromConsent(w, r, cbURL.String())
 }
 
 func parseTokenParams(r *http.Request) (grantType, code, redirectURI, codeVerifier, refreshToken string, err error) {
@@ -1137,7 +1138,7 @@ var consentPageTmpl = template.Must(template.New("fed_consent").Parse(`<!DOCTYPE
     <div class="meta">
       <div><strong>認証済み Discord アカウント:</strong> {{.UserName}}</div>
       <div><strong>委譲先インスタンス:</strong> {{.PeerName}} (<code>{{.PeerID}}</code>)</div>
-      <div><strong>本番ポリシーバージョン:</strong> <code>{{.PolicyVersion}}</code></div>
+      <div><strong>ポリシーバージョン:</strong> <code>{{.PolicyVersion}}</code></div>
       <div><strong>要求される権限:</strong>
         <ul class="scopes">
           {{if .AllowWrite}}<li>グローバル板でのスレッド作成およびレス投稿</li>{{end}}
@@ -1161,14 +1162,14 @@ var consentPageTmpl = template.Must(template.New("fed_consent").Parse(`<!DOCTYPE
       <input type="hidden" name="tx" value="{{.TxID}}" />
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}" />
 
-      <label class="check"><input type="checkbox" name="agree_terms" value="on" /> <span>本番インスタンスの利用規約に同意します（必須）</span></label>
-      <label class="check"><input type="checkbox" name="agree_guidelines" value="on" /> <span>本番インスタンスのコミュニティガイドラインに同意します（必須）</span></label>
-      <label class="check"><input type="checkbox" name="agree_privacy" value="on" /> <span>本番インスタンスのプライバシーポリシーに同意します（必須）</span></label>
+      <label class="check"><input type="checkbox" name="agree_terms" value="on" /> <span>このインスタンスの利用規約に同意します（必須）</span></label>
+      <label class="check"><input type="checkbox" name="agree_guidelines" value="on" /> <span>このインスタンスのコミュニティガイドラインに同意します（必須）</span></label>
+      <label class="check"><input type="checkbox" name="agree_privacy" value="on" /> <span>このインスタンスのプライバシーポリシーに同意します（必須）</span></label>
       <label class="check"><input type="checkbox" name="agree_delegate" value="on" /> <span>外部インスタンス <strong>{{.PeerName}}</strong> が私に代わってグローバル板へ投稿・通報することを許可します（必須・/bbs policy からいつでも解除可能）</span></label>
 
       {{if .ShowCapsOption}}
       <div class="caps-box">
-        <label class="check"><input type="checkbox" name="agree_caps" value="on" /> <span><strong>[任意]</strong> 本番で所持しているキャップ（★: {{.CapNames}}）の利用もこのインスタンスに許可する</span></label>
+        <label class="check"><input type="checkbox" name="agree_caps" value="on" /> <span><strong>[任意]</strong> このインスタンスで所持しているキャップ（★: {{.CapNames}}）の利用も委譲先に許可する</span></label>
       </div>
       {{end}}
 
@@ -1180,6 +1181,99 @@ var consentPageTmpl = template.Must(template.New("fed_consent").Parse(`<!DOCTYPE
   </div>
 </body>
 </html>`))
+
+func isIPv6RedirectURI(redirectURI string) bool {
+	u, err := url.Parse(strings.TrimSpace(redirectURI))
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(u.Hostname())
+	return ip != nil && ip.To4() == nil
+}
+
+func consentFormActionCSP(redirectURI string) string {
+	formAction := "'self'"
+	if u, err := url.Parse(strings.TrimSpace(redirectURI)); err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" {
+		hostname := u.Hostname()
+		if hostname != "" {
+			// CSP host-source grammar does not permit IPv6 literals; IPv6 callbacks
+			// use a same-origin handoff page with a standard link instead of form redirect.
+			if ip := net.ParseIP(hostname); ip != nil && ip.To4() == nil {
+				return "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"
+			}
+			asciiHost, idnaErr := idna.Lookup.ToASCII(hostname)
+			if idnaErr == nil && asciiHost != "" {
+				hostPort := asciiHost
+				if port := u.Port(); port != "" {
+					hostPort = net.JoinHostPort(asciiHost, port)
+				}
+				origin := u.Scheme + "://" + hostPort
+				if !strings.ContainsAny(origin, " \t\r\n;,") {
+					formAction = "'self' " + origin
+				}
+			}
+		}
+	}
+	return "default-src 'none'; style-src 'unsafe-inline'; form-action " + formAction
+}
+
+func redirectConsentError(w http.ResponseWriter, r *http.Request, redirectURI, errCode, state string) {
+	normalizedRedirectURI := strings.ReplaceAll(strings.TrimSpace(redirectURI), "\\", "/")
+	u, err := url.Parse(normalizedRedirectURI)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		renderStatusPage(w, http.StatusBadRequest, false, "Authorization Error", errCode, "")
+		return
+	}
+	q := u.Query()
+	q.Set("error", errCode)
+	if state != "" {
+		q.Set("state", state)
+	}
+	u.RawQuery = q.Encode()
+	redirectFromConsent(w, r, u.String())
+}
+
+func redirectFromConsent(w http.ResponseWriter, r *http.Request, targetURL string) {
+	if isIPv6RedirectURI(targetURL) {
+		renderConsentHandoffPage(w, targetURL)
+		return
+	}
+	http.Redirect(w, r, targetURL, http.StatusFound)
+}
+
+var consentHandoffPageTmpl = template.Must(template.New("consent_handoff").Parse(`<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>連携処理の続行 / Continue Authorization</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 32px 16px; display: flex; justify-content: center; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 28px; max-width: 560px; width: 100%; }
+    h1 { margin: 0 0 12px; font-size: 1.3rem; color: #38bdf8; }
+    p { line-height: 1.6; color: #cbd5e1; margin: 0 0 20px; }
+    a.btn { display: inline-block; background: #2563eb; color: #fff; text-decoration: none; border-radius: 8px; padding: 11px 20px; font-weight: 600; }
+    a.btn:hover { background: #1d4ed8; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>連携処理を続行してください</h1>
+    <p>下のボタンをクリックして、連携先インスタンスへ戻り処理を完了してください。</p>
+    <a class="btn" href="{{.RedirectURL}}">連携先インスタンスへ進む</a>
+  </div>
+</body>
+</html>`))
+
+func renderConsentHandoffPage(w http.ResponseWriter, redirectURL string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+	w.WriteHeader(http.StatusOK)
+	_ = consentHandoffPageTmpl.Execute(w, map[string]any{
+		"RedirectURL": redirectURL,
+	})
+}
 
 func renderStatusPage(w http.ResponseWriter, statusCode int, success bool, heading, message, detail string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

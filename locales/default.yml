@@ -26,7 +26,7 @@ strings:
   command.currency.tax-setup.description: "定期徴収の割合や間隔を設定します。(管理者のみ)"
   command.currency.tax-status.description: "現在の定期徴収の設定状況と徴収予定を表示します。(管理者のみ)"
   command.currency.tax-force.description: "今すぐ通貨の徴収（または徴収の予約計算）を強制実行します。(管理者のみ)"
-  command.currency.reset.description: "ギルド内の全員の通貨を一括リセットします。(管理者のみ)"
+  command.currency.reset.description: "サーバー内の全員の通貨を一括リセットします。(管理者のみ)"
   command.currency.season-start.description: "新しいシーズンを開始、またはスケジュールします。(管理者のみ)"
   command.currency.season-end.description: "アクティブなシーズンを途中で終了し、表彰を行います。(管理者のみ)"
   command.currency.season-status.description: "現在のアクティブなシーズンの進捗と現在のランキングを表示します。"
@@ -45,7 +45,7 @@ strings:
   command.currency.season-start.criteria.choice.final: "最終所持通貨数"
   command.currency.season-ranking.season_id.description: "表示したい過去のシーズンのIDを指定します (省略時は現在のアクティブなシーズン)。"
   command.currency.config.description: "通貨システムの設定を行います。(管理者のみ)"
-  command.currency.config-name.description: "ギルドの通貨名（表示名）を設定・表示します。(管理者のみ)"
+  command.currency.config-name.description: "サーバーの通貨名（表示名）を設定・表示します。(管理者のみ)"
   command.currency.config-name.name.description: "新しい通貨名（例: ゴールド, コイン, ptなど）を指定します。"
   command.play.slotmachine.description: "スロットマシンをプレイします。"
   command.play.high-and-low.guess-next: 次のカードを予想してください
@@ -340,7 +340,7 @@ strings:
   components.currency.admin.tax_status_no_pending: "\n現在徴収待機中のユーザーはいません。"
   components.currency.admin.tax_force_determination: "⚡ **徴収予約（計算）を強制実行しました**:\n- 対象ユーザー: `{{.count}}名`の徴収予定（1週間後）を生成しました。"
   components.currency.admin.tax_force_collection: "⚡ **徴収実行（1週間経過分）を強制実行しました**:\n- 徴収完了: `{{.collected}}名`\n- 免除: `{{.exempted}}名`"
-  components.currency.admin.reset_success: "⚠️ **ギルドメンバー全員の {{.currency_name}}を一括リセットしました**:\n- 全員の{{.currency_name}}を `{{.points}} {{.currency_name}}` に設定しました。"
+  components.currency.admin.reset_success: "⚠️ **サーバーメンバー全員の {{.currency_name}}を一括リセットしました**:\n- 全員の{{.currency_name}}を `{{.points}} {{.currency_name}}` に設定しました。"
   components.currency.admin.season_start_success: "🚀 **新しいシーズンを開始しました**:\n- シーズン名: **{{.name}}**\n- 期間: {{.duration}}日間\n- 表彰基準: {{.criteria}}\n- 終了予定: {{.end_time}}"
   components.currency.admin.season_start_scheduled: "📅 **シーズン開始をスケジュール予約しました**:\n- シーズン名: **{{.name}}**\n- 表彰基準: {{.criteria}}\n- 開始予定: {{.start_time}}\n- 終了予定: {{.end_time}}"
   components.currency.admin.season_err_active_exists: "❌ **開始エラー**: すでにアクティブなシーズン `{{.name}}` が存在します。終了してから新しいシーズンを開始してください。"
@@ -380,7 +380,7 @@ strings:
   components.currency.admin.tax_setup_err_brackets_parse: "段階的割合設定の解析に失敗しました:\n{{.error}}"
   components.currency.admin.tax_setup_error_title: "❌ **設定エラー**:\n"
   components.currency.admin.tax_brackets_none: "なし"
-  components.currency.admin.reset_by_level_success: "ギルド内の全員の {{.currency_name}}を、それぞれのレベルの累積必要XPに応じた{{.currency_name}}にリセットしました。"
+  components.currency.admin.reset_by_level_success: "サーバー内の全員の {{.currency_name}}を、それぞれのレベルの累積必要XPに応じた{{.currency_name}}にリセットしました。"
   components.currency.admin.season_criteria_final: "最終所持 {{.currency_name}} 数"
   components.currency.admin.season_criteria_earned: "獲得 {{.currency_name}} 数"
   components.currency.admin.season_status_active: "アクティブ"
@@ -519,7 +519,7 @@ strings:
   components.level.rank.embed.description: "{{.level}} レベル `{{.xp}}`xp"
   components.level.rank.embed.fields.place: "順位"
   components.level.rank.embed.fields.next_level: "{{.next_level}} レベルまで"
-  components.level.leaderboard.title: "ギルド経験値リーダーボード"
+  components.level.leaderboard.title: "サーバー経験値リーダーボード"
   components.level.up.message.modal.title: "レベルアップメッセージを編集"
   components.level.up.message.modal.input.message: "メッセージ"
   components.level.up.message.modal.input.message.placeholder: |-
@@ -591,7 +591,7 @@ strings:
   components.setting.leveling.enable.enabled: "レベル機能を有効化しました"
   components.setting.leveling.enable.disabled: "レベル機能を無効化しました"
   components.setting.leveling.toggle: "レベル機能の有効化/無効化"
-  components.setting.locale: "ギルドで使用する言語を上書き設定する"
+  components.setting.locale: "サーバーで使用する言語を上書き設定する"
   components.setting.locale.option: "使用する言語（省略または自動でDiscord設定に従う）"
   components.setting.locale.choice.auto: "自動（Discordのサーバー言語に従う）"
   components.setting.locale.set: "このサーバーで使用する言語を **{{.locale}}** に上書き設定しました。"
@@ -861,9 +861,9 @@ strings:
   components.bbs.consent.title: "### ■ 利用規約・ガイドライン・プライバシーポリシーへの同意"
   components.bbs.consent.summary: |-
     匿名掲示板機能を利用するには、以下の利用規約・ガイドライン・プライバシーポリシーへの同意が必要です。
-    - ギルドローカル板は各サーバーの管理者が、グローバル板は gobot 運営がモデレーションします。
+    - サーバーローカル板は各サーバーの管理者が、グローバル板は gobot 運営がモデレーションします。
     - グローバル板の書き込みは購読しているすべてのサーバーに配信されます。
-    - ギルド管理者は投稿者の生 Discord ID を閲覧できず、匿名ハッシュ単位でのみモデレーションを行います。
+    - サーバー管理者は投稿者の生 Discord ID を閲覧できず、匿名ハッシュ単位でのみモデレーションを行います。
     - 投稿者の Discord ID は、通報・悪質行為への運営監査および法令対応に限り内部保持されます。
   components.bbs.consent.btn.open_modal: "同意手続きへ進む"
   components.bbs.consent.btn.terms: "利用規約"
@@ -943,13 +943,13 @@ strings:
   components.bbs.cmd.policy.status_title: "### ■ BBS ポリシー同意状況"
   components.bbs.cmd.policy.status_body: "現在のステータス: 同意済み\n同意バージョン: {{.agreed_version}}\n最新バージョン: {{.current_version}}\n同意日時: {{.agreed_at}}"
   components.bbs.cmd.policy.revoke_btn: "同意を撤回する"
-  components.bbs.cmd.policy.federation_origin_header: "**許可済みの外部インスタンス (オリジン委譲)**"
-  components.bbs.cmd.policy.federation_origin_entry: "- ピア `{{.peer_id}}` | スコープ: `{{.scopes}}` | 規約v: `{{.policy_version}}`"
-  components.bbs.cmd.policy.federation_remote_header: "**連携済みの外部インスタンス (リスナー側)**"
+  components.bbs.cmd.policy.federation_origin_header: "**権限を許可した外部インスタンス**"
+  components.bbs.cmd.policy.federation_origin_entry: "- インスタンス `{{.peer_id}}` | スコープ: `{{.scopes}}` | 規約v: `{{.policy_version}}`"
+  components.bbs.cmd.policy.federation_remote_header: "**接続先の外部インスタンス**"
   components.bbs.cmd.policy.federation_remote_entry: "- **[{{.label}}]** (`{{.remote_key}}`) | スコープ: `{{.scopes}}` | 規約v: `{{.policy_version}}`"
   components.bbs.cmd.policy.federation_revoke_placeholder: "連携・委譲を解除するインスタンスを選択"
-  components.bbs.cmd.policy.federation_revoke_origin_prefix: "[オリジン委譲] {{.peer_id}}"
-  components.bbs.cmd.policy.federation_revoke_remote_prefix: "[外部連携] {{.label}} ({{.remote_key}})"
+  components.bbs.cmd.policy.federation_revoke_origin_prefix: "[権限付与] {{.peer_id}}"
+  components.bbs.cmd.policy.federation_revoke_remote_prefix: "[接続先] {{.label}} ({{.remote_key}})"
   components.bbs.cmd.policy.federation_revoked_title: "### ■ 外部連携を解除しました"
   components.bbs.cmd.policy.federation_revoked_origin_body: "外部インスタンス `{{.peer_id}}` への委譲トークンを失効させました。"
   components.bbs.cmd.policy.federation_revoked_remote_body: "外部インスタンス **{{.label}}** との連携トークンを解除・失効させました。"
@@ -957,7 +957,7 @@ strings:
   components.bbs.cmd.policy.federation_invalid_select: "解除対象の選択が不正です。"
   components.bbs.federation.label_readonly: "[RO]"
   components.bbs.federation.auth.title: "### ■ 外部インスタンス「{{.remote}}」との連携が必要です"
-  components.bbs.federation.auth.body: "このリモート板に書き込み・通報を行うには、本番側インスタンスのブラウザ画面で Discord ログイン・本番規約への同意・権限委譲の許可を行ってください。"
+  components.bbs.federation.auth.body: "このリモート板に書き込み・通報を行うには、連携先インスタンスのブラウザ画面で Discord ログイン・規約への同意・権限委譲の許可を行ってください。"
   components.bbs.federation.auth.btn_authorize: "{{.remote}} で規約同意・連携する"
   components.bbs.federation.auth.btn_continue: "連携後に操作を続ける"
   components.bbs.federation.auth.completed_title: "### ■ 外部連携が完了しました"
@@ -1181,7 +1181,7 @@ components:
         - type: separator
         - "## 言語設定"
         - |-
-          - **ギルドの言語**：{{.guild_locale}}
+          - **サーバーの言語**：{{.guild_locale}}
         - "## BUMP通知設定"
         - |-
           - **Bump通知**：{{.bump_enabled}}

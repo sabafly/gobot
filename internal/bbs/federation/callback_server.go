@@ -271,7 +271,7 @@ func (s *CallbackServer) handleCallback(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if errParam := strings.TrimSpace(q.Get("error")); errParam != "" {
-		renderStatusPage(w, http.StatusOK, false, "連携が拒否されました / Denied", "本番インスタンスでの連携許可がキャンセルされました。必要な場合は Discord から再度実行できます。", errParam)
+		renderStatusPage(w, http.StatusOK, false, "連携が拒否されました / Denied", "連携先インスタンスでの連携許可がキャンセルされました。必要な場合は Discord から再度実行できます。", errParam)
 		return
 	}
 
@@ -283,14 +283,14 @@ func (s *CallbackServer) handleCallback(w http.ResponseWriter, r *http.Request) 
 
 	rp, exists := s.findRemote(pending.RemoteKey)
 	if !exists {
-		renderStatusPage(w, http.StatusBadGateway, false, "リモート未登録", "対象のリモートプロバイダーが見つかりません。", pending.RemoteKey)
+		renderStatusPage(w, http.StatusBadGateway, false, "リモート未登録", "対象の連携先インスタンスが見つかりません。", pending.RemoteKey)
 		return
 	}
 
 	tokResp, err := rp.client.ExchangeAuthCode(r.Context(), code, s.CallbackURL(), pending.CodeVerifier)
 	if err != nil {
 		slog.Warn("federation client oauth code exchange failed", "remote", pending.RemoteKey, "err", err)
-		renderStatusPage(w, http.StatusBadGateway, false, "トークン交換失敗 / Exchange Failed", "本番インスタンスとの連携完了処理に失敗しました。", err.Error())
+		renderStatusPage(w, http.StatusBadGateway, false, "トークン交換失敗 / Exchange Failed", "連携先インスタンスとの連携完了処理に失敗しました。", err.Error())
 		return
 	}
 	if pending.BeginReq.UserID != 0 && tokResp.UserID != pending.BeginReq.UserID {
