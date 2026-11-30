@@ -21,6 +21,7 @@ package admin_test
 
 import (
 	"context"
+	"database/sql"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -119,6 +120,25 @@ func TestAdminServer_BBSPostInspect_Guilds_Users_And_Prune(t *testing.T) {
 	}
 	if err := db.DB.Exec("INSERT INTO `legacy-custom-fk-refs` (id, ref_user_id) VALUES (1, ?)", uLegacyFK.ID).Error; err != nil {
 		t.Fatalf("seed `legacy-custom-fk-refs`: %v", err)
+	}
+	// Simulate child/grandchild NO ACTION FKs and a nullable FK referencing guilds(id) (e.g. role_panel_edits, thread1000s, word_suffixes).
+	if err := db.DB.Exec("CREATE TABLE guild_child_noaction (id INTEGER PRIMARY KEY, guild_id INTEGER NOT NULL, FOREIGN KEY (guild_id) REFERENCES guilds(id) ON DELETE NO ACTION)").Error; err != nil {
+		t.Fatalf("create guild_child_noaction: %v", err)
+	}
+	if err := db.DB.Exec("CREATE TABLE guild_grandchild_noaction (id INTEGER PRIMARY KEY, child_id INTEGER NOT NULL, FOREIGN KEY (child_id) REFERENCES guild_child_noaction(id) ON DELETE NO ACTION)").Error; err != nil {
+		t.Fatalf("create guild_grandchild_noaction: %v", err)
+	}
+	if err := db.DB.Exec("CREATE TABLE guild_nullable_ref (id INTEGER PRIMARY KEY, guild_id INTEGER NULL, FOREIGN KEY (guild_id) REFERENCES guilds(id) ON DELETE NO ACTION)").Error; err != nil {
+		t.Fatalf("create guild_nullable_ref: %v", err)
+	}
+	if err := db.DB.Exec("INSERT INTO guild_child_noaction (id, guild_id) VALUES (10, ?), (20, ?)", guildStale, guildActive).Error; err != nil {
+		t.Fatalf("seed guild_child_noaction: %v", err)
+	}
+	if err := db.DB.Exec("INSERT INTO guild_grandchild_noaction (id, child_id) VALUES (100, 10), (200, 20)").Error; err != nil {
+		t.Fatalf("seed guild_grandchild_noaction: %v", err)
+	}
+	if err := db.DB.Exec("INSERT INTO guild_nullable_ref (id, guild_id) VALUES (1, ?), (2, ?)", guildStale, guildActive).Error; err != nil {
+		t.Fatalf("seed guild_nullable_ref: %v", err)
 	}
 
 	if _, err := bbsSvc.SetupGuild(ctx, bbs.GuildSetupInput{GuildID: guildActive, Enabled: true, ActorUserID: snowflake.ID(1001)}); err != nil {
@@ -238,6 +258,20 @@ func TestAdminServer_BBSPostInspect_Guilds_Users_And_Prune(t *testing.T) {
 	}
 	if _, err := superCli.GetGuild(ctx, guildActive.String()); err != nil {
 		t.Fatalf("active guild should not be pruned: %v", err)
+	}
+	var nullGuildID sql.NullInt64
+	if err := db.DB.Raw("SELECT guild_id FROM guild_nullable_ref WHERE id = 1").Row().Scan(&nullGuildID); err != nil {
+		t.Fatalf("query guild_nullable_ref row 1 (must still exist): %v", err)
+	}
+	if nullGuildID.Valid {
+		t.Fatalf("expected nullable FK guild_id on pruned guild row to be NULL, got %d", nullGuildID.Int64)
+	}
+	var remainingGrandchildren int64
+	if err := db.DB.Raw("SELECT COUNT(*) FROM guild_grandchild_noaction").Scan(&remainingGrandchildren).Error; err != nil {
+		t.Fatalf("count guild_grandchild_noaction: %v", err)
+	}
+	if remainingGrandchildren != 1 {
+		t.Fatalf("expected only active guild's grandchild to remain (1), got %d", remainingGrandchildren)
 	}
 
 	// 3. Users CRUD + RBAC + Self-delete guard + Orphan Prune (Dry-run -> Execute)

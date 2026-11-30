@@ -752,15 +752,20 @@ func (s *Server) handleDeleteGuild(w http.ResponseWriter, r *http.Request, auth 
 		return
 	}
 	gdb := s.db.DB.WithContext(ctx)
-	res := gdb.Where("id = ?", gid).Delete(&models.Guild{})
-	if res.Error != nil {
+	var deleted int64
+	err = gdb.Transaction(func(tx *gorm.DB) error {
+		var delErr error
+		deleted, delErr = deleteGuildsWithDependentsTx(tx, []snowflake.ID{gid})
+		return delErr
+	})
+	if err != nil {
 		s.audit.RecordAction(ctx, auth.Session.UserID, auth.Principal.DisplayName, auth.Principal.Role,
 			"guild.delete", "guild", gid.String(), "Failed to delete guild from database",
-			map[string]any{"error": res.Error.Error()}, "error", s.clientRemoteAddr(r))
-		writeError(w, http.StatusInternalServerError, "guild_delete_failed", res.Error.Error())
+			map[string]any{"error": err.Error()}, "error", s.clientRemoteAddr(r))
+		writeError(w, http.StatusInternalServerError, "guild_delete_failed", err.Error())
 		return
 	}
-	if res.RowsAffected == 0 {
+	if deleted == 0 {
 		writeError(w, http.StatusNotFound, "not_found", "guild not found in database")
 		return
 	}
@@ -896,15 +901,9 @@ func (s *Server) handlePruneGuilds(w http.ResponseWriter, r *http.Request, auth 
 
 	var deletedTotal int64
 	err := gdb.Transaction(func(tx *gorm.DB) error {
-		for start := 0; start < len(ids); start += pruneDeleteBatch {
-			end := min(start+pruneDeleteBatch, len(ids))
-			res := tx.Where("id IN ?", ids[start:end]).Delete(&models.Guild{})
-			if res.Error != nil {
-				return res.Error
-			}
-			deletedTotal += res.RowsAffected
-		}
-		return nil
+		var delErr error
+		deletedTotal, delErr = deleteGuildsWithDependentsTx(tx, ids)
+		return delErr
 	})
 	if err != nil {
 		s.audit.RecordAction(ctx, auth.Session.UserID, auth.Principal.DisplayName, auth.Principal.Role,
