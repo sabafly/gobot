@@ -105,7 +105,7 @@ func eventHandler(c *components.Components, event bot.Event) errors.Error {
 		}
 
 		if m.SearchSyncedAt == nil {
-			m = syncMemberFromMessageSearch(c.Ctx(), c, event.Client(), g, m)
+			m = syncMemberFromMessageSearch(c.Ctx(), c, event.Client(), g, m, event.MessageID)
 		}
 
 		if _, err = addXp(c.Ctx(), rand.N[uint64](16)+15, event.Client(), m, g, event.ChannelID, event.Message.Author.EffectiveName(), false, c.GormDB()); err != nil {

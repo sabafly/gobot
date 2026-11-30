@@ -86,15 +86,19 @@ func lockMemberSync(guildID, userID snowflake.ID) func() {
 
 // syncMemberFromMessageSearch initializes an unsynced member's XP and MessageCount
 // from Discord's Guild Message Search API. Existing values are never lowered (max merge).
+// When maxID is non-zero, only messages before maxID are counted so the triggering
+// message is not double-counted by subsequent addXp handling.
 // Level-up notification messages are suppressed; only eligible level reward roles are granted.
-// On API errors or while Discord is still indexing (HTTP 202), SearchSyncedAt is left nil
-// so a later event can retry without disrupting normal command/message handling.
+// On API errors, role-grant failures, DB save failures, or while Discord is still indexing
+// (HTTP 202), the original unmodified member is returned and SearchSyncedAt remains nil
+// so a later event can retry cleanly.
 func syncMemberFromMessageSearch(
 	ctx context.Context,
 	c *components.Components,
 	client *bot.Client,
 	g *models.Guild,
 	m *models.Member,
+	maxID snowflake.ID,
 ) *models.Member {
 	if c == nil || c.GormDB() == nil || client == nil || client.Rest == nil || g == nil || m == nil {
 		return m
@@ -120,6 +124,7 @@ func syncMemberFromMessageSearch(
 
 	res, err := client.Rest.SearchGuildMessages(reqCtx, g.ID, discord.GuildMessagesSearch{
 		AuthorIDs:   []snowflake.ID{m.UserID},
+		MaxID:       maxID,
 		Limit:       1,
 		IncludeNSFW: new(true),
 	})
@@ -139,29 +144,18 @@ func syncMemberFromMessageSearch(
 		return m
 	}
 
+	updated := *m
 	msgCount := uint64(max(res.TotalResults, 0))
 	estimatedXP := xppoint.XP(msgCount * initialXPPerMessage)
 
-	before := builtin.NonNilOrDefault(m.LastNotifiedLevel, m.XP.Level())
-	if estimatedXP > m.XP {
-		m.XP = estimatedXP
+	before := builtin.NonNilOrDefault(updated.LastNotifiedLevel, updated.XP.Level())
+	if estimatedXP > updated.XP {
+		updated.XP = estimatedXP
 	}
-	if msgCount > m.MessageCount {
-		m.MessageCount = msgCount
+	if msgCount > updated.MessageCount {
+		updated.MessageCount = msgCount
 	}
-	after := m.XP.Level()
-	m.LastNotifiedLevel = &after
-	now := time.Now()
-	m.SearchSyncedAt = &now
-
-	if err := c.GormDB().Save(m).Error; err != nil {
-		slog.Warn("メッセージ検索による初期化結果の保存に失敗しました",
-			slog.Any("err", err),
-			slog.Any("guild_id", g.ID),
-			slog.Any("user_id", m.UserID),
-		)
-		return m
-	}
+	after := updated.XP.Level()
 
 	if before < after && len(g.LevelRole) > 0 {
 		var eligibleLevels []int
@@ -172,9 +166,30 @@ func syncMemberFromMessageSearch(
 		}
 		slices.Sort(eligibleLevels)
 		for _, lvl := range eligibleLevels {
-			_ = levelUp(g, uint64(lvl), client, g.ID, m)
+			if err := levelUp(g, uint64(lvl), client, g.ID, &updated); err != nil {
+				slog.Warn("初期化時のレベルロール付与に失敗したため次回再試行します",
+					slog.Any("err", err),
+					slog.Any("guild_id", g.ID),
+					slog.Any("user_id", updated.UserID),
+					slog.Int("level", lvl),
+				)
+				return m
+			}
 		}
 	}
 
-	return m
+	updated.LastNotifiedLevel = &after
+	now := time.Now()
+	updated.SearchSyncedAt = &now
+
+	if err := c.GormDB().Save(&updated).Error; err != nil {
+		slog.Warn("メッセージ検索による初期化結果の保存に失敗しました",
+			slog.Any("err", err),
+			slog.Any("guild_id", g.ID),
+			slog.Any("user_id", updated.UserID),
+		)
+		return m
+	}
+
+	return &updated
 }

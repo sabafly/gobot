@@ -391,17 +391,30 @@ func addXp(ctx context.Context, xp uint64, client *bot.Client, m *models.Member,
 		m.LastXP = time.Now()
 	}
 	after := m.XP.Level()
-	m.LastNotifiedLevel = &after
 	m.MessageCount++
+
+	lastGranted := before
+	roleFailed := false
+	if before < after {
+		for lvl := before + 1; lvl <= after; lvl++ {
+			if err := levelUp(g, lvl, client, g.ID, m); err != nil {
+				roleFailed = true
+				break
+			}
+			lastGranted = lvl
+		}
+	}
+	if !roleFailed {
+		m.LastNotifiedLevel = &after
+	} else if lastGranted > before {
+		m.LastNotifiedLevel = &lastGranted
+	}
 
 	if err := db.Save(m).Error; err != nil {
 		return m, err
 	}
 
 	if before < after {
-		for i := uint64(0); i < after-before; i++ {
-			_ = levelUp(g, before+i+1, client, g.ID, m)
-		}
 		replacer := strings.NewReplacer(
 			"{user}", discord.UserMention(m.UserID),
 			"{username}", username,
@@ -428,6 +441,7 @@ func levelUp(g *models.Guild, after uint64, client *bot.Client, guildID snowflak
 	if ok {
 		if err := client.Rest.AddMemberRole(guildID, m.UserID, rID); err != nil {
 			slog.Error("レベルロール付与に失敗", slog.Any("err", err))
+			return err
 		}
 	}
 
