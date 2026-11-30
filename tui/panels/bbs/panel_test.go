@@ -150,6 +150,18 @@ func TestBBSPanel_AllSubtabs_Forms_IME_RBAC_AndBounds(t *testing.T) {
 					Reason: "日本語スパム通報", Status: "open", CreatedAt: now, UpdatedAt: now,
 				}},
 			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/bbs/posts/22222222-2222-2222-2222-222222222222/inspect":
+			_ = json.NewEncoder(w).Encode(admin.BBSPostInspectResponse{
+				Post: admin.BBSPostDTO{
+					ID: "22222222-2222-2222-2222-222222222222", ThreadID: "33333333-3333-3333-3333-333333333333",
+					ResNumber: 1, AnonID: "AbCdEfGh", Body: "長い日本語の投稿テキストです", CreatedAt: now,
+				},
+				AuthorUserID:   "999888777",
+				AuthorUserName: "AuthorTaro",
+				PostGuildID:    guildStr,
+				PostGuildName:  "BBS Guild",
+				PosterHash:     "deadbeefcafe",
+			})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/bbs/reports/11111111-1111-1111-1111-111111111111/inspect":
 			_ = json.NewEncoder(w).Encode(admin.BBSReportInspectResponse{
 				Report: admin.BBSReportDTO{
@@ -367,7 +379,24 @@ func TestBBSPanel_AllSubtabs_Forms_IME_RBAC_AndBounds(t *testing.T) {
 		t.Fatalf("expected resolve call with Japanese note, got %+v", resolvedCalls)
 	}
 
-	// 3. Switch to Boards subtab (']'), view mounts, drill down to Threads -> IME search -> Posts -> Abone -> Back -> Create Board.
+	// 2b. Switch to Threads subtab (']'), drill into posts, inspect post attribution ('i') without a report.
+	p, cmd = p.Update(tea.KeyPressMsg{Code: ']', Text: "]"}, sCtx)
+	p, _ = pumpPanelCmd(t, p, sCtx, cmd, 200*time.Millisecond)
+	vGlobalThreads := p.View(120, 32)
+	if !strings.Contains(vGlobalThreads, "日本語スレッドタイトル") {
+		t.Fatalf("expected global Threads subtab to show thread, got:\n%s", vGlobalThreads)
+	}
+	p, cmd = p.Update(tea.KeyPressMsg{Code: tea.KeyEnter}, sCtx)
+	p, _ = pumpPanelCmd(t, p, sCtx, cmd, 200*time.Millisecond)
+	p, cmd = p.Update(tea.KeyPressMsg{Code: 'i', Text: "i"}, sCtx)
+	p, _ = pumpPanelCmd(t, p, sCtx, cmd, 200*time.Millisecond)
+	vInspectedPost := p.View(120, 32)
+	if !strings.Contains(vInspectedPost, "AuthorTaro (999888777)") {
+		t.Fatalf("expected inspected post attribution in Threads subtab, got:\n%s", vInspectedPost)
+	}
+	p, _ = p.Update(tea.KeyPressMsg{Code: tea.KeyEsc}, sCtx)
+
+	// 3. Switch to Boards subtab (']'), view mounts, drill down to Threads -> IME search -> Posts -> Inspect -> Abone -> Back -> Create Board.
 	p, cmd = p.Update(tea.KeyPressMsg{Code: ']', Text: "]"}, sCtx)
 	p, _ = pumpPanelCmd(t, p, sCtx, cmd, 200*time.Millisecond)
 	vBoards := p.View(120, 32)
@@ -402,6 +431,12 @@ func TestBBSPanel_AllSubtabs_Forms_IME_RBAC_AndBounds(t *testing.T) {
 	vPosts := p.View(120, 32)
 	if !strings.Contains(vPosts, "長い日本語の投稿テキストです") {
 		t.Fatalf("expected post body in detail viewport, got:\n%s", vPosts)
+	}
+	p, cmd = p.Update(tea.KeyPressMsg{Code: 'i', Text: "i"}, sCtx)
+	p, _ = pumpPanelCmd(t, p, sCtx, cmd, 200*time.Millisecond)
+	vBoardsInspect := p.View(120, 32)
+	if !strings.Contains(vBoardsInspect, "AuthorTaro (999888777)") {
+		t.Fatalf("expected inspected post attribution in Boards -> Posts, got:\n%s", vBoardsInspect)
 	}
 	p, _ = p.Update(tea.KeyPressMsg{Code: 'a', Text: "a"}, sCtx)
 	p, cmd = p.Update(tea.KeyPressMsg{Code: tea.KeyEnter}, sCtx)

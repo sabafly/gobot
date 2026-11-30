@@ -90,13 +90,13 @@ func TestInitAdminServer_ConfigAndFailClosed(t *testing.T) {
 	hub := admin.NewLogHub(cfg.Admin.LogBufferSize)
 
 	// Missing secret fails closed.
-	if srv, err := initAdminServer(comp, cfg, db, client, nil, hub, "vtest", time.Now()); err == nil || srv != nil {
+	if srv, err := initAdminServer(comp, cfg, db, client, nil, hub, "vtest", time.Now(), nil); err == nil || srv != nil {
 		t.Fatalf("expected fail-closed error when secret missing, got srv=%v err=%v", srv, err)
 	}
 
 	// Setting ADMIN_DISCORD_CLIENT_SECRET enables healthy creation with inherited base_path.
 	t.Setenv("ADMIN_DISCORD_CLIENT_SECRET", "env-secret-123")
-	srv, err := initAdminServer(comp, cfg, db, client, nil, hub, "vtest", time.Now())
+	srv, err := initAdminServer(comp, cfg, db, client, nil, hub, "vtest", time.Now(), nil)
 	if err != nil || srv == nil {
 		t.Fatalf("expected initAdminServer success, got srv=%v err=%v", srv, err)
 	}
@@ -120,7 +120,7 @@ func TestInitAdminServer_ConfigAndFailClosed(t *testing.T) {
 
 	// ADMIN_BASE_PATH="/" overrides public_url subpath back to root.
 	t.Setenv("ADMIN_BASE_PATH", "/")
-	srvRoot, err := initAdminServer(comp, cfg, db, client, nil, hub, "vtest", time.Now())
+	srvRoot, err := initAdminServer(comp, cfg, db, client, nil, hub, "vtest", time.Now(), nil)
 	if err != nil || srvRoot == nil {
 		t.Fatalf("expected initAdminServer with ADMIN_BASE_PATH=/ success, got srv=%v err=%v", srvRoot, err)
 	}
@@ -141,7 +141,7 @@ func TestInitAdminServer_ConfigAndFailClosed(t *testing.T) {
 	// ADMIN_PUBLIC_URL overrides YAML public_url and auto-inherits its subpath when ADMIN_BASE_PATH is unset.
 	t.Setenv("ADMIN_PUBLIC_URL", "https://override.example.com/v2/")
 	t.Setenv("ADMIN_BASE_PATH", "")
-	srvEnv, err := initAdminServer(comp, cfg, db, client, nil, hub, "vtest", time.Now())
+	srvEnv, err := initAdminServer(comp, cfg, db, client, nil, hub, "vtest", time.Now(), nil)
 	if err != nil {
 		t.Fatalf("expected initAdminServer with ADMIN_PUBLIC_URL success, got err=%v", err)
 	}

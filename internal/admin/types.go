@@ -29,6 +29,8 @@ const (
 	PermLogsRead       Permission = "logs.read"
 	PermGuildsRead     Permission = "guilds.read"
 	PermGuildsWrite    Permission = "guilds.write"
+	PermUsersRead      Permission = "users.read"
+	PermUsersWrite     Permission = "users.write"
 	PermOpsExecute     Permission = "ops.execute"
 	PermAuditRead      Permission = "audit.read"
 	PermSessionsManage Permission = "sessions.manage"
@@ -50,6 +52,8 @@ func AllPermissions() []Permission {
 		PermLogsRead,
 		PermGuildsRead,
 		PermGuildsWrite,
+		PermUsersRead,
+		PermUsersWrite,
 		PermOpsExecute,
 		PermAuditRead,
 		PermSessionsManage,
@@ -189,15 +193,19 @@ type OverviewResponse struct {
 }
 
 type GuildSummary struct {
-	ID              string `json:"id"`
-	Name            string `json:"name"`
-	Cached          bool   `json:"cached"`
-	MemberCount     int    `json:"member_count"`
-	PreferredLocale string `json:"preferred_locale"`
-	LocaleOverride  string `json:"locale_override"`
-	EffectiveLocale string `json:"effective_locale"`
-	BBSEnabled      bool   `json:"bbs_enabled"`
-	BBSMounts       int    `json:"bbs_mounts"`
+	ID               string `json:"id"`
+	Name             string `json:"name"`
+	Cached           bool   `json:"cached"`
+	InDB             bool   `json:"in_db"`
+	MemberCount      int    `json:"member_count"`
+	PreferredLocale  string `json:"preferred_locale"`
+	LocaleOverride   string `json:"locale_override"`
+	EffectiveLocale  string `json:"effective_locale"`
+	BBSEnabled       bool   `json:"bbs_enabled"`
+	BBSMounts        int    `json:"bbs_mounts"`
+	BumpEnabled      bool   `json:"bump_enabled"`
+	UpEnabled        bool   `json:"up_enabled"`
+	LevelingDisabled bool   `json:"leveling_disabled"`
 }
 
 type GuildsResponse struct {
@@ -214,8 +222,97 @@ type GuildDetailResponse struct {
 }
 
 type UpdateGuildRequest struct {
-	LocaleOverride *string `json:"locale_override,omitempty"`
-	BBSEnabled     *bool   `json:"bbs_enabled,omitempty"`
+	LocaleOverride   *string `json:"locale_override,omitempty"`
+	BBSEnabled       *bool   `json:"bbs_enabled,omitempty"`
+	BumpEnabled      *bool   `json:"bump_enabled,omitempty"`
+	UpEnabled        *bool   `json:"up_enabled,omitempty"`
+	LevelingDisabled *bool   `json:"leveling_disabled,omitempty"`
+}
+
+type GuildLeaveResponse struct {
+	GuildID string `json:"guild_id"`
+	Left    bool   `json:"left"`
+}
+
+type GuildDeleteResponse struct {
+	GuildID string `json:"guild_id"`
+	Deleted bool   `json:"deleted"`
+}
+
+type GuildPruneRequest struct {
+	DryRun       bool     `json:"dry_run"`
+	CandidateIDs []string `json:"candidate_ids,omitempty"`
+}
+
+type GuildPruneCandidate struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+type GuildPruneResponse struct {
+	DryRun       bool                  `json:"dry_run"`
+	MatchedCount int                   `json:"matched_count"`
+	DeletedCount int                   `json:"deleted_count"`
+	Candidates   []GuildPruneCandidate `json:"candidates"`
+	CandidateIDs []string              `json:"candidate_ids,omitempty"`
+}
+
+type UserSummary struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	Locale    string    `json:"locale"`
+	XP        int64     `json:"xp"`
+	DMEnabled bool      `json:"dm_enabled"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type UsersResponse struct {
+	Users            []UserSummary `json:"users"`
+	Total            int64         `json:"total"`
+	AvailableLocales []string      `json:"available_locales"`
+}
+
+type UserDetailResponse struct {
+	User               UserSummary `json:"user"`
+	AvailableLocales   []string    `json:"available_locales"`
+	MemberCount        int64       `json:"member_count"`
+	CurrencyCount      int64       `json:"currency_count"`
+	OwnedGuildCount    int64       `json:"owned_guild_count"`
+	BBSPostCount       int64       `json:"bbs_post_count"`
+	ActiveSessionCount int64       `json:"active_session_count"`
+}
+
+type UpdateUserRequest struct {
+	Locale    *string `json:"locale,omitempty"`
+	DMEnabled *bool   `json:"dm_enabled,omitempty"`
+	XP        *int64  `json:"xp,omitempty"`
+}
+
+type UserDeleteResponse struct {
+	UserID  string `json:"user_id"`
+	Deleted bool   `json:"deleted"`
+}
+
+type UserPruneRequest struct {
+	DryRun        bool  `json:"dry_run"`
+	XPZeroOnly    *bool `json:"xp_zero_only,omitempty"`
+	OlderThanDays int   `json:"older_than_days,omitempty"`
+}
+
+type UserPruneCandidate struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	XP        int64     `json:"xp"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type UserPruneResponse struct {
+	DryRun       bool                 `json:"dry_run"`
+	XPZeroOnly   bool                 `json:"xp_zero_only"`
+	OlderThanDay int                  `json:"older_than_days"`
+	MatchedCount int                  `json:"matched_count"`
+	DeletedCount int                  `json:"deleted_count"`
+	Candidates   []UserPruneCandidate `json:"candidates"`
 }
 
 type OpsReloadLocalesResponse struct {

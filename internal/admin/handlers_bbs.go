@@ -823,6 +823,42 @@ func (s *Server) handleBBSListReports(w http.ResponseWriter, r *http.Request, au
 	writeJSON(w, http.StatusOK, BBSReportsResponse{Reports: out})
 }
 
+func (s *Server) handleBBSInspectPost(w http.ResponseWriter, r *http.Request, auth authContext) {
+	if !s.requireBBSSvc(w) {
+		return
+	}
+	id, err := parseBBSUUID(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "invalid post id")
+		return
+	}
+	auditInfo, err := s.bbsSvc.InspectPostForAdmin(r.Context(), id)
+	if err != nil {
+		s.recordBBSAuditError(r, auth, "bbs.post.inspect", "bbs_post", id.String(),
+			"Failed to inspect BBS post author attribution", nil, err)
+		writeBBSError(w, err)
+		return
+	}
+	resp := BBSPostInspectResponse{
+		Post:       toBBSPostDTO(auditInfo.Post),
+		PosterHash: auditInfo.Post.PosterHash,
+	}
+	var guildHints []snowflake.ID
+	if auditInfo.GuildID != 0 {
+		resp.PostGuildID = auditInfo.GuildID.String()
+		resp.PostGuildName = s.resolveGuildNames(r.Context(), []snowflake.ID{auditInfo.GuildID})[auditInfo.GuildID]
+		guildHints = []snowflake.ID{auditInfo.GuildID}
+	}
+	if auditInfo.AuthorUserID != 0 {
+		resp.AuthorUserID = auditInfo.AuthorUserID.String()
+		resp.AuthorUserName = s.resolveUserNames(r.Context(), []snowflake.ID{auditInfo.AuthorUserID}, guildHints, true)[auditInfo.AuthorUserID]
+	}
+	s.audit.RecordAction(r.Context(), auth.Session.UserID, auth.Principal.DisplayName, auth.Principal.Role,
+		"bbs.post.inspect", "bbs_post", id.String(),
+		"Inspected BBS post author attribution", map[string]any{"thread_id": auditInfo.Post.ThreadID.String()}, "success", s.clientRemoteAddr(r))
+	writeJSON(w, http.StatusOK, resp)
+}
+
 func (s *Server) handleBBSInspectReport(w http.ResponseWriter, r *http.Request, auth authContext) {
 	if !s.requireBBSSvc(w) {
 		return

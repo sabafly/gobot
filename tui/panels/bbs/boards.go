@@ -64,8 +64,10 @@ type boardsState struct {
 	searching        bool
 	appliedQuery     string
 
-	threadDetail *admin.BBSThreadDetailResponse
-	postIdx      int
+	threadDetail   *admin.BBSThreadDetailResponse
+	postIdx        int
+	postInspect    *admin.BBSPostInspectResponse
+	postInspecting bool
 
 	detailVP viewport.Model
 	loaded   bool
@@ -229,7 +231,22 @@ func (s *boardsState) rebuildDetail(theme ui.Theme) {
 			theme.CardTitle.Render("Body"),
 			post.Body,
 			"",
-			theme.MutedText.Render("[Esc] Back  Moderator: [a] Abone Post  [b] Ban Poster"),
+			theme.MutedText.Render("[Esc] Back  Moderator: [i] Inspect  [a] Abone Post  [b] Ban Poster"),
+		}
+		if s.postInspecting {
+			lines = append(lines, "", theme.BadgeInfo.Render("Inspecting post attribution..."))
+		} else if s.postInspect != nil && s.postInspect.Post.ID == post.ID {
+			ins := s.postInspect
+			lines = append(lines, "", theme.CardTitle.Render("Operator Inspection (Audited)"))
+			if ins.AuthorUserID != "" {
+				lines = append(lines, kvLine(theme, "Author", ui.FormatIDWithName(ins.AuthorUserName, ins.AuthorUserID)))
+			}
+			if ins.PosterHash != "" {
+				lines = append(lines, kvLine(theme, "Poster Hash", ins.PosterHash))
+			}
+			if ins.PostGuildID != "" {
+				lines = append(lines, kvLine(theme, "Origin Guild", ui.FormatIDWithName(ins.PostGuildName, ins.PostGuildID)))
+			}
 		}
 		s.detailVP.SetContent(ui.WrapViewportText(strings.Join(lines, "\n"), wrapW))
 	}
@@ -600,6 +617,17 @@ func (p *Panel) updateBoardPosts(k tea.KeyPressMsg, ctx ui.PanelContext) tea.Cmd
 		p.boards.detailVP.PageDown()
 	case "K", "pgup":
 		p.boards.detailVP.PageUp()
+	case "i":
+		post, ok := p.boards.selectedPost()
+		if !ok {
+			return nil
+		}
+		if !ctx.HasPerm(admin.PermBBSModerate) {
+			return ui.ShowToastCmd(ui.ToastWarn, "Permission bbs.moderate required")
+		}
+		p.boards.postInspecting = true
+		p.boards.rebuildDetail(p.theme)
+		return p.inspectPostCmd(ctx.Client, post.ID, false)
 	case "a":
 		if !ctx.HasPerm(admin.PermBBSModerate) {
 			return ui.ShowToastCmd(ui.ToastWarn, "Requires bbs.moderate permission")

@@ -76,6 +76,7 @@ type ServerDeps struct {
 	LogHub      *LogHub
 	Version     string
 	StartedAt   time.Time
+	GuildsReady func() bool
 
 	// Optional overrides for Discord OAuth2 endpoints in unit tests.
 	OAuthAPIBase       string
@@ -104,6 +105,7 @@ type Server struct {
 	oauth            *OAuthManager
 	version          string
 	startedAt        time.Time
+	guildsReady      func() bool
 	trustedProxies   []netip.Prefix
 	authStartLimiter *ipRateLimiter
 	authPollLimiter  *ipRateLimiter
@@ -516,6 +518,7 @@ func NewServer(deps ServerDeps) (*Server, error) {
 		oauth:            oauthMgr,
 		version:          deps.Version,
 		startedAt:        startedAt,
+		guildsReady:      deps.GuildsReady,
 		trustedProxies:   trustedProxies,
 		authStartLimiter: newIPRateLimiter(10, float64(10)/60.0, 4096),
 		authPollLimiter:  newIPRateLimiter(60, 2.0, 4096),
@@ -554,6 +557,14 @@ func (s *Server) registerRoutes() {
 	s.handle(http.MethodGet, "/api/v1/guilds", s.withAuth(PermGuildsRead, s.handleListGuilds))
 	s.handle(http.MethodGet, "/api/v1/guilds/{id}", s.withAuth(PermGuildsRead, s.handleGetGuild))
 	s.handle(http.MethodPatch, "/api/v1/guilds/{id}", s.withAuth(PermGuildsWrite, s.handleUpdateGuild))
+	s.handle(http.MethodPost, "/api/v1/guilds/{id}/leave", s.withAuth(PermGuildsWrite, s.handleLeaveGuild))
+	s.handle(http.MethodDelete, "/api/v1/guilds/{id}", s.withAuth(PermGuildsWrite, s.handleDeleteGuild))
+	s.handle(http.MethodPost, "/api/v1/guilds/prune", s.withAuth(PermGuildsWrite, s.handlePruneGuilds))
+	s.handle(http.MethodGet, "/api/v1/users", s.withAuth(PermUsersRead, s.handleListUsers))
+	s.handle(http.MethodGet, "/api/v1/users/{id}", s.withAuth(PermUsersRead, s.handleGetUser))
+	s.handle(http.MethodPatch, "/api/v1/users/{id}", s.withAuth(PermUsersWrite, s.handleUpdateUser))
+	s.handle(http.MethodDelete, "/api/v1/users/{id}", s.withAuth(PermUsersWrite, s.handleDeleteUser))
+	s.handle(http.MethodPost, "/api/v1/users/prune", s.withAuth(PermUsersWrite, s.handlePruneUsers))
 	s.handle(http.MethodPost, "/api/v1/ops/reload-locales", s.withAuth(PermOpsExecute, s.handleOpsReloadLocales))
 	s.handle(http.MethodPost, "/api/v1/ops/sync-commands", s.withAuth(PermOpsExecute, s.handleOpsSyncCommands))
 	s.handle(http.MethodPost, "/api/v1/ops/bbs-dat-check", s.withAuth(PermOpsExecute, s.handleOpsBBSDatCheck))
@@ -577,6 +588,7 @@ func (s *Server) registerRoutes() {
 	s.handle(http.MethodGet, "/api/v1/bbs/threads/{id}", s.withAuth(PermBBSRead, s.handleBBSGetThread))
 	s.handle(http.MethodPost, "/api/v1/bbs/threads/{id}/archive", s.withAuth(PermBBSModerate, s.handleBBSArchiveThread))
 	s.handle(http.MethodPost, "/api/v1/bbs/posts/{id}/abone", s.withAuth(PermBBSModerate, s.handleBBSAbonePost))
+	s.handle(http.MethodGet, "/api/v1/bbs/posts/{id}/inspect", s.withAuth(PermBBSModerate, s.handleBBSInspectPost))
 
 	s.handle(http.MethodGet, "/api/v1/bbs/reports", s.withAuth(PermBBSRead, s.handleBBSListReports))
 	s.handle(http.MethodGet, "/api/v1/bbs/reports/{id}/inspect", s.withAuth(PermBBSModerate, s.handleBBSInspectReport))

@@ -396,6 +396,79 @@ func (c *Client) UpdateGuild(ctx context.Context, guildID string, req admin.Upda
 	return out, err
 }
 
+// LeaveGuild instructs the bot to leave a Discord guild.
+func (c *Client) LeaveGuild(ctx context.Context, guildID string) (admin.GuildLeaveResponse, error) {
+	var out admin.GuildLeaveResponse
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/guilds/"+url.PathEscape(guildID)+"/leave", nil, &out)
+	return out, err
+}
+
+// DeleteGuild deletes a guild record from the database.
+func (c *Client) DeleteGuild(ctx context.Context, guildID string) (admin.GuildDeleteResponse, error) {
+	var out admin.GuildDeleteResponse
+	err := c.doJSON(ctx, http.MethodDelete, "/api/v1/guilds/"+url.PathEscape(guildID), nil, &out)
+	return out, err
+}
+
+// PruneGuilds previews (dry_run=true) or deletes (dry_run=false) unjoined DB guild records.
+func (c *Client) PruneGuilds(ctx context.Context, dryRun bool, candidateIDs ...string) (admin.GuildPruneResponse, error) {
+	var out admin.GuildPruneResponse
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/guilds/prune", admin.GuildPruneRequest{
+		DryRun:       dryRun,
+		CandidateIDs: candidateIDs,
+	}, &out)
+	return out, err
+}
+
+// ListUsers fetches paginated/filtered DB user records.
+func (c *Client) ListUsers(ctx context.Context, query string, limit, offset int) (admin.UsersResponse, error) {
+	q := url.Values{}
+	if strings.TrimSpace(query) != "" {
+		q.Set("q", strings.TrimSpace(query))
+	}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	if offset > 0 {
+		q.Set("offset", strconv.Itoa(offset))
+	}
+	path := "/api/v1/users"
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var out admin.UsersResponse
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+// GetUser fetches detailed user info and reference counts.
+func (c *Client) GetUser(ctx context.Context, userID string) (admin.UserDetailResponse, error) {
+	var out admin.UserDetailResponse
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/users/"+url.PathEscape(userID), nil, &out)
+	return out, err
+}
+
+// UpdateUser updates mutable user settings (locale, dm_enabled, xp).
+func (c *Client) UpdateUser(ctx context.Context, userID string, req admin.UpdateUserRequest) (admin.UserDetailResponse, error) {
+	var out admin.UserDetailResponse
+	err := c.doJSON(ctx, http.MethodPatch, "/api/v1/users/"+url.PathEscape(userID), req, &out)
+	return out, err
+}
+
+// DeleteUser removes a user record from the database.
+func (c *Client) DeleteUser(ctx context.Context, userID string) (admin.UserDeleteResponse, error) {
+	var out admin.UserDeleteResponse
+	err := c.doJSON(ctx, http.MethodDelete, "/api/v1/users/"+url.PathEscape(userID), nil, &out)
+	return out, err
+}
+
+// PruneUsers previews (dry_run=true) or deletes (dry_run=false) orphan user records.
+func (c *Client) PruneUsers(ctx context.Context, req admin.UserPruneRequest) (admin.UserPruneResponse, error) {
+	var out admin.UserPruneResponse
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/users/prune", req, &out)
+	return out, err
+}
+
 // ReloadLocales triggers runtime i18n locale file reload.
 func (c *Client) ReloadLocales(ctx context.Context) (admin.OpsReloadLocalesResponse, error) {
 	var out admin.OpsReloadLocalesResponse

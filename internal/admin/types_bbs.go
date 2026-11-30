@@ -245,6 +245,15 @@ type BBSReportInspectResponse struct {
 	PosterHash     string       `json:"poster_hash,omitempty"`
 }
 
+type BBSPostInspectResponse struct {
+	Post           BBSPostDTO `json:"post"`
+	AuthorUserID   string     `json:"author_user_id,omitempty"`
+	AuthorUserName string     `json:"author_user_name,omitempty"`
+	PostGuildID    string     `json:"post_guild_id,omitempty"`
+	PostGuildName  string     `json:"post_guild_name,omitempty"`
+	PosterHash     string     `json:"poster_hash,omitempty"`
+}
+
 type ResolveBBSReportRequest struct {
 	Status         string `json:"status"`
 	ResolutionNote string `json:"resolution_note"`

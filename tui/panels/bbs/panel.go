@@ -40,6 +40,7 @@ type subTab int
 
 const (
 	subTabReports subTab = iota
+	subTabThreads
 	subTabBoards
 	subTabCategories
 	subTabBans
@@ -47,7 +48,7 @@ const (
 	subTabSlip
 )
 
-const numSubTabs = 6
+const numSubTabs = 7
 
 type statsLoadedMsg struct {
 	Resp admin.BBSStatsResponse
@@ -191,6 +192,7 @@ type Panel struct {
 	selectModal  ui.SelectModal
 
 	reports    reportsState
+	threads    threadsTabState
 	boards     boardsState
 	categories categoriesState
 	bans       bansState
@@ -207,6 +209,7 @@ func NewPanel(theme ui.Theme) *Panel {
 		theme:      theme,
 		subTab:     subTabReports,
 		reports:    newReportsState(),
+		threads:    newThreadsTabState(),
 		boards:     newBoardsState(),
 		categories: newCategoriesState(),
 		bans:       newBansState(),
@@ -227,7 +230,8 @@ func (p *Panel) openForm(tag, title, subtitle string, fields []ui.FormField, pay
 
 func (p *Panel) CapturingInput() bool {
 	return p.formModal.Active || p.confirmModal.Active || p.selectModal.Active ||
-		(p.subTab == subTabBoards && p.boards.level == boardLevelThreads && p.boards.searching)
+		(p.subTab == subTabBoards && p.boards.level == boardLevelThreads && p.boards.searching) ||
+		(p.subTab == subTabThreads && p.threads.level == threadsLevelList && p.threads.searching)
 }
 
 func (p *Panel) Cursor() *tea.Cursor {
@@ -236,6 +240,16 @@ func (p *Panel) Cursor() *tea.Cursor {
 	}
 	if p.confirmModal.Active || p.selectModal.Active {
 		return nil
+	}
+	if p.subTab == subTabThreads && p.threads.level == threadsLevelList && p.threads.searching && p.threads.searchInput.Focused() {
+		c := p.threads.searchInput.Cursor()
+		if c == nil {
+			return nil
+		}
+		cur := *c
+		cur.X += lipgloss.Width(threadSearchPrompt)
+		cur.Y += 3
+		return &cur
 	}
 	if p.subTab == subTabBoards && p.boards.level == boardLevelThreads && p.boards.searching && p.boards.searchInput.Focused() {
 		c := p.boards.searchInput.Cursor()
@@ -403,6 +417,8 @@ func (p *Panel) Update(msg tea.Msg, ctx ui.PanelContext) (ui.Panel, tea.Cmd) {
 	switch p.subTab {
 	case subTabReports:
 		return p, p.updateReports(msg, ctx)
+	case subTabThreads:
+		return p, p.updateThreads(msg, ctx)
 	case subTabBoards:
 		return p, p.updateBoards(msg, ctx)
 	case subTabCategories:
@@ -423,6 +439,11 @@ func (p *Panel) onSubTabActivated(ctx ui.PanelContext) tea.Cmd {
 		if !p.reports.loaded && !p.reports.loading {
 			p.reports.loading = true
 			return p.fetchReportsCmd(ctx.Client)
+		}
+	case subTabThreads:
+		if !p.threads.loaded && !p.threads.loading {
+			p.threads.loading = true
+			return p.fetchGlobalThreadsCmd(ctx.Client)
 		}
 	case subTabBoards:
 		var cmds []tea.Cmd
@@ -585,6 +606,86 @@ func (p *Panel) handleAsyncMsg(msg tea.Msg, ctx ui.PanelContext) (tea.Cmd, bool)
 		p.boards.loading = true
 		return tea.Batch(p.fetchBoardsCmd(ctx.Client), p.fetchStatsCmd(ctx.Client), ui.ShowToastCmd(ui.ToastSuccess, "Board deleted")), true
 
+	case globalThreadsLoadedMsg:
+		if m.Gen != p.threads.listGen {
+			return nil, true
+		}
+		p.threads.loading = false
+		p.threads.loaded = true
+		if m.Err != nil {
+			if adminclient.IsUnauthorized(m.Err) {
+				return func() tea.Msg { return ui.UnauthorizedMsg{Err: m.Err} }, true
+			}
+			p.threads.errMsg = m.Err.Error()
+			p.threads.rebuildDetail(p.theme)
+			return nil, true
+		}
+		p.threads.errMsg = ""
+		p.threads.items = m.Resp.Threads
+		if p.threads.selectedIdx >= len(p.threads.items) {
+			p.threads.selectedIdx = max(len(p.threads.items)-1, 0)
+		}
+		p.threads.rebuildDetail(p.theme)
+		return nil, true
+
+	case globalThreadDetailLoadedMsg:
+		if th, ok := p.threads.selectedThread(); !ok || th.ID != m.ThreadID {
+			return nil, true
+		}
+		p.threads.loading = false
+		if m.Err != nil {
+			if adminclient.IsUnauthorized(m.Err) {
+				return func() tea.Msg { return ui.UnauthorizedMsg{Err: m.Err} }, true
+			}
+			p.threads.errMsg = m.Err.Error()
+			p.threads.rebuildDetail(p.theme)
+			return nil, true
+		}
+		p.threads.errMsg = ""
+		resp := m.Resp
+		p.threads.detail = &resp
+		if p.threads.postIdx >= len(resp.Posts) {
+			p.threads.postIdx = max(len(resp.Posts)-1, 0)
+		}
+		p.threads.rebuildDetail(p.theme)
+		return nil, true
+
+	case postInspectedMsg:
+		if m.FromThreadsTab {
+			post, ok := p.threads.selectedPost()
+			if !ok || post.ID != m.PostID {
+				return nil, true
+			}
+			p.threads.inspecting = false
+			if m.Err != nil {
+				p.threads.rebuildDetailKeepScroll(p.theme)
+				if adminclient.IsUnauthorized(m.Err) {
+					return func() tea.Msg { return ui.UnauthorizedMsg{Err: m.Err} }, true
+				}
+				return ui.ShowToastCmd(ui.ToastError, "Inspect failed: "+m.Err.Error()), true
+			}
+			resp := m.Resp
+			p.threads.inspect = &resp
+			p.threads.rebuildDetailKeepScroll(p.theme)
+			return ui.ShowToastCmd(ui.ToastInfo, "Post attribution inspected (audited)"), true
+		}
+		post, ok := p.boards.selectedPost()
+		if !ok || post.ID != m.PostID {
+			return nil, true
+		}
+		p.boards.postInspecting = false
+		if m.Err != nil {
+			p.boards.rebuildDetail(p.theme)
+			if adminclient.IsUnauthorized(m.Err) {
+				return func() tea.Msg { return ui.UnauthorizedMsg{Err: m.Err} }, true
+			}
+			return ui.ShowToastCmd(ui.ToastError, "Inspect failed: "+m.Err.Error()), true
+		}
+		resp := m.Resp
+		p.boards.postInspect = &resp
+		p.boards.rebuildDetail(p.theme)
+		return ui.ShowToastCmd(ui.ToastInfo, "Post attribution inspected (audited)"), true
+
 	case threadsLoadedMsg:
 		if b, ok := p.boards.selectedBoard(); ok && b.ID != m.BoardID {
 			return nil, true
@@ -643,6 +744,10 @@ func (p *Panel) handleAsyncMsg(msg tea.Msg, ctx ui.PanelContext) (tea.Cmd, bool)
 			p.boards.loading = true
 			cmds = append(cmds, p.fetchThreadsCmd(ctx.Client, b.ID))
 		}
+		if p.subTab == subTabThreads {
+			p.threads.loading = true
+			cmds = append(cmds, p.fetchGlobalThreadsCmd(ctx.Client))
+		}
 		cmds = append(cmds, p.fetchStatsCmd(ctx.Client), ui.ShowToastCmd(ui.ToastSuccess, "Archived thread "+m.Resp.Thread.Title))
 		return tea.Batch(cmds...), true
 
@@ -656,6 +761,9 @@ func (p *Panel) handleAsyncMsg(msg tea.Msg, ctx ui.PanelContext) (tea.Cmd, bool)
 		msgTxt := fmt.Sprintf("Aboned post #%d", m.Resp.Post.ResNumber)
 		if m.FromReport {
 			return tea.Batch(p.fetchReportsCmd(ctx.Client), ui.ShowToastCmd(ui.ToastSuccess, msgTxt)), true
+		}
+		if p.subTab == subTabThreads && p.threads.detail != nil {
+			return tea.Batch(p.fetchGlobalThreadDetailCmd(ctx.Client, p.threads.detail.Thread.ID), ui.ShowToastCmd(ui.ToastSuccess, msgTxt)), true
 		}
 		if th, ok := p.boards.selectedThread(); ok {
 			return tea.Batch(p.fetchThreadDetailCmd(ctx.Client, th.ID), ui.ShowToastCmd(ui.ToastSuccess, msgTxt)), true
@@ -1070,12 +1178,14 @@ func (p *Panel) View(width, height int) string {
 		}
 	}
 	header := ui.TruncateWidth(p.theme.CardTitle.Render("BBS Management")+"  "+statsTxt, width)
-	subTabBar := ui.RenderSubTabBar(p.theme, []string{"Reports", "Boards", "Categories", "Bans", "Caps", "SLIP"}, int(p.subTab), width)
+	subTabBar := ui.RenderSubTabBar(p.theme, []string{"Reports", "Threads", "Boards", "Categories", "Bans", "Caps", "SLIP"}, int(p.subTab), width)
 
 	var body string
 	switch p.subTab {
 	case subTabReports:
 		body = p.viewReports(width, bodyH)
+	case subTabThreads:
+		body = p.renderThreadsTab(width, bodyH)
 	case subTabBoards:
 		body = p.viewBoards(width, bodyH)
 	case subTabCategories:
