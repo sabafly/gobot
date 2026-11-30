@@ -1241,7 +1241,7 @@ func redirectFromConsent(w http.ResponseWriter, r *http.Request, targetURL strin
 	http.Redirect(w, r, targetURL, http.StatusFound)
 }
 
-var consentHandoffPageTmpl = htmltmpl.Must(htmltmpl.New("consent_handoff").Parse(`<!doctype html>
+var consentHandoffPageTmpl = template.Must(template.New("consent_handoff").Parse(`<!doctype html>
 <html lang="ja">
 <head>
   <meta charset="utf-8" />
