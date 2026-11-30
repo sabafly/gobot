@@ -89,13 +89,38 @@ func rankHandler(c *components.Components, event *events.ApplicationCommandInter
 	if err != nil {
 		return errors.NewError(err)
 	}
+	useDefer := !g.LevelingDisabled && m.SearchSyncedAt == nil && event.Client() != nil && event.Client().Rest != nil
+	if useDefer {
+		if err := event.DeferCreateMessage(false); err != nil {
+			return errors.NewError(err)
+		}
+		m = syncMemberFromMessageSearch(c.Ctx(), c, event.Client(), g, m, 0)
+	}
 	gl, err := c.GuildRequest(event.Client(), g.ID)
 	if err != nil {
+		if useDefer {
+			slog.Error("ランク表示時のギルド情報取得に失敗しました", slog.Any("err", err), slog.Any("guild_id", g.ID))
+			_, _ = event.Client().Rest.UpdateInteractionResponse(
+				event.ApplicationID(),
+				event.Token(),
+				discordutil.NewMessageBuilder().SetContent(i18n.TranslateText(event.Locale(), "errors.generic.message")).BuildUpdate(),
+			)
+			return nil
+		}
 		return errors.NewError(err)
 	}
 
 	var members []models.Member
 	if err := c.GormDB().Where("guild_id = ?", g.ID).Order("xp desc").Find(&members).Error; err != nil {
+		if useDefer {
+			slog.Error("ランク表示時のメンバー一覧取得に失敗しました", slog.Any("err", err), slog.Any("guild_id", g.ID))
+			_, _ = event.Client().Rest.UpdateInteractionResponse(
+				event.ApplicationID(),
+				event.Token(),
+				discordutil.NewMessageBuilder().SetContent(i18n.TranslateText(event.Locale(), "errors.generic.message")).BuildUpdate(),
+			)
+			return nil
+		}
 		return errors.NewError(err)
 	}
 
@@ -106,6 +131,17 @@ func rankHandler(c *components.Components, event *events.ApplicationCommandInter
 	index := slices.Index(ids, m.ID)
 
 	embed := levelMessage(g, gl, m, index, target.Member, event)
+
+	if useDefer {
+		if _, err := event.Client().Rest.UpdateInteractionResponse(
+			event.ApplicationID(),
+			event.Token(),
+			discordutil.NewMessageBuilder().SetEmbeds(embeds.SetEmbedProperties(embed)).BuildUpdate(),
+		); err != nil {
+			return errors.NewError(err)
+		}
+		return nil
+	}
 
 	if err := event.CreateMessage(discordutil.NewMessageBuilder().SetEmbeds(embeds.SetEmbedProperties(embed)).BuildCreate()); err != nil {
 		return errors.NewError(err)
@@ -511,11 +547,16 @@ func importMee6Handler(c *components.Components, event *events.ApplicationComman
 
 func resetHandler(c *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
 	target := event.SlashCommandInteractionData().Member("target")
+	unlock := lockMemberSync(*event.GuildID(), target.User.ID)
+	defer unlock()
 	m, err := c.MemberCreate(c.Ctx(), target.User, *event.GuildID())
 	if err != nil {
 		return errors.NewError(err)
 	}
+	now := time.Now()
 	m.XP = xppoint.XP(0)
+	m.LastNotifiedLevel = nil
+	m.SearchSyncedAt = &now
 	if err := c.GormDB().Save(m).Error; err != nil {
 		return errors.NewError(err)
 	}
