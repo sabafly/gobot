@@ -41,6 +41,7 @@ import (
 
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/google/uuid"
+	"golang.org/x/net/idna"
 
 	"github.com/sabafly/gobot/internal/bbs"
 )
@@ -677,7 +678,7 @@ func (m *oauthManager) handleConsentPost(w http.ResponseWriter, r *http.Request)
 		delete(m.txByID, tx.TxID)
 		m.mu.Unlock()
 		m.clearSessionCookie(w)
-		redirectOAuthError(w, r, tx.RedirectURI, "access_denied", tx.ClientState)
+		redirectConsentError(w, r, tx.RedirectURI, "access_denied", tx.ClientState)
 		return
 	}
 	if decision != "approve" {
@@ -766,7 +767,7 @@ func (m *oauthManager) handleConsentPost(w http.ResponseWriter, r *http.Request)
 		cq.Set("state", tx.ClientState)
 	}
 	cbURL.RawQuery = cq.Encode()
-	http.Redirect(w, r, cbURL.String(), http.StatusFound)
+	redirectFromConsent(w, r, cbURL.String())
 }
 
 func parseTokenParams(r *http.Request) (grantType, code, redirectURI, codeVerifier, refreshToken string, err error) {
@@ -1181,15 +1182,97 @@ var consentPageTmpl = template.Must(template.New("fed_consent").Parse(`<!DOCTYPE
 </body>
 </html>`))
 
+func isIPv6RedirectURI(redirectURI string) bool {
+	u, err := url.Parse(strings.TrimSpace(redirectURI))
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(u.Hostname())
+	return ip != nil && ip.To4() == nil
+}
+
 func consentFormActionCSP(redirectURI string) string {
 	formAction := "'self'"
 	if u, err := url.Parse(strings.TrimSpace(redirectURI)); err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" {
-		origin := u.Scheme + "://" + u.Host
-		if !strings.ContainsAny(origin, " \t\r\n;,") {
-			formAction = "'self' " + origin
+		hostname := u.Hostname()
+		if hostname != "" {
+			// CSP host-source grammar does not permit IPv6 literals; IPv6 callbacks
+			// use a same-origin handoff page with a standard link instead of form redirect.
+			if ip := net.ParseIP(hostname); ip != nil && ip.To4() == nil {
+				return "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'"
+			}
+			asciiHost, idnaErr := idna.Lookup.ToASCII(hostname)
+			if idnaErr == nil && asciiHost != "" {
+				hostPort := asciiHost
+				if port := u.Port(); port != "" {
+					hostPort = net.JoinHostPort(asciiHost, port)
+				}
+				origin := u.Scheme + "://" + hostPort
+				if !strings.ContainsAny(origin, " \t\r\n;,") {
+					formAction = "'self' " + origin
+				}
+			}
 		}
 	}
 	return "default-src 'none'; style-src 'unsafe-inline'; form-action " + formAction
+}
+
+func redirectConsentError(w http.ResponseWriter, r *http.Request, redirectURI, errCode, state string) {
+	normalizedRedirectURI := strings.ReplaceAll(strings.TrimSpace(redirectURI), "\\", "/")
+	u, err := url.Parse(normalizedRedirectURI)
+	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+		renderStatusPage(w, http.StatusBadRequest, false, "Authorization Error", errCode, "")
+		return
+	}
+	q := u.Query()
+	q.Set("error", errCode)
+	if state != "" {
+		q.Set("state", state)
+	}
+	u.RawQuery = q.Encode()
+	redirectFromConsent(w, r, u.String())
+}
+
+func redirectFromConsent(w http.ResponseWriter, r *http.Request, targetURL string) {
+	if isIPv6RedirectURI(targetURL) {
+		renderConsentHandoffPage(w, targetURL)
+		return
+	}
+	http.Redirect(w, r, targetURL, http.StatusFound)
+}
+
+var consentHandoffPageTmpl = htmltmpl.Must(htmltmpl.New("consent_handoff").Parse(`<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>連携処理の続行 / Continue Authorization</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 32px 16px; display: flex; justify-content: center; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 28px; max-width: 560px; width: 100%; }
+    h1 { margin: 0 0 12px; font-size: 1.3rem; color: #38bdf8; }
+    p { line-height: 1.6; color: #cbd5e1; margin: 0 0 20px; }
+    a.btn { display: inline-block; background: #2563eb; color: #fff; text-decoration: none; border-radius: 8px; padding: 11px 20px; font-weight: 600; }
+    a.btn:hover { background: #1d4ed8; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>連携処理を続行してください</h1>
+    <p>下のボタンをクリックして、連携先インスタンスへ戻り処理を完了してください。</p>
+    <a class="btn" href="{{.RedirectURL}}">連携先インスタンスへ進む</a>
+  </div>
+</body>
+</html>`))
+
+func renderConsentHandoffPage(w http.ResponseWriter, redirectURL string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+	w.WriteHeader(http.StatusOK)
+	_ = consentHandoffPageTmpl.Execute(w, map[string]any{
+		"RedirectURL": redirectURL,
+	})
 }
 
 func renderStatusPage(w http.ResponseWriter, statusCode int, success bool, heading, message, detail string) {
