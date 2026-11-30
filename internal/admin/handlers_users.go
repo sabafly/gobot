@@ -493,7 +493,7 @@ func resolveUserReferenceTables(gdb *gorm.DB) ([]userRefCheck, error) {
 		add(ref.table, ref.column)
 	}
 
-	switch gdb.Dialector.Name() {
+	switch gdb.Name() {
 	case "mysql":
 		type fkRow struct {
 			TableName  string `gorm:"column:TABLE_NAME"`
