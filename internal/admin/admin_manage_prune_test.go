@@ -21,6 +21,7 @@ package admin_test
 
 import (
 	"context"
+	"database/sql"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -258,12 +259,12 @@ func TestAdminServer_BBSPostInspect_Guilds_Users_And_Prune(t *testing.T) {
 	if _, err := superCli.GetGuild(ctx, guildActive.String()); err != nil {
 		t.Fatalf("active guild should not be pruned: %v", err)
 	}
-	var nullGuildID *int64
-	if err := db.DB.Raw("SELECT guild_id FROM guild_nullable_ref WHERE id = 1").Scan(&nullGuildID).Error; err != nil {
-		t.Fatalf("query guild_nullable_ref: %v", err)
+	var nullGuildID sql.NullInt64
+	if err := db.DB.Raw("SELECT guild_id FROM guild_nullable_ref WHERE id = 1").Row().Scan(&nullGuildID); err != nil {
+		t.Fatalf("query guild_nullable_ref row 1 (must still exist): %v", err)
 	}
-	if nullGuildID != nil {
-		t.Fatalf("expected nullable FK guild_id on pruned guild row to be NULL, got %d", *nullGuildID)
+	if nullGuildID.Valid {
+		t.Fatalf("expected nullable FK guild_id on pruned guild row to be NULL, got %d", nullGuildID.Int64)
 	}
 	var remainingGrandchildren int64
 	if err := db.DB.Raw("SELECT COUNT(*) FROM guild_grandchild_noaction").Scan(&remainingGrandchildren).Error; err != nil {
