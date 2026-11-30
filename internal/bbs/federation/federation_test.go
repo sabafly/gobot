@@ -167,10 +167,9 @@ func TestFederation_TwoInstanceLifecycle_Sync_Resync_And_FaultIsolation(t *testi
 
 	originSrv, err := federation.NewServer(federation.ServerDeps{
 		Config: federation.ServerConfig{
-			Enabled:    true,
-			ListenAddr: "127.0.0.1:0",
-			PublicURL:  "http://127.0.0.1:18090",
-			OAuth:      federation.OAuthConfig{ClientID: "disc", ClientSecret: "sec"},
+			Enabled:   true,
+			PublicURL: "http://127.0.0.1:18090",
+			OAuth:     federation.OAuthConfig{ClientID: "disc", ClientSecret: "sec"},
 			Peers: []federation.PeerConfig{
 				{ID: "peer-dev", Name: "Dev", Token: "tok-dev", AllowWrite: true, AllowCaps: true, RedirectURIs: []string{"http://127.0.0.1:18091/api/v1/bbs/federation/client/callback"}},
 				{ID: "peer-ro", Name: "ReadOnly", Token: "tok-ro", AllowWrite: false},
@@ -545,11 +544,10 @@ func TestFederation_TwoInstanceLifecycle_Sync_Resync_And_FaultIsolation(t *testi
 	originSvc.SetEventSink(hub2)
 	originSrv2, _ := federation.NewServer(federation.ServerDeps{
 		Config: federation.ServerConfig{
-			Enabled:    true,
-			ListenAddr: "127.0.0.1:0",
-			PublicURL:  originHTTP.URL,
-			OAuth:      federation.OAuthConfig{ClientID: "disc", ClientSecret: "sec"},
-			Peers:      []federation.PeerConfig{{ID: "peer-dev", Name: "Dev", Token: "tok-dev", AllowWrite: true, AllowCaps: true, RedirectURIs: []string{"http://127.0.0.1:18091/cb"}}},
+			Enabled:   true,
+			PublicURL: originHTTP.URL,
+			OAuth:     federation.OAuthConfig{ClientID: "disc", ClientSecret: "sec"},
+			Peers:     []federation.PeerConfig{{ID: "peer-dev", Name: "Dev", Token: "tok-dev", AllowWrite: true, AllowCaps: true, RedirectURIs: []string{"http://127.0.0.1:18091/cb"}}},
 		},
 		Service: originSvc,
 		Hub:     hub2,

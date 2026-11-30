@@ -26,7 +26,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"math"
 	"net/http"
 	"strconv"
@@ -117,8 +116,8 @@ func NewServer(deps ServerDeps) (*Server, error) {
 		userSlipCache: make(map[snowflake.ID]cachedOriginUserSlip),
 	}
 	s.oauth = newOAuthManager(s, deps.OAuthAPIBase, deps.OAuthAuthorizeBase, deps.OAuthHTTPClient)
-	s.registerRoutes()
-	s.handler = s.withSecurityHeaders(s.mux)
+	s.Mount(s.mux)
+	s.handler = withFederationSecurityHeaders(s.mux)
 	return s, nil
 }
 
@@ -140,55 +139,18 @@ func (s *Server) Handler() http.Handler {
 	return s.handler
 }
 
-// ListenAndServe starts the dedicated HTTP server and gracefully shuts down when ctx is cancelled.
-func (s *Server) ListenAndServe(ctx context.Context) error {
-	httpSrv := &http.Server{
-		Addr:              s.cfg.ListenAddr,
-		Handler:           s.handler,
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       120 * time.Second,
-	}
-
-	errCh := make(chan error, 1)
-	go func() {
-		slog.Info("BBS federation server listening",
-			slog.String("addr", s.cfg.ListenAddr),
-			slog.String("base_path", s.basePath),
-			slog.Int("peers", len(s.cfg.Peers)),
-		)
-		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
-		}
-		close(errCh)
-	}()
-
-	select {
-	case err := <-errCh:
-		return err
-	case <-ctx.Done():
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = httpSrv.Shutdown(shutCtx)
-		return nil
-	}
+// Mount registers Origin's federation API and OAuth routes onto mux.
+func (s *Server) Mount(mux *http.ServeMux) {
+	s.registerRoutesOn(mux)
 }
 
-func (s *Server) withSecurityHeaders(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Referrer-Policy", "no-referrer")
-		next.ServeHTTP(w, r)
-	})
-}
-
-func (s *Server) handle(method, path string, h http.HandlerFunc) {
+func (s *Server) handleOn(mux *http.ServeMux, method, path string, h http.HandlerFunc) {
 	pattern := method + " " + s.basePath + path
-	s.mux.HandleFunc(pattern, h)
+	mux.HandleFunc(pattern, h)
 }
 
-func (s *Server) peerHandle(method, path string, h func(http.ResponseWriter, *http.Request, PeerConfig)) {
-	s.handle(method, path, func(w http.ResponseWriter, r *http.Request) {
+func (s *Server) peerHandleOn(mux *http.ServeMux, method, path string, h func(http.ResponseWriter, *http.Request, PeerConfig)) {
+	s.handleOn(mux, method, path, func(w http.ResponseWriter, r *http.Request) {
 		peer, ok := s.authenticatePeer(r)
 		if !ok {
 			writeAPIError(w, http.StatusUnauthorized, CodeUnauthorized, "missing or invalid peer bearer token")
@@ -198,8 +160,8 @@ func (s *Server) peerHandle(method, path string, h func(http.ResponseWriter, *ht
 	})
 }
 
-func (s *Server) grantHandle(method, path, requiredScope string, h func(http.ResponseWriter, *http.Request, PeerConfig, userGrantContext)) {
-	s.peerHandle(method, path, func(w http.ResponseWriter, r *http.Request, peer PeerConfig) {
+func (s *Server) grantHandleOn(mux *http.ServeMux, method, path, requiredScope string, h func(http.ResponseWriter, *http.Request, PeerConfig, userGrantContext)) {
+	s.peerHandleOn(mux, method, path, func(w http.ResponseWriter, r *http.Request, peer PeerConfig) {
 		ug, ok := s.authenticateUserGrant(w, r, peer, requiredScope)
 		if !ok {
 			return
@@ -208,33 +170,33 @@ func (s *Server) grantHandle(method, path, requiredScope string, h func(http.Res
 	})
 }
 
-func (s *Server) registerRoutes() {
+func (s *Server) registerRoutesOn(mux *http.ServeMux) {
 	// Browser OAuth 2.0 endpoints (authenticated by PKCE/client_id/redirect_uri/Discord/session cookie)
-	s.handle(http.MethodGet, "/api/v1/bbs/federation/oauth/authorize", s.oauth.handleAuthorize)
-	s.handle(http.MethodGet, "/api/v1/bbs/federation/oauth/callback", s.oauth.handleDiscordCallback)
-	s.handle(http.MethodGet, "/api/v1/bbs/federation/oauth/consent", s.oauth.handleConsentGet)
-	s.handle(http.MethodPost, "/api/v1/bbs/federation/oauth/consent", s.oauth.handleConsentPost)
+	s.handleOn(mux, http.MethodGet, "/api/v1/bbs/federation/oauth/authorize", s.oauth.handleAuthorize)
+	s.handleOn(mux, http.MethodGet, "/api/v1/bbs/federation/oauth/callback", s.oauth.handleDiscordCallback)
+	s.handleOn(mux, http.MethodGet, "/api/v1/bbs/federation/oauth/consent", s.oauth.handleConsentGet)
+	s.handleOn(mux, http.MethodPost, "/api/v1/bbs/federation/oauth/consent", s.oauth.handleConsentPost)
 
 	// Peer-authenticated OAuth backchannel endpoints
-	s.peerHandle(http.MethodPost, "/api/v1/bbs/federation/oauth/token", s.oauth.handleToken)
-	s.peerHandle(http.MethodPost, "/api/v1/bbs/federation/oauth/revoke", s.oauth.handleRevoke)
+	s.peerHandleOn(mux, http.MethodPost, "/api/v1/bbs/federation/oauth/token", s.oauth.handleToken)
+	s.peerHandleOn(mux, http.MethodPost, "/api/v1/bbs/federation/oauth/revoke", s.oauth.handleRevoke)
 
 	// Peer-authenticated read & SSE endpoints (global boards only)
-	s.peerHandle(http.MethodGet, "/api/v1/bbs/federation/capabilities", s.handleCapabilities)
-	s.peerHandle(http.MethodGet, "/api/v1/bbs/federation/categories", s.handleListCategories)
-	s.peerHandle(http.MethodGet, "/api/v1/bbs/federation/boards", s.handleListBoards)
-	s.peerHandle(http.MethodGet, "/api/v1/bbs/federation/boards/{board_id}", s.handleGetBoard)
-	s.peerHandle(http.MethodGet, "/api/v1/bbs/federation/boards/{board_id}/threads", s.handleListThreads)
-	s.peerHandle(http.MethodGet, "/api/v1/bbs/federation/threads/{thread_id}", s.handleGetThread)
-	s.peerHandle(http.MethodGet, "/api/v1/bbs/federation/threads/{thread_id}/posts", s.handleListPosts)
-	s.peerHandle(http.MethodGet, "/api/v1/bbs/federation/posts/{post_id}", s.handleGetPost)
-	s.peerHandle(http.MethodGet, "/api/v1/bbs/federation/events", s.handleEventsSSE)
+	s.peerHandleOn(mux, http.MethodGet, "/api/v1/bbs/federation/capabilities", s.handleCapabilities)
+	s.peerHandleOn(mux, http.MethodGet, "/api/v1/bbs/federation/categories", s.handleListCategories)
+	s.peerHandleOn(mux, http.MethodGet, "/api/v1/bbs/federation/boards", s.handleListBoards)
+	s.peerHandleOn(mux, http.MethodGet, "/api/v1/bbs/federation/boards/{board_id}", s.handleGetBoard)
+	s.peerHandleOn(mux, http.MethodGet, "/api/v1/bbs/federation/boards/{board_id}/threads", s.handleListThreads)
+	s.peerHandleOn(mux, http.MethodGet, "/api/v1/bbs/federation/threads/{thread_id}", s.handleGetThread)
+	s.peerHandleOn(mux, http.MethodGet, "/api/v1/bbs/federation/threads/{thread_id}/posts", s.handleListPosts)
+	s.peerHandleOn(mux, http.MethodGet, "/api/v1/bbs/federation/posts/{post_id}", s.handleGetPost)
+	s.peerHandleOn(mux, http.MethodGet, "/api/v1/bbs/federation/events", s.handleEventsSSE)
 
 	// Peer + OAuth User-Grant authenticated endpoints
-	s.grantHandle(http.MethodGet, "/api/v1/bbs/federation/boards/{board_id}/caps", "", s.handleListBoardCaps)
-	s.grantHandle(http.MethodPost, "/api/v1/bbs/federation/boards/{board_id}/threads", bbs.FederationScopeWrite, s.handleCreateThread)
-	s.grantHandle(http.MethodPost, "/api/v1/bbs/federation/threads/{thread_id}/posts", bbs.FederationScopeWrite, s.handleCreatePost)
-	s.grantHandle(http.MethodPost, "/api/v1/bbs/federation/posts/{post_id}/reports", bbs.FederationScopeReport, s.handleCreateReport)
+	s.grantHandleOn(mux, http.MethodGet, "/api/v1/bbs/federation/boards/{board_id}/caps", "", s.handleListBoardCaps)
+	s.grantHandleOn(mux, http.MethodPost, "/api/v1/bbs/federation/boards/{board_id}/threads", bbs.FederationScopeWrite, s.handleCreateThread)
+	s.grantHandleOn(mux, http.MethodPost, "/api/v1/bbs/federation/threads/{thread_id}/posts", bbs.FederationScopeWrite, s.handleCreatePost)
+	s.grantHandleOn(mux, http.MethodPost, "/api/v1/bbs/federation/posts/{post_id}/reports", bbs.FederationScopeReport, s.handleCreateReport)
 }
 
 func (s *Server) peerByID(id string) (PeerConfig, bool) {

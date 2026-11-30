@@ -270,16 +270,9 @@ func run() error {
 	if fedRuntime != nil {
 		if fedRuntime.server != nil {
 			fedRuntime.server.SetDiscordClient(client)
-			fedSrv := fedRuntime.server
-			fedWG.Go(func() {
-				if serveErr := fedSrv.ListenAndServe(ctx); serveErr != nil {
-					slog.Error("BBSフェデレーションサーバーでエラーが発生しました", slog.Any("error", serveErr))
-				}
-			})
 		}
 		if fedRuntime.callbackServer != nil && fedRuntime.callbackServer.Enabled() {
-			cbSrv := fedRuntime.callbackServer
-			cbSrv.SetOnAuthComplete(func(cbCtx context.Context, req federation.BeginAuthRequest, providerLabel string) {
+			fedRuntime.callbackServer.SetOnAuthComplete(func(cbCtx context.Context, req federation.BeginAuthRequest, providerLabel string) {
 				if req.ApplicationID == 0 || req.InteractionToken == "" {
 					return
 				}
@@ -292,9 +285,12 @@ func run() error {
 					)
 				}
 			})
+		}
+		if fedRuntime.httpServer != nil {
+			httpSrv := fedRuntime.httpServer
 			fedWG.Go(func() {
-				if serveErr := cbSrv.ListenAndServe(ctx); serveErr != nil {
-					slog.Error("BBSフェデレーションコールバックサーバーでエラーが発生しました", slog.Any("error", serveErr))
+				if serveErr := httpSrv.ListenAndServe(ctx); serveErr != nil {
+					slog.Error("BBSフェデレーションHTTPサーバーでエラーが発生しました", slog.Any("error", serveErr))
 				}
 			})
 		}
@@ -502,6 +498,7 @@ func initBBSSystemWithFederation(component *components.Components, config *compo
 }
 
 type bbsFederationRuntime struct {
+	httpServer     *federation.HTTPServer
 	server         *federation.Server
 	callbackServer *federation.CallbackServer
 	subscribers    []*federation.Subscriber
@@ -571,7 +568,6 @@ func initBBSFederation(
 		}
 		srvCfg := federation.ServerConfig{
 			Enabled:        true,
-			ListenAddr:     fedCfg.Server.ListenAddr,
 			PublicURL:      fedCfg.Server.PublicURL,
 			BasePath:       fedCfg.Server.BasePath,
 			TrustedProxies: fedCfg.Server.TrustedProxies,
@@ -601,7 +597,6 @@ func initBBSFederation(
 	if fedCfg.Client.Enabled {
 		cliCfg := federation.ClientConfig{
 			Enabled:        true,
-			ListenAddr:     fedCfg.Client.ListenAddr,
 			PublicURL:      fedCfg.Client.PublicURL,
 			BasePath:       fedCfg.Client.BasePath,
 			TrustedProxies: fedCfg.Client.TrustedProxies,
@@ -615,6 +610,14 @@ func initBBSFederation(
 			return nil, fmt.Errorf("BBSフェデレーションコールバックサーバーの初期化に失敗しました: %w", err)
 		}
 		runtime.callbackServer = cbSrv
+	}
+
+	if runtime.server != nil || (runtime.callbackServer != nil && runtime.callbackServer.Enabled()) {
+		httpSrv, err := federation.NewHTTPServer(fedCfg.ListenAddr, runtime.server, runtime.callbackServer)
+		if err != nil {
+			return nil, fmt.Errorf("BBSフェデレーションHTTPサーバーの初期化に失敗しました: %w", err)
+		}
+		runtime.httpServer = httpSrv
 	}
 
 	seenRemotes := make(map[string]struct{}, len(fedCfg.Remotes))

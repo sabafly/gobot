@@ -49,9 +49,8 @@ func (f testRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 func TestResolveServerConfig_SlipLabelValidation(t *testing.T) {
 	baseCfg := func(label string) ServerConfig {
 		return ServerConfig{
-			Enabled:    true,
-			ListenAddr: "127.0.0.1:0",
-			PublicURL:  "https://origin.example.com",
+			Enabled:   true,
+			PublicURL: "https://origin.example.com",
 			Peers: []PeerConfig{
 				{
 					ID:        "peer-a",
@@ -152,9 +151,8 @@ func TestFederationTrustBoundary_OriginSlipAndReportPeer(t *testing.T) {
 
 	srv, err := NewServer(ServerDeps{
 		Config: ServerConfig{
-			Enabled:    true,
-			ListenAddr: "127.0.0.1:0",
-			PublicURL:  "https://origin.example.com",
+			Enabled:   true,
+			PublicURL: "https://origin.example.com",
 			OAuth: OAuthConfig{
 				ClientID:     "cid",
 				ClientSecret: "csec",

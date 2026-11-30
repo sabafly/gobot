@@ -60,9 +60,8 @@ func TestOAuthAuthorize_RateLimited(t *testing.T) {
 
 	srv, err := NewServer(ServerDeps{
 		Config: ServerConfig{
-			Enabled:    true,
-			ListenAddr: "127.0.0.1:0",
-			PublicURL:  "https://origin.example.com",
+			Enabled:   true,
+			PublicURL: "https://origin.example.com",
 			OAuth: OAuthConfig{
 				ClientID:     "discord-client",
 				ClientSecret: "discord-secret",
@@ -129,9 +128,8 @@ func TestCallbackServer_BeginUserAuth_DoesNotEvictActivePending(t *testing.T) {
 	}
 	cbSrv, err := NewCallbackServer(CallbackServerDeps{
 		Config: ClientConfig{
-			Enabled:    true,
-			ListenAddr: "127.0.0.1:0",
-			PublicURL:  "https://listener.example.com",
+			Enabled:   true,
+			PublicURL: "https://listener.example.com",
 		},
 		Store:  store,
 		Cipher: cipher,
@@ -315,7 +313,6 @@ func TestOAuthAuthorize_TrustedProxiesRateLimit(t *testing.T) {
 	if _, err := NewServer(ServerDeps{
 		Config: ServerConfig{
 			Enabled:        true,
-			ListenAddr:     "127.0.0.1:0",
 			PublicURL:      "https://origin.example.com",
 			TrustedProxies: []string{"not-an-ip"},
 		},
@@ -328,7 +325,6 @@ func TestOAuthAuthorize_TrustedProxiesRateLimit(t *testing.T) {
 	srv, err := NewServer(ServerDeps{
 		Config: ServerConfig{
 			Enabled:        true,
-			ListenAddr:     "127.0.0.1:0",
 			PublicURL:      "https://origin.example.com",
 			TrustedProxies: []string{"127.0.0.1", "10.0.0.0/8"},
 			OAuth: OAuthConfig{

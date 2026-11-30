@@ -75,7 +75,6 @@ const (
 // ServerConfig configures the Origin federation HTTP/SSE + OAuth2 authorization server.
 type ServerConfig struct {
 	Enabled              bool
-	ListenAddr           string
 	PublicURL            string
 	BasePath             string
 	TrustedProxies       []string
@@ -128,7 +127,6 @@ func (p PeerConfig) AllowsBoard(boardID uuid.UUID) bool {
 // ClientConfig configures the Listener OAuth2 callback HTTP server.
 type ClientConfig struct {
 	Enabled        bool
-	ListenAddr     string
 	PublicURL      string
 	BasePath       string
 	TrustedProxies []string
@@ -181,10 +179,6 @@ func envVarSuffix(raw string) string {
 func ResolveServerConfig(cfg ServerConfig) (ServerConfig, error) {
 	if !cfg.Enabled {
 		return cfg, nil
-	}
-	cfg.ListenAddr = strings.TrimSpace(cfg.ListenAddr)
-	if cfg.ListenAddr == "" {
-		return cfg, errors.New("federation server: listen_addr is required when enabled")
 	}
 	cfg.BasePath = NormalizeBasePath(cfg.BasePath)
 	cfg.PublicURL = strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/")
@@ -305,10 +299,6 @@ func ResolveServerConfig(cfg ServerConfig) (ServerConfig, error) {
 func ResolveClientConfig(cfg ClientConfig) (ClientConfig, error) {
 	if !cfg.Enabled {
 		return cfg, nil
-	}
-	cfg.ListenAddr = strings.TrimSpace(cfg.ListenAddr)
-	if cfg.ListenAddr == "" {
-		return cfg, errors.New("federation client: listen_addr is required when enabled")
 	}
 	cfg.BasePath = NormalizeBasePath(cfg.BasePath)
 	cfg.PublicURL = strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/")

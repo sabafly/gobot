@@ -112,13 +112,8 @@ func NewCallbackServer(deps CallbackServerDeps) (*CallbackServer, error) {
 		remotes:        make(map[string]*RemoteProvider),
 		pending:        make(map[string]*pendingClientAuth),
 	}
-	s.mux.HandleFunc(http.MethodGet+" "+s.basePath+callbackPathSuffix, s.handleCallback)
-	s.handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Referrer-Policy", "no-referrer")
-		s.mux.ServeHTTP(w, r)
-	})
+	s.Mount(s.mux)
+	s.handler = withFederationSecurityHeaders(s.mux)
 	return s, nil
 }
 
@@ -154,34 +149,9 @@ func (s *CallbackServer) Handler() http.Handler {
 	return s.handler
 }
 
-// ListenAndServe starts the dedicated callback HTTP server until ctx is cancelled.
-func (s *CallbackServer) ListenAndServe(ctx context.Context) error {
-	httpSrv := &http.Server{
-		Addr:              s.cfg.ListenAddr,
-		Handler:           s.handler,
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       60 * time.Second,
-	}
-	errCh := make(chan error, 1)
-	go func() {
-		slog.Info("BBS federation OAuth callback server listening",
-			slog.String("addr", s.cfg.ListenAddr),
-			slog.String("callback_url", s.CallbackURL()),
-		)
-		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
-		}
-		close(errCh)
-	}()
-	select {
-	case err := <-errCh:
-		return err
-	case <-ctx.Done():
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = httpSrv.Shutdown(shutCtx)
-		return nil
-	}
+// Mount registers the Listener OAuth callback route onto mux.
+func (s *CallbackServer) Mount(mux *http.ServeMux) {
+	mux.HandleFunc(http.MethodGet+" "+s.basePath+callbackPathSuffix, s.handleCallback)
 }
 
 func (s *CallbackServer) findRemote(keyOrProviderKey string) (*RemoteProvider, bool) {
