@@ -21,4 +21,5 @@ type Member struct {
 	MessageCount      uint64 `gorm:"default:0"`
 	LastNotifiedLevel *uint64
 	LastMessageHashes []string `gorm:"serializer:json"`
+	SearchSyncedAt    *time.Time
 }

@@ -1,0 +1,528 @@
+/*
+ * gobot -- a useful discord bot
+ *
+ * Copyright (C) 2024 Sabafly Developers
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ *
+ */
+
+package level
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/disgoorg/disgo/bot"
+	"github.com/disgoorg/disgo/cache"
+	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/events"
+	"github.com/disgoorg/disgo/rest"
+	"github.com/disgoorg/snowflake/v2"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
+
+	"github.com/sabafly/gobot/bot/components"
+	"github.com/sabafly/gobot/database"
+	"github.com/sabafly/gobot/database/models"
+	"github.com/sabafly/gobot/internal/i18n"
+	"github.com/sabafly/gobot/internal/xppoint"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func createSQLiteTable(db *gorm.DB, model any) error {
+	stmt := &gorm.Statement{DB: db}
+	if err := stmt.Parse(model); err != nil {
+		return err
+	}
+	tableName := stmt.Schema.Table
+	var columns []string
+	var pks []string
+	for _, field := range stmt.Schema.Fields {
+		if field.DBName == "" {
+			continue
+		}
+		colType := "TEXT"
+		dbType := strings.ToLower(field.TagSettings["TYPE"])
+		if field.DataType == "time" || dbType == "datetime" || dbType == "timestamp" {
+			colType = "DATETIME"
+		} else if field.DataType == "int" || field.DataType == "uint" || strings.Contains(dbType, "int") {
+			colType = "INTEGER"
+		}
+		if field.PrimaryKey {
+			pks = append(pks, fmt.Sprintf("`%s`", field.DBName))
+		}
+		columns = append(columns, fmt.Sprintf("`%s` %s", field.DBName, colType))
+	}
+	var pkConstraint string
+	if len(pks) > 0 {
+		pkConstraint = fmt.Sprintf(", PRIMARY KEY (%s)", strings.Join(pks, ", "))
+	}
+	query := fmt.Sprintf("CREATE TABLE `%s` (%s%s)", tableName, strings.Join(columns, ", "), pkConstraint)
+	if err := db.Exec(query).Error; err != nil {
+		return err
+	}
+	for _, idx := range stmt.Schema.ParseIndexes() {
+		var idxCols []string
+		for _, f := range idx.Fields {
+			idxCols = append(idxCols, fmt.Sprintf("`%s`", f.DBName))
+		}
+		uniqueStr := ""
+		if idx.Class == "UNIQUE" {
+			uniqueStr = "UNIQUE "
+		}
+		idxQuery := fmt.Sprintf("CREATE %sINDEX IF NOT EXISTS `%s` ON `%s` (%s)", uniqueStr, idx.Name, tableName, strings.Join(idxCols, ", "))
+		if err := db.Exec(idxQuery).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func setupLevelTestDB(t *testing.T) (*components.Components, *gorm.DB) {
+	t.Helper()
+	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed to open sqlite DB: %v", err)
+	}
+	for _, model := range []any{&models.User{}, &models.Guild{}, &models.Member{}} {
+		if err := createSQLiteTable(gdb, model); err != nil {
+			t.Fatalf("failed to create table for %T: %v", model, err)
+		}
+	}
+	c := components.New(context.Background(), components.Config{}, &database.DB{DB: gdb})
+	return c, gdb
+}
+
+func newMockRestClient(t *testing.T, rt http.RoundTripper) *bot.Client {
+	t.Helper()
+	httpClient := &http.Client{Transport: rt}
+	return &bot.Client{
+		ApplicationID: snowflake.ID(999000),
+		Caches:        cache.New(cache.WithCaches(cache.FlagsAll)),
+		Rest:          rest.New(rest.NewClient("Bot test-token", rest.WithHTTPClient(httpClient))),
+	}
+}
+
+func jsonResponse(status int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+func TestSyncMemberFromMessageSearch_InitializesAndGrantsRolesWithoutNotification(t *testing.T) {
+	c, gdb := setupLevelTestDB(t)
+
+	guildID := snowflake.ID(10001)
+	userID := snowflake.ID(20001)
+	role1 := snowflake.ID(30001)
+	role2 := snowflake.ID(30002)
+	role10 := snowflake.ID(30010)
+
+	g := &models.Guild{
+		ID:   guildID,
+		Name: "SyncGuild",
+		LevelRole: map[int]snowflake.ID{
+			1:  role1,
+			2:  role2,
+			10: role10,
+		},
+	}
+	if err := gdb.Create(g).Error; err != nil {
+		t.Fatalf("create guild: %v", err)
+	}
+	if err := gdb.Create(&models.User{ID: userID}).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	m := &models.Member{GuildID: guildID, UserID: userID}
+	if err := gdb.Create(m).Error; err != nil {
+		t.Fatalf("create member: %v", err)
+	}
+
+	var mu sync.Mutex
+	var grantedRoles []string
+	var sentMessages int
+	var searchQuery string
+
+	// 40 messages * 15 XP = 600 XP -> Level 2 (L1=175, L2=400, L3=675)
+	client := newMockRestClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case req.Method == http.MethodGet && strings.Contains(req.URL.Path, "/messages/search"):
+			searchQuery = req.URL.RawQuery
+			return jsonResponse(http.StatusOK, `{"total_results":40,"messages":[]}`), nil
+		case req.Method == http.MethodPut && strings.Contains(req.URL.Path, "/roles/"):
+			parts := strings.Split(req.URL.Path, "/")
+			grantedRoles = append(grantedRoles, parts[len(parts)-1])
+			return jsonResponse(http.StatusNoContent, ""), nil
+		case req.Method == http.MethodPost && strings.Contains(req.URL.Path, "/messages"):
+			sentMessages++
+			return jsonResponse(http.StatusOK, `{"id":"1"}`), nil
+		default:
+			return jsonResponse(http.StatusNotFound, `{"message":"unexpected"}`), nil
+		}
+	}))
+
+	updated := syncMemberFromMessageSearch(context.Background(), c, client, g, m)
+
+	if !strings.Contains(searchQuery, "author_id=20001") {
+		t.Fatalf("expected search query to filter author_id=20001, got %q", searchQuery)
+	}
+	if updated.XP != xppoint.XP(600) {
+		t.Fatalf("expected XP=600, got %d", updated.XP)
+	}
+	if updated.MessageCount != 40 {
+		t.Fatalf("expected MessageCount=40, got %d", updated.MessageCount)
+	}
+	if updated.SearchSyncedAt == nil {
+		t.Fatal("expected SearchSyncedAt to be set")
+	}
+	if updated.LastNotifiedLevel == nil || *updated.LastNotifiedLevel != 2 {
+		t.Fatalf("expected LastNotifiedLevel=2, got %v", updated.LastNotifiedLevel)
+	}
+	if sentMessages != 0 {
+		t.Fatalf("expected no level-up notification messages, got %d", sentMessages)
+	}
+	if len(grantedRoles) != 2 || grantedRoles[0] != role1.String() || grantedRoles[1] != role2.String() {
+		t.Fatalf("expected roles [%s %s] granted, got %v", role1, role2, grantedRoles)
+	}
+
+	// Verify persisted in DB.
+	var stored models.Member
+	if err := gdb.First(&stored, "guild_id = ? AND user_id = ?", guildID, userID).Error; err != nil {
+		t.Fatalf("reload member: %v", err)
+	}
+	if stored.XP != xppoint.XP(600) || stored.MessageCount != 40 || stored.SearchSyncedAt == nil {
+		t.Fatalf("unexpected persisted member: %+v", stored)
+	}
+}
+
+func TestSyncMemberFromMessageSearch_MaxMergePreservesHigherExistingValues(t *testing.T) {
+	c, gdb := setupLevelTestDB(t)
+
+	guildID := snowflake.ID(10002)
+	userID := snowflake.ID(20002)
+	g := &models.Guild{ID: guildID, Name: "MaxMergeGuild"}
+	_ = gdb.Create(g).Error
+	_ = gdb.Create(&models.User{ID: userID}).Error
+	m := &models.Member{
+		GuildID:      guildID,
+		UserID:       userID,
+		XP:           xppoint.XP(5000),
+		MessageCount: 10,
+	}
+	_ = gdb.Create(m).Error
+
+	// Search reports 50 messages -> estimated XP = 750 (< 5000), MessageCount = 50 (> 10).
+	client := newMockRestClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return jsonResponse(http.StatusOK, `{"total_results":50,"messages":[]}`), nil
+	}))
+
+	updated := syncMemberFromMessageSearch(context.Background(), c, client, g, m)
+
+	if updated.XP != xppoint.XP(5000) {
+		t.Fatalf("expected existing higher XP=5000 preserved, got %d", updated.XP)
+	}
+	if updated.MessageCount != 50 {
+		t.Fatalf("expected MessageCount raised to 50, got %d", updated.MessageCount)
+	}
+	if updated.SearchSyncedAt == nil {
+		t.Fatal("expected SearchSyncedAt to be set")
+	}
+}
+
+func TestSyncMemberFromMessageSearch_SkipsOnIndexingOrError(t *testing.T) {
+	c, gdb := setupLevelTestDB(t)
+
+	guildID := snowflake.ID(10003)
+	userID1 := snowflake.ID(20003)
+	userID2 := snowflake.ID(20004)
+	g := &models.Guild{ID: guildID, Name: "RetryGuild"}
+	_ = gdb.Create(g).Error
+	_ = gdb.Create(&models.User{ID: userID1}).Error
+	_ = gdb.Create(&models.User{ID: userID2}).Error
+	m1 := &models.Member{GuildID: guildID, UserID: userID1}
+	m2 := &models.Member{GuildID: guildID, UserID: userID2}
+	_ = gdb.Create(m1).Error
+	_ = gdb.Create(m2).Error
+
+	// Case 1a: Deep historical indexing in progress -> SearchSyncedAt stays nil.
+	clientIndexing := newMockRestClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return jsonResponse(http.StatusOK, `{"doing_deep_historical_index":true,"total_results":0,"messages":[]}`), nil
+	}))
+	res1a := syncMemberFromMessageSearch(context.Background(), c, clientIndexing, g, m1)
+	if res1a.SearchSyncedAt != nil || res1a.XP != 0 || res1a.MessageCount != 0 {
+		t.Fatalf("expected deep-indexing response to skip sync, got %+v", res1a)
+	}
+
+	// Case 1b: HTTP 202 indexing in progress with short ctx -> SearchSyncedAt stays nil.
+	client202 := newMockRestClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return jsonResponse(http.StatusAccepted, `{"message":"Index not yet available","code":110000,"documents_indexed":0,"retry_after":5}`), nil
+	}))
+	shortCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	res1b := syncMemberFromMessageSearch(shortCtx, c, client202, g, m1)
+	if res1b.SearchSyncedAt != nil || res1b.XP != 0 || res1b.MessageCount != 0 {
+		t.Fatalf("expected 202 indexing response to skip sync, got %+v", res1b)
+	}
+
+	// Case 2: HTTP 403 / 500 error -> SearchSyncedAt stays nil.
+	clientErr := newMockRestClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return jsonResponse(http.StatusForbidden, `{"message":"Missing Access","code":50001}`), nil
+	}))
+	res2 := syncMemberFromMessageSearch(context.Background(), c, clientErr, g, m2)
+	if res2.SearchSyncedAt != nil || res2.XP != 0 || res2.MessageCount != 0 {
+		t.Fatalf("expected API error to skip sync, got %+v", res2)
+	}
+}
+
+func TestSyncMemberFromMessageSearch_ConcurrentCallsOnlySearchOnce(t *testing.T) {
+	c, gdb := setupLevelTestDB(t)
+
+	guildID := snowflake.ID(10004)
+	userID := snowflake.ID(20005)
+	g := &models.Guild{ID: guildID, Name: "ConcurrentGuild"}
+	_ = gdb.Create(g).Error
+	_ = gdb.Create(&models.User{ID: userID}).Error
+	m := &models.Member{GuildID: guildID, UserID: userID}
+	_ = gdb.Create(m).Error
+
+	var searchCalls atomic.Int32
+	client := newMockRestClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		searchCalls.Add(1)
+		time.Sleep(30 * time.Millisecond)
+		return jsonResponse(http.StatusOK, `{"total_results":20,"messages":[]}`), nil
+	}))
+
+	var wg sync.WaitGroup
+	for range 5 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			mCopy := *m
+			syncMemberFromMessageSearch(context.Background(), c, client, g, &mCopy)
+		}()
+	}
+	wg.Wait()
+
+	if got := searchCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 search API call under concurrency, got %d", got)
+	}
+}
+
+func TestResetHandler_SetsSearchSyncedAtToPreventReinit(t *testing.T) {
+	if err := i18n.LoadLocales(filepath.Join("..", "..", "..", "locales")); err != nil {
+		t.Fatalf("LoadLocales failed: %v", err)
+	}
+	c, gdb := setupLevelTestDB(t)
+
+	guildID := snowflake.ID(10005)
+	userID := snowflake.ID(20006)
+	g := &models.Guild{ID: guildID, Name: "ResetGuild"}
+	_ = gdb.Create(g).Error
+	_ = gdb.Create(&models.User{ID: userID}).Error
+	_ = gdb.Create(&models.Member{GuildID: guildID, UserID: userID, XP: xppoint.XP(300)}).Error
+
+	payload, err := json.Marshal(map[string]any{
+		"type":           discord.InteractionTypeApplicationCommand,
+		"id":             snowflake.New(time.Now()).String(),
+		"application_id": "999000",
+		"token":          "reset-token",
+		"guild_id":       guildID.String(),
+		"locale":         "ja",
+		"channel":        map[string]any{"id": "555001", "type": 0},
+		"member":         map[string]any{"user": map[string]any{"id": "99999", "username": "admin"}},
+		"data": map[string]any{
+			"id":   "111",
+			"name": "level",
+			"type": discord.ApplicationCommandTypeSlash,
+			"options": []map[string]any{
+				{
+					"name": "reset",
+					"type": discord.ApplicationCommandOptionTypeSubCommand,
+					"options": []map[string]any{
+						{
+							"name":  "target",
+							"type":  discord.ApplicationCommandOptionTypeUser,
+							"value": userID.String(),
+						},
+					},
+				},
+			},
+			"resolved": map[string]any{
+				"users": map[string]any{
+					userID.String(): map[string]any{"id": userID.String(), "username": "target"},
+				},
+				"members": map[string]any{
+					userID.String(): map[string]any{"roles": []string{}},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	var aci discord.ApplicationCommandInteraction
+	if err := json.Unmarshal(payload, &aci); err != nil {
+		t.Fatalf("unmarshal interaction: %v", err)
+	}
+	var searchCalls atomic.Int32
+	client := newMockRestClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		searchCalls.Add(1)
+		return jsonResponse(http.StatusOK, `{"total_results":999,"messages":[]}`), nil
+	}))
+	ev := &events.ApplicationCommandInteractionCreate{
+		GenericEvent:                  events.NewGenericEvent(client, 0, 0),
+		ApplicationCommandInteraction: aci,
+		Respond: func(_ discord.InteractionResponseType, _ discord.InteractionResponseData, _ ...rest.RequestOpt) error {
+			return nil
+		},
+	}
+
+	if err := resetHandler(c, ev); err != nil {
+		t.Fatalf("resetHandler failed: %v", err)
+	}
+
+	var stored models.Member
+	if err := gdb.First(&stored, "guild_id = ? AND user_id = ?", guildID, userID).Error; err != nil {
+		t.Fatalf("reload member: %v", err)
+	}
+	if stored.XP != 0 {
+		t.Fatalf("expected XP=0 after reset, got %d", stored.XP)
+	}
+	if stored.SearchSyncedAt == nil {
+		t.Fatal("expected SearchSyncedAt to be set after reset")
+	}
+
+	// Subsequent sync call must not re-query Discord search API or restore old XP.
+	res := syncMemberFromMessageSearch(context.Background(), c, client, g, &stored)
+	if searchCalls.Load() != 0 {
+		t.Fatalf("expected 0 search API calls after reset, got %d", searchCalls.Load())
+	}
+	if res.XP != 0 {
+		t.Fatalf("expected XP to remain 0, got %d", res.XP)
+	}
+}
+
+func TestRankHandler_DefersAndSyncsUnsyncedMember(t *testing.T) {
+	if err := i18n.LoadLocales(filepath.Join("..", "..", "..", "locales")); err != nil {
+		t.Fatalf("LoadLocales failed: %v", err)
+	}
+	c, gdb := setupLevelTestDB(t)
+
+	guildID := snowflake.ID(10006)
+	userID := snowflake.ID(20007)
+	g := &models.Guild{ID: guildID, Name: "RankGuild"}
+	_ = gdb.Create(g).Error
+	_ = gdb.Create(&models.User{ID: userID}).Error
+	_ = gdb.Create(&models.Member{GuildID: guildID, UserID: userID}).Error
+
+	var mu sync.Mutex
+	var eventsLog []string
+	var patchedBody string
+
+	client := newMockRestClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case req.Method == http.MethodGet && strings.Contains(req.URL.Path, "/messages/search"):
+			eventsLog = append(eventsLog, "search")
+			return jsonResponse(http.StatusOK, `{"total_results":20,"messages":[]}`), nil
+		case req.Method == http.MethodPatch && strings.Contains(req.URL.Path, "/messages/@original"):
+			raw, _ := io.ReadAll(req.Body)
+			patchedBody = string(raw)
+			eventsLog = append(eventsLog, "patch_original")
+			return jsonResponse(http.StatusOK, `{"id":"1"}`), nil
+		default:
+			return jsonResponse(http.StatusNotFound, fmt.Sprintf(`{"message":"unexpected %s %s"}`, req.Method, req.URL.Path)), nil
+		}
+	}))
+	client.Caches.AddGuild(discord.CacheGuild{ID: guildID, Name: "RankGuild"})
+
+	payload, err := json.Marshal(map[string]any{
+		"type":           discord.InteractionTypeApplicationCommand,
+		"id":             snowflake.New(time.Now()).String(),
+		"application_id": "999000",
+		"token":          "rank-token",
+		"guild_id":       guildID.String(),
+		"locale":         "ja",
+		"channel":        map[string]any{"id": "555001", "type": 0},
+		"member":         map[string]any{"user": map[string]any{"id": userID.String(), "username": "alice"}},
+		"data": map[string]any{
+			"id":   "111",
+			"name": "level",
+			"type": discord.ApplicationCommandTypeSlash,
+			"options": []map[string]any{
+				{
+					"name": "rank",
+					"type": discord.ApplicationCommandOptionTypeSubCommand,
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+	var aci discord.ApplicationCommandInteraction
+	if err := json.Unmarshal(payload, &aci); err != nil {
+		t.Fatalf("unmarshal interaction: %v", err)
+	}
+	ev := &events.ApplicationCommandInteractionCreate{
+		GenericEvent:                  events.NewGenericEvent(client, 0, 0),
+		ApplicationCommandInteraction: aci,
+		Respond: func(rt discord.InteractionResponseType, _ discord.InteractionResponseData, _ ...rest.RequestOpt) error {
+			mu.Lock()
+			if rt == discord.InteractionResponseTypeDeferredCreateMessage {
+				eventsLog = append(eventsLog, "defer")
+			} else {
+				eventsLog = append(eventsLog, "respond")
+			}
+			mu.Unlock()
+			return nil
+		},
+	}
+
+	if err := rankHandler(c, ev); err != nil {
+		t.Fatalf("rankHandler failed: %v", err)
+	}
+
+	mu.Lock()
+	gotLog := append([]string(nil), eventsLog...)
+	gotPatch := patchedBody
+	mu.Unlock()
+	if len(gotLog) != 3 || gotLog[0] != "defer" || gotLog[1] != "search" || gotLog[2] != "patch_original" {
+		t.Fatalf("expected defer -> search -> patch_original, got %v", gotLog)
+	}
+	// 20 messages * 15 XP = 300 XP (Level 1)
+	if !strings.Contains(gotPatch, "300") {
+		t.Fatalf("expected patched rank embed to show 300 XP, got %q", gotPatch)
+	}
+}
