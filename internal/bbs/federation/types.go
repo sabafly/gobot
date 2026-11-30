@@ -126,10 +126,11 @@ func (p PeerConfig) AllowsBoard(boardID uuid.UUID) bool {
 
 // ClientConfig configures the Listener OAuth2 callback HTTP server.
 type ClientConfig struct {
-	Enabled        bool
-	PublicURL      string
-	BasePath       string
-	TrustedProxies []string
+	Enabled              bool
+	PublicURL            string
+	BasePath             string
+	TrustedProxies       []string
+	ParsedTrustedProxies []netip.Prefix
 }
 
 // RemoteConfig configures one Origin remote mounted on the Listener instance.
@@ -306,6 +307,11 @@ func ResolveClientConfig(cfg ClientConfig) (ClientConfig, error) {
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
 		return cfg, fmt.Errorf("federation client: valid public_url is required when enabled (got %q)", cfg.PublicURL)
 	}
+	parsedProxies, err := parseTrustedProxies(cfg.TrustedProxies)
+	if err != nil {
+		return cfg, err
+	}
+	cfg.ParsedTrustedProxies = parsedProxies
 	return cfg, nil
 }
 
@@ -660,7 +666,7 @@ func parseTrustedProxies(entries []string) ([]netip.Prefix, error) {
 	for _, raw := range entries {
 		s := strings.TrimSpace(raw)
 		if s == "" {
-			return nil, errors.New("federation server: trusted_proxies entry must not be empty")
+			return nil, errors.New("federation: trusted_proxies entry must not be empty")
 		}
 		if pfx, err := netip.ParsePrefix(s); err == nil {
 			if pfx.Addr().Is4In6() {
@@ -675,7 +681,7 @@ func parseTrustedProxies(entries []string) ([]netip.Prefix, error) {
 			out = append(out, netip.PrefixFrom(u, u.BitLen()))
 			continue
 		}
-		return nil, fmt.Errorf("federation server: invalid trusted_proxies entry %q", raw)
+		return nil, fmt.Errorf("federation: invalid trusted_proxies entry %q", raw)
 	}
 	return out, nil
 }

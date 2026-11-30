@@ -131,6 +131,19 @@ func TestHTTPServer_SharedListenAddr(t *testing.T) {
 		t.Fatalf("expected 404 on capabilities route when only callback is mounted, got %d", recCBOnly.Code)
 	}
 
+	// Invalid trusted_proxies on CallbackServer must fail closed.
+	if _, err := federation.NewCallbackServer(federation.CallbackServerDeps{
+		Config: federation.ClientConfig{
+			Enabled:        true,
+			PublicURL:      "https://listener.example.com",
+			TrustedProxies: []string{"not-an-ip"},
+		},
+		Store:  listenerStore,
+		Cipher: cipher,
+	}); err == nil {
+		t.Fatal("expected NewCallbackServer to reject invalid trusted_proxies entry")
+	}
+
 	// 4) Graceful ListenAndServe + cancel works cleanly.
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
