@@ -67,6 +67,9 @@ var userReferenceTables = []userRefCheck{
 	{table: "fx_orders", column: "user_id"},
 	{table: "message_reminds", column: "user_id"},
 	{table: "admin_sessions", column: "user_id"},
+	{table: "go_points", column: "user_id"},
+	{table: "word_suffixes", column: "owner_id"},
+	{table: "admin_audit_logs", column: "actor_user_id"},
 	{table: "bbs_posts", column: "author_user_id"},
 	{table: "bbs_reports", column: "reporter_user_id"},
 	{table: "bbs_bans", column: "target_user_id"},
@@ -257,6 +260,10 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request, auth a
 		s.audit.RecordAction(ctx, auth.Session.UserID, auth.Principal.DisplayName, auth.Principal.Role,
 			"user.delete", "user", uid.String(), "Failed to delete user",
 			map[string]any{"error": res.Error.Error()}, "error", s.clientRemoteAddr(r))
+		if isForeignKeyConstraintError(res.Error) {
+			writeError(w, http.StatusConflict, "user_in_use", "cannot delete user because it is still referenced by other records")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "user_delete_failed", res.Error.Error())
 		return
 	}
@@ -310,7 +317,12 @@ func (s *Server) handlePruneUsers(w http.ResponseWriter, r *http.Request, auth a
 		return
 	}
 
-	q := s.buildOrphanUsersQuery(gdb, auth.Session.UserID, xpZeroOnly, req.OlderThanDays)
+	refs, err := resolveUserReferenceTables(gdb)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "user_prune_failed", fmt.Sprintf("failed to discover user references: %v", err))
+		return
+	}
+	q := s.buildOrphanUsersQuery(gdb, auth.Session.UserID, xpZeroOnly, req.OlderThanDays, refs)
 
 	var allCandidates []models.User
 	if err := q.Order("created_at ASC, id ASC").Find(&allCandidates).Error; err != nil {
@@ -349,13 +361,14 @@ func (s *Server) handlePruneUsers(w http.ResponseWriter, r *http.Request, auth a
 	}
 
 	var deletedTotal int64
-	err := gdb.Transaction(func(tx *gorm.DB) error {
+	err = gdb.Transaction(func(tx *gorm.DB) error {
 		for start := 0; start < len(ids); start += pruneDeleteBatch {
 			end := min(start+pruneDeleteBatch, len(ids))
 			del := tx.Where("id IN ?", ids[start:end])
 			if xpZeroOnly {
 				del = del.Where("xp = 0")
 			}
+			del = applyUserNotExistsFilters(del, refs)
 			res := del.Delete(&models.User{})
 			if res.Error != nil {
 				return res.Error
@@ -387,7 +400,7 @@ func (s *Server) handlePruneUsers(w http.ResponseWriter, r *http.Request, auth a
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) buildOrphanUsersQuery(gdb *gorm.DB, actorUserID snowflake.ID, xpZeroOnly bool, olderThanDays int) *gorm.DB {
+func (s *Server) buildOrphanUsersQuery(gdb *gorm.DB, actorUserID snowflake.ID, xpZeroOnly bool, olderThanDays int, refs []userRefCheck) *gorm.DB {
 	q := gdb.Model(&models.User{})
 
 	// Always exclude currently authenticated operator and configured RBAC admin users.
@@ -414,15 +427,144 @@ func (s *Server) buildOrphanUsersQuery(gdb *gorm.DB, actorUserID snowflake.ID, x
 		q = q.Where("users.created_at <= ?", cutoff)
 	}
 
-	migrator := gdb.Migrator()
-	for _, ref := range userReferenceTables {
-		if !migrator.HasTable(ref.table) || !migrator.HasColumn(ref.table, ref.column) {
+	return applyUserNotExistsFilters(q, refs)
+}
+
+func applyUserNotExistsFilters(q *gorm.DB, refs []userRefCheck) *gorm.DB {
+	for _, ref := range refs {
+		qTable, err := quoteSQLIdent(ref.table)
+		if err != nil {
 			continue
 		}
-		q = q.Where(fmt.Sprintf("NOT EXISTS (SELECT 1 FROM `%s` WHERE `%s`.`%s` = users.id)", ref.table, ref.table, ref.column))
+		qCol, err := quoteSQLIdent(ref.column)
+		if err != nil {
+			continue
+		}
+		q = q.Where(fmt.Sprintf("NOT EXISTS (SELECT 1 FROM %s WHERE %s.%s = users.id)", qTable, qTable, qCol))
+	}
+	return q
+}
+
+// quoteSQLIdent safely backtick-quotes a SQL identifier for MySQL and SQLite,
+// rejecting empty identifiers or identifiers containing NUL bytes.
+func quoteSQLIdent(s string) (string, error) {
+	if s == "" || strings.ContainsRune(s, rune(0)) {
+		return "", fmt.Errorf("invalid SQL identifier %q", s)
+	}
+	return "`" + strings.ReplaceAll(s, "`", "``") + "`", nil
+}
+
+func isForeignKeyConstraintError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "foreign key constraint fails") ||
+		strings.Contains(msg, "foreign key constraint failed") ||
+		strings.Contains(msg, "error 1451")
+}
+
+// resolveUserReferenceTables returns every existing table/column that references users.id,
+// combining the static schema list (including non-FK tables like bbs_posts) with live FK
+// metadata from the active database (catching legacy tables such as go_points).
+func resolveUserReferenceTables(gdb *gorm.DB) ([]userRefCheck, error) {
+	seen := make(map[userRefCheck]struct{}, len(userReferenceTables)+8)
+	result := make([]userRefCheck, 0, len(userReferenceTables)+8)
+	migrator := gdb.Migrator()
+
+	addStatic := func(table, col string) {
+		if table == "" || col == "" || strings.EqualFold(table, "users") {
+			return
+		}
+		ref := userRefCheck{table: table, column: col}
+		if _, dup := seen[ref]; dup {
+			return
+		}
+		if !migrator.HasTable(table) || !migrator.HasColumn(table, col) {
+			return
+		}
+		seen[ref] = struct{}{}
+		result = append(result, ref)
 	}
 
-	return q
+	addDiscovered := func(table, col string) error {
+		if strings.EqualFold(table, "users") {
+			return nil
+		}
+		if _, err := quoteSQLIdent(table); err != nil {
+			return fmt.Errorf("unquotable referencing table %q: %w", table, err)
+		}
+		if _, err := quoteSQLIdent(col); err != nil {
+			return fmt.Errorf("unquotable referencing column %q on table %q: %w", col, table, err)
+		}
+		ref := userRefCheck{table: table, column: col}
+		if _, dup := seen[ref]; dup {
+			return nil
+		}
+		if !migrator.HasTable(table) {
+			return nil
+		}
+		seen[ref] = struct{}{}
+		result = append(result, ref)
+		return nil
+	}
+
+	for _, ref := range userReferenceTables {
+		addStatic(ref.table, ref.column)
+	}
+
+	switch gdb.Name() {
+	case "mysql":
+		type fkRow struct {
+			TableName  string `gorm:"column:TABLE_NAME"`
+			ColumnName string `gorm:"column:COLUMN_NAME"`
+		}
+		var rows []fkRow
+		err := gdb.Raw(`
+			SELECT TABLE_NAME, COLUMN_NAME
+			FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE
+			WHERE TABLE_SCHEMA = DATABASE()
+			  AND REFERENCED_TABLE_NAME = 'users'
+			  AND REFERENCED_COLUMN_NAME = 'id'
+		`).Scan(&rows).Error
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			if err := addDiscovered(row.TableName, row.ColumnName); err != nil {
+				return nil, err
+			}
+		}
+	case "sqlite":
+		var tables []string
+		if err := gdb.Raw(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\'`).Scan(&tables).Error; err != nil {
+			return nil, err
+		}
+		type sqliteFKRow struct {
+			Table string `gorm:"column:table"`
+			From  string `gorm:"column:from"`
+			To    string `gorm:"column:to"`
+		}
+		for _, tbl := range tables {
+			qTbl, err := quoteSQLIdent(tbl)
+			if err != nil {
+				return nil, fmt.Errorf("unquotable table %q in sqlite_master: %w", tbl, err)
+			}
+			var fks []sqliteFKRow
+			if err := gdb.Raw("PRAGMA foreign_key_list(" + qTbl + ")").Scan(&fks).Error; err != nil {
+				return nil, err
+			}
+			for _, fk := range fks {
+				if strings.EqualFold(fk.Table, "users") && (fk.To == "" || strings.EqualFold(fk.To, "id")) {
+					if err := addDiscovered(tbl, fk.From); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
+	}
+
+	return result, nil
 }
 
 func (s *Server) collectUserDetail(ctx context.Context, uid snowflake.ID) (UserDetailResponse, bool, error) {
