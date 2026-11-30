@@ -179,7 +179,7 @@ func TestGuildsPanel_EditLeaveDeleteAndPrune(t *testing.T) {
 		t.Fatalf("expected guild prune confirm modal with candidate preview, got:\n%s", vConfirm)
 	}
 	p, cmd = p.Update(tea.KeyPressMsg{Code: 'y', Text: "y"}, sCtx)
-	p, _ = pumpPanelCmd(t, p, sCtx, cmd, 300*time.Millisecond)
+	_, _ = pumpPanelCmd(t, p, sCtx, cmd, 300*time.Millisecond)
 	mu.Lock()
 	gotPrunes := append([]admin.GuildPruneRequest(nil), pruneReqs...)
 	mu.Unlock()
@@ -343,7 +343,7 @@ func TestUsersPanel_ListEditDeletePruneAndRBAC(t *testing.T) {
 		t.Fatalf("expected user prune confirm modal with candidate, got:\n%s", vPruneConfirm)
 	}
 	p, cmd = p.Update(tea.KeyPressMsg{Code: 'y', Text: "y"}, sCtx)
-	p, _ = pumpPanelCmd(t, p, sCtx, cmd, 300*time.Millisecond)
+	_, _ = pumpPanelCmd(t, p, sCtx, cmd, 300*time.Millisecond)
 	mu.Lock()
 	gotPrunes := append([]admin.UserPruneRequest(nil), pruneReqs...)
 	mu.Unlock()

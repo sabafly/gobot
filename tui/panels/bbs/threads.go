@@ -78,7 +78,6 @@ type threadsTabState struct {
 	detailVP viewport.Model
 	loaded   bool
 	loading  bool
-	mutating bool
 	errMsg   string
 }
 
