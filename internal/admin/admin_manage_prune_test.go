@@ -99,8 +99,9 @@ func TestAdminServer_BBSPostInspect_Guilds_Users_And_Prune(t *testing.T) {
 	uOrphanOld := models.User{ID: snowflake.ID(555002), Name: "OrphanOld", Locale: discord.LocaleJapanese, DMEnabled: true, XP: 0}
 	uOrphanXP := models.User{ID: snowflake.ID(555003), Name: "OrphanWithXP", Locale: discord.LocaleJapanese, DMEnabled: true, XP: 120}
 	uReferenced := models.User{ID: snowflake.ID(555004), Name: "CurrencyHolder", Locale: discord.LocaleJapanese, DMEnabled: true, XP: 0}
+	uLegacyFK := models.User{ID: snowflake.ID(555005), Name: "LegacyFKHolder", Locale: discord.LocaleJapanese, DMEnabled: true, XP: 0}
 	uSuper := models.User{ID: snowflake.ID(1001), Name: "Super Op", Locale: discord.LocaleJapanese, DMEnabled: true, XP: 0}
-	for _, u := range []models.User{uAuthor, uOrphanOld, uOrphanXP, uReferenced, uSuper} {
+	for _, u := range []models.User{uAuthor, uOrphanOld, uOrphanXP, uReferenced, uLegacyFK, uSuper} {
 		if err := db.DB.Exec("INSERT INTO users (id, name, locale, xp, dm_enabled, created_at) VALUES (?, ?, ?, ?, ?, ?)",
 			u.ID, u.Name, u.Locale, u.XP, u.DMEnabled, oldTime).Error; err != nil {
 			t.Fatalf("seed user %d: %v", u.ID, err)
@@ -108,6 +109,16 @@ func TestAdminServer_BBSPostInspect_Guilds_Users_And_Prune(t *testing.T) {
 	}
 	if err := db.DB.Create(&models.Currency{UserID: uReferenced.ID, GuildID: guildActive, Points: 50}).Error; err != nil {
 		t.Fatalf("seed currency: %v", err)
+	}
+	// Simulate an unknown legacy table with a FOREIGN KEY referencing users(id) (like go_points in MySQL).
+	if err := db.DB.Exec("PRAGMA foreign_keys = ON").Error; err != nil {
+		t.Fatalf("enable sqlite foreign_keys: %v", err)
+	}
+	if err := db.DB.Exec("CREATE TABLE legacy_custom_fk_refs (id INTEGER PRIMARY KEY, ref_user_id INTEGER NOT NULL, FOREIGN KEY (ref_user_id) REFERENCES users(id))").Error; err != nil {
+		t.Fatalf("create legacy_custom_fk_refs: %v", err)
+	}
+	if err := db.DB.Exec("INSERT INTO legacy_custom_fk_refs (id, ref_user_id) VALUES (1, ?)", uLegacyFK.ID).Error; err != nil {
+		t.Fatalf("seed legacy_custom_fk_refs: %v", err)
 	}
 
 	if _, err := bbsSvc.SetupGuild(ctx, bbs.GuildSetupInput{GuildID: guildActive, Enabled: true, ActorUserID: snowflake.ID(1001)}); err != nil {
@@ -274,5 +285,8 @@ func TestAdminServer_BBSPostInspect_Guilds_Users_And_Prune(t *testing.T) {
 	}
 	if _, err := superCli.GetUser(ctx, uReferenced.ID.String()); err != nil {
 		t.Fatalf("referenced user should not be pruned: %v", err)
+	}
+	if _, err := superCli.GetUser(ctx, uLegacyFK.ID.String()); err != nil {
+		t.Fatalf("legacy FK-referenced user should not be pruned: %v", err)
 	}
 }
