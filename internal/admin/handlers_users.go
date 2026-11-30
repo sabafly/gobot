@@ -432,23 +432,26 @@ func (s *Server) buildOrphanUsersQuery(gdb *gorm.DB, actorUserID snowflake.ID, x
 
 func applyUserNotExistsFilters(q *gorm.DB, refs []userRefCheck) *gorm.DB {
 	for _, ref := range refs {
-		q = q.Where(fmt.Sprintf("NOT EXISTS (SELECT 1 FROM `%s` WHERE `%s`.`%s` = users.id)", ref.table, ref.table, ref.column))
+		qTable, err := quoteSQLIdent(ref.table)
+		if err != nil {
+			continue
+		}
+		qCol, err := quoteSQLIdent(ref.column)
+		if err != nil {
+			continue
+		}
+		q = q.Where(fmt.Sprintf("NOT EXISTS (SELECT 1 FROM %s WHERE %s.%s = users.id)", qTable, qTable, qCol))
 	}
 	return q
 }
 
-func isSafeSQLIdent(s string) bool {
-	if s == "" || len(s) > 128 {
-		return false
+// quoteSQLIdent safely backtick-quotes a SQL identifier for MySQL and SQLite,
+// rejecting empty identifiers or identifiers containing NUL bytes.
+func quoteSQLIdent(s string) (string, error) {
+	if s == "" || strings.ContainsRune(s, rune(0)) {
+		return "", fmt.Errorf("invalid SQL identifier %q", s)
 	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
-			continue
-		}
-		return false
-	}
-	return true
+	return "`" + strings.ReplaceAll(s, "`", "``") + "`", nil
 }
 
 func isForeignKeyConstraintError(err error) bool {
@@ -469,13 +472,8 @@ func resolveUserReferenceTables(gdb *gorm.DB) ([]userRefCheck, error) {
 	result := make([]userRefCheck, 0, len(userReferenceTables)+8)
 	migrator := gdb.Migrator()
 
-	add := func(table, col string) {
-		table = strings.TrimSpace(table)
-		col = strings.TrimSpace(col)
+	addStatic := func(table, col string) {
 		if table == "" || col == "" || strings.EqualFold(table, "users") {
-			return
-		}
-		if !isSafeSQLIdent(table) || !isSafeSQLIdent(col) {
 			return
 		}
 		ref := userRefCheck{table: table, column: col}
@@ -489,8 +487,30 @@ func resolveUserReferenceTables(gdb *gorm.DB) ([]userRefCheck, error) {
 		result = append(result, ref)
 	}
 
+	addDiscovered := func(table, col string) error {
+		if strings.EqualFold(table, "users") {
+			return nil
+		}
+		if _, err := quoteSQLIdent(table); err != nil {
+			return fmt.Errorf("unquotable referencing table %q: %w", table, err)
+		}
+		if _, err := quoteSQLIdent(col); err != nil {
+			return fmt.Errorf("unquotable referencing column %q on table %q: %w", col, table, err)
+		}
+		ref := userRefCheck{table: table, column: col}
+		if _, dup := seen[ref]; dup {
+			return nil
+		}
+		if !migrator.HasTable(table) {
+			return nil
+		}
+		seen[ref] = struct{}{}
+		result = append(result, ref)
+		return nil
+	}
+
 	for _, ref := range userReferenceTables {
-		add(ref.table, ref.column)
+		addStatic(ref.table, ref.column)
 	}
 
 	switch gdb.Name() {
@@ -511,11 +531,13 @@ func resolveUserReferenceTables(gdb *gorm.DB) ([]userRefCheck, error) {
 			return nil, err
 		}
 		for _, row := range rows {
-			add(row.TableName, row.ColumnName)
+			if err := addDiscovered(row.TableName, row.ColumnName); err != nil {
+				return nil, err
+			}
 		}
 	case "sqlite":
 		var tables []string
-		if err := gdb.Raw(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`).Scan(&tables).Error; err != nil {
+		if err := gdb.Raw(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\'`).Scan(&tables).Error; err != nil {
 			return nil, err
 		}
 		type sqliteFKRow struct {
@@ -524,16 +546,19 @@ func resolveUserReferenceTables(gdb *gorm.DB) ([]userRefCheck, error) {
 			To    string `gorm:"column:to"`
 		}
 		for _, tbl := range tables {
-			if !isSafeSQLIdent(tbl) {
-				continue
+			qTbl, err := quoteSQLIdent(tbl)
+			if err != nil {
+				return nil, fmt.Errorf("unquotable table %q in sqlite_master: %w", tbl, err)
 			}
 			var fks []sqliteFKRow
-			if err := gdb.Raw(fmt.Sprintf("PRAGMA foreign_key_list(`%s`)", tbl)).Scan(&fks).Error; err != nil {
+			if err := gdb.Raw("PRAGMA foreign_key_list(" + qTbl + ")").Scan(&fks).Error; err != nil {
 				return nil, err
 			}
 			for _, fk := range fks {
 				if strings.EqualFold(fk.Table, "users") && (fk.To == "" || strings.EqualFold(fk.To, "id")) {
-					add(tbl, fk.From)
+					if err := addDiscovered(tbl, fk.From); err != nil {
+						return nil, err
+					}
 				}
 			}
 		}
