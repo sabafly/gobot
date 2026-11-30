@@ -1,5 +1,8 @@
 locale: en-US
 strings:
+  general.state.enabled: "Enabled"
+  general.state.disabled: "Disabled"
+  general.value.none: "None"
   command.bet.description: "Manage currency betting sessions."
   command.bet.sub.create.description: "Create a new betting session."
   command.bet.sub.list.description: "List active betting sessions in this server."
@@ -330,6 +333,8 @@ strings:
   components.setting.locale.choice.auto: "Auto (Follow Discord server language)"
   components.setting.locale.set: "Overrode the server language for gobot to **{{.locale}}**."
   components.setting.locale.reset: "Cleared the server language override (current effective language: **{{.locale}}**)."
+  components.setting.locale.save_failed: "Failed to save the server language. Please try again from the settings screen."
+  components.setting.locale.refresh_failed: "The server language was saved, but updating the settings screen failed."
   components.setting.locale.invalid: "The specified language is not supported. Please choose a valid language from the list."
   components.setting.locale.view.override: "{{.locale}} (Overridden)"
   components.setting.locale.view.auto: "Auto (Current: {{.locale}})"

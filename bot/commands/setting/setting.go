@@ -71,44 +71,36 @@ func buildCommand() *generic.Command {
 			},
 		},
 		CommandHandlers: map[string]generic.PermissionCommandHandler{
-			"/settings": generic.PCommandHandler{
-				Permission: []generic.Permission{
-					generic.PermissionString("setting.view"),
-				},
-				DiscordPerm:    discord.PermissionManageGuild,
-				CommandHandler: handleSettingsCommand,
-			},
+			"/settings": generic.CommandHandler(handleSettingsCommand),
 		},
 		ComponentHandlers: map[string]generic.PermissionComponentHandler{
-			customIDTabGeneral: generic.PComponentHandler{
-				Permission:       []generic.Permission{generic.PermissionString("setting.view")},
-				DiscordPerm:      discord.PermissionManageGuild,
-				ComponentHandler: handleTabSwitch(settingTabGeneral),
-			},
-			customIDTabBump: generic.PComponentHandler{
-				Permission:       []generic.Permission{generic.PermissionString("setting.view")},
-				DiscordPerm:      discord.PermissionManageGuild,
-				ComponentHandler: handleTabSwitch(settingTabBump),
-			},
-			customIDTabUp: generic.PComponentHandler{
-				Permission:       []generic.Permission{generic.PermissionString("setting.view")},
-				DiscordPerm:      discord.PermissionManageGuild,
-				ComponentHandler: handleTabSwitch(settingTabUp),
-			},
+			customIDTabGeneral: generic.ComponentHandler(handleTabSwitch(settingTabGeneral)),
+			customIDTabBump:    generic.ComponentHandler(handleTabSwitch(settingTabBump)),
+			customIDTabUp:      generic.ComponentHandler(handleTabSwitch(settingTabUp)),
 			customIDLocaleSelect: generic.PComponentHandler{
 				Permission:       []generic.Permission{generic.PermissionString("setting.locale")},
 				DiscordPerm:      discord.PermissionManageGuild,
 				ComponentHandler: handleLocaleSelect,
 			},
-			customIDLevelingToggle: generic.PComponentHandler{
+			customIDLevelingEnable: generic.PComponentHandler{
 				Permission:       []generic.Permission{generic.PermissionString("setting.leveling.toggle")},
 				DiscordPerm:      discord.PermissionManageGuild,
-				ComponentHandler: handleLevelingToggle,
+				ComponentHandler: handleLevelingSet(true),
 			},
-			customIDBumpToggle: generic.PComponentHandler{
+			customIDLevelingDisable: generic.PComponentHandler{
+				Permission:       []generic.Permission{generic.PermissionString("setting.leveling.toggle")},
+				DiscordPerm:      discord.PermissionManageGuild,
+				ComponentHandler: handleLevelingSet(false),
+			},
+			customIDBumpEnable: generic.PComponentHandler{
 				Permission:       []generic.Permission{generic.PermissionString("setting.bump.toggle")},
 				DiscordPerm:      discord.PermissionManageGuild,
-				ComponentHandler: handleBumpToggle,
+				ComponentHandler: handleBumpSet(true),
+			},
+			customIDBumpDisable: generic.PComponentHandler{
+				Permission:       []generic.Permission{generic.PermissionString("setting.bump.toggle")},
+				DiscordPerm:      discord.PermissionManageGuild,
+				ComponentHandler: handleBumpSet(false),
 			},
 			customIDBumpMentionSelect: generic.PComponentHandler{
 				Permission:       []generic.Permission{generic.PermissionString("setting.bump.mention")},
@@ -125,10 +117,15 @@ func buildCommand() *generic.Command {
 				DiscordPerm:      discord.PermissionManageGuild,
 				ComponentHandler: handleOpenNoticeMessageModal(false),
 			},
-			customIDUpToggle: generic.PComponentHandler{
+			customIDUpEnable: generic.PComponentHandler{
 				Permission:       []generic.Permission{generic.PermissionString("setting.up.toggle")},
 				DiscordPerm:      discord.PermissionManageGuild,
-				ComponentHandler: handleUpToggle,
+				ComponentHandler: handleUpSet(true),
+			},
+			customIDUpDisable: generic.PComponentHandler{
+				Permission:       []generic.Permission{generic.PermissionString("setting.up.toggle")},
+				DiscordPerm:      discord.PermissionManageGuild,
+				ComponentHandler: handleUpSet(false),
 			},
 			customIDUpMentionSelect: generic.PComponentHandler{
 				Permission:       []generic.Permission{generic.PermissionString("setting.up.mention")},

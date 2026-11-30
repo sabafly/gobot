@@ -22,6 +22,7 @@ package setting
 
 import (
 	stderrors "errors"
+	"log/slog"
 	"strings"
 
 	"github.com/disgoorg/disgo/bot"
@@ -47,12 +48,15 @@ const (
 	customIDTabBump           = "setting:tab:bump"
 	customIDTabUp             = "setting:tab:up"
 	customIDLocaleSelect      = "setting:locale_select"
-	customIDLevelingToggle    = "setting:leveling_toggle"
-	customIDBumpToggle        = "setting:bump_toggle"
+	customIDLevelingEnable    = "setting:leveling_enable"
+	customIDLevelingDisable   = "setting:leveling_disable"
+	customIDBumpEnable        = "setting:bump_enable"
+	customIDBumpDisable       = "setting:bump_disable"
 	customIDBumpMentionSelect = "setting:bump_mention_select"
 	customIDBumpMentionClear  = "setting:bump_mention_clear"
 	customIDBumpMessageOpen   = "setting:bump_message_open"
-	customIDUpToggle          = "setting:up_toggle"
+	customIDUpEnable          = "setting:up_enable"
+	customIDUpDisable         = "setting:up_disable"
 	customIDUpMentionSelect   = "setting:up_mention_select"
 	customIDUpMentionClear    = "setting:up_mention_clear"
 	customIDUpMessageOpen     = "setting:up_message_open"
@@ -111,6 +115,7 @@ func renderGuildSettingsScreen(
 			i18n.TranslateText(userLocale, "components.setting.ui.button.enable"),
 		)
 		levelBtnStyle := builtin.Or(levelEnabled, discord.ButtonStyleDanger, discord.ButtonStyleSuccess)
+		levelBtnID := builtin.Or(levelEnabled, customIDLevelingDisable, customIDLevelingEnable)
 
 		items = append(items,
 			discord.NewTextDisplay(i18n.TranslateText(userLocale, "components.setting.ui.section.locale")+"\n"+
@@ -131,7 +136,7 @@ func renderGuildSettingsScreen(
 					"status": levelStatus,
 				})),
 			).WithAccessory(
-				discord.NewButton(levelBtnStyle, levelBtnLabel, customIDLevelingToggle, "", 0),
+				discord.NewButton(levelBtnStyle, levelBtnLabel, levelBtnID, "", 0),
 			),
 		)
 
@@ -145,7 +150,8 @@ func renderGuildSettingsScreen(
 			g.BumpMessage,
 			g.BumpRemindMessageTitle,
 			g.BumpRemindMessage,
-			customIDBumpToggle,
+			customIDBumpEnable,
+			customIDBumpDisable,
 			customIDBumpMentionSelect,
 			customIDBumpMentionClear,
 			customIDBumpMessageOpen,
@@ -161,7 +167,8 @@ func renderGuildSettingsScreen(
 			g.UpMessage,
 			g.UpRemindMessageTitle,
 			g.UpRemindMessage,
-			customIDUpToggle,
+			customIDUpEnable,
+			customIDUpDisable,
 			customIDUpMentionSelect,
 			customIDUpMentionClear,
 			customIDUpMessageOpen,
@@ -179,7 +186,7 @@ func buildNoticeTabComponents(
 	enabled bool,
 	mention *snowflake.ID,
 	msgTitle, msgBody, remindTitle, remindBody string,
-	toggleID, mentionSelectID, mentionClearID, editMsgID string,
+	enableID, disableID, mentionSelectID, mentionClearID, editMsgID string,
 ) []discord.ContainerSubComponent {
 	statusStr := builtin.Or(enabled,
 		i18n.TranslateText(userLocale, "general.state.enabled"),
@@ -190,6 +197,7 @@ func buildNoticeTabComponents(
 		i18n.TranslateText(userLocale, "components.setting.ui.button.enable"),
 	)
 	btnStyle := builtin.Or(enabled, discord.ButtonStyleDanger, discord.ButtonStyleSuccess)
+	toggleID := builtin.Or(enabled, disableID, enableID)
 
 	mentionStr := i18n.TranslateText(userLocale, "general.value.none")
 	roleSelect := discord.NewRoleSelectMenu(mentionSelectID, i18n.TranslateText(userLocale, "components.setting.ui.mention.placeholder"))
@@ -292,15 +300,73 @@ func formatGuildLocaleView(c *components.Components, client *bot.Client, userLoc
 	})
 }
 
+var (
+	generalSettingsPerms = []generic.Permission{
+		generic.PermissionString("setting.view"),
+		generic.PermissionString("setting.locale"),
+		generic.PermissionString("setting.leveling.toggle"),
+	}
+	bumpSettingsPerms = []generic.Permission{
+		generic.PermissionString("setting.view"),
+		generic.PermissionString("setting.bump.toggle"),
+		generic.PermissionString("setting.bump.mention"),
+		generic.PermissionString("setting.bump.message"),
+	}
+	upSettingsPerms = []generic.Permission{
+		generic.PermissionString("setting.view"),
+		generic.PermissionString("setting.up.toggle"),
+		generic.PermissionString("setting.up.mention"),
+		generic.PermissionString("setting.up.message"),
+	}
+	allSettingsAccessPerms = []generic.Permission{
+		generic.PermissionString("setting.view"),
+		generic.PermissionString("setting.locale"),
+		generic.PermissionString("setting.leveling.toggle"),
+		generic.PermissionString("setting.bump.toggle"),
+		generic.PermissionString("setting.bump.mention"),
+		generic.PermissionString("setting.bump.message"),
+		generic.PermissionString("setting.up.toggle"),
+		generic.PermissionString("setting.up.mention"),
+		generic.PermissionString("setting.up.message"),
+	}
+)
+
+func hasAnyPermission(c *components.Components, event generic.PermCheckEvent, perms []generic.Permission) bool {
+	for _, p := range perms {
+		if generic.CheckEventPermission(c.Ctx(), event, c, []generic.Permission{p}, discord.PermissionManageGuild) {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveInitialSettingsTab(c *components.Components, event generic.PermCheckEvent) string {
+	if hasAnyPermission(c, event, generalSettingsPerms) {
+		return settingTabGeneral
+	}
+	if hasAnyPermission(c, event, bumpSettingsPerms) {
+		return settingTabBump
+	}
+	if hasAnyPermission(c, event, upSettingsPerms) {
+		return settingTabUp
+	}
+	return settingTabGeneral
+}
+
 func handleSettingsCommand(c *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
 	if event.GuildID() == nil {
 		return errors.NewError(stderrors.New("guild only"))
+	}
+	if !hasAnyPermission(c, event, allSettingsAccessPerms) {
+		_ = generic.NoPermissionMessage(event, []generic.Permission{generic.PermissionString("setting.view")})
+		return nil
 	}
 	g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
 	if err != nil {
 		return errors.NewError(err)
 	}
-	screen := renderGuildSettingsScreen(c, event.Client(), event.Locale(), event.GuildLocale(), g, settingTabGeneral)
+	initialTab := resolveInitialSettingsTab(c, event)
+	screen := renderGuildSettingsScreen(c, event.Client(), event.Locale(), event.GuildLocale(), g, initialTab)
 	if err := event.CreateMessage(
 		discordutil.NewMessageBuilder().
 			SetIsComponentsV2(true).
@@ -317,6 +383,10 @@ func handleTabSwitch(tab string) func(c *components.Components, event *events.Co
 	return func(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
 		if event.GuildID() == nil {
 			return errors.NewError(stderrors.New("guild only"))
+		}
+		if !hasAnyPermission(c, event, allSettingsAccessPerms) {
+			_ = generic.NoPermissionMessage(event, []generic.Permission{generic.PermissionString("setting.view")})
+			return nil
 		}
 		g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
 		if err != nil {
@@ -377,6 +447,11 @@ func handleLocaleSelect(c *components.Components, event *events.ComponentInterac
 	}
 
 	if err := c.SetGuildLocaleOverride(c.Ctx(), guildID, targetLocale); err != nil {
+		if useDefer {
+			slog.Error("failed to save guild locale override", "err", err, "guild_id", guildID)
+			sendEphemeralLocaleFollowup(event, i18n.TranslateText(event.Locale(), "components.setting.locale.save_failed"))
+			return nil
+		}
 		return errors.NewError(err)
 	}
 
@@ -389,6 +464,11 @@ func handleLocaleSelect(c *components.Components, event *events.ComponentInterac
 
 	g, err := c.GuildCreateID(c.Ctx(), guildID)
 	if err != nil {
+		if useDefer {
+			slog.Error("failed to reload guild after locale change", "err", err, "guild_id", guildID)
+			sendEphemeralLocaleFollowup(event, i18n.TranslateText(event.Locale(), "components.setting.locale.refresh_failed"))
+			return nil
+		}
 		return errors.NewError(err)
 	}
 	screen := renderGuildSettingsScreen(c, event.Client(), event.Locale(), event.GuildLocale(), g, settingTabGeneral)
@@ -401,7 +481,9 @@ func handleLocaleSelect(c *components.Components, event *events.ComponentInterac
 				SetComponents(screen...).
 				BuildUpdate(),
 		); err != nil {
-			return errors.NewError(err)
+			slog.Error("failed to update settings screen after locale change", "err", err, "guild_id", guildID)
+			sendEphemeralLocaleFollowup(event, i18n.TranslateText(event.Locale(), "components.setting.locale.refresh_failed"))
+			return nil
 		}
 		return nil
 	}
@@ -416,49 +498,71 @@ func handleLocaleSelect(c *components.Components, event *events.ComponentInterac
 	return nil
 }
 
-func handleLevelingToggle(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
-	if event.GuildID() == nil {
-		return errors.NewError(stderrors.New("guild only"))
+func sendEphemeralLocaleFollowup(event *events.ComponentInteractionCreate, msg string) {
+	if event.Client() == nil || event.Client().Rest == nil {
+		return
 	}
-	g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
-	if err != nil {
-		return errors.NewError(err)
+	if _, err := event.Client().Rest.CreateFollowupMessage(
+		event.ApplicationID(),
+		event.Token(),
+		discordutil.NewMessageBuilder().
+			SetContent(msg).
+			SetFlags(discord.MessageFlagEphemeral).
+			BuildCreate(),
+	); err != nil {
+		slog.Warn("failed to send ephemeral locale followup", "err", err)
 	}
-	g.LevelingDisabled = !g.LevelingDisabled
-	if err := c.GormDB().Save(g).Error; err != nil {
-		return errors.NewError(err)
-	}
-	return updateSettingsComponentMessage(c, event, g, settingTabGeneral)
 }
 
-func handleBumpToggle(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
-	if event.GuildID() == nil {
-		return errors.NewError(stderrors.New("guild only"))
+func handleLevelingSet(enabled bool) func(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
+	return func(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
+		if event.GuildID() == nil {
+			return errors.NewError(stderrors.New("guild only"))
+		}
+		g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
+		if err != nil {
+			return errors.NewError(err)
+		}
+		g.LevelingDisabled = !enabled
+		if err := c.GormDB().Save(g).Error; err != nil {
+			return errors.NewError(err)
+		}
+		return updateSettingsComponentMessage(c, event, g, settingTabGeneral)
 	}
-	g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
-	if err != nil {
-		return errors.NewError(err)
-	}
-	g.BumpEnabled = !g.BumpEnabled
-	if err := c.GormDB().Save(g).Error; err != nil {
-		return errors.NewError(err)
-	}
-	return updateSettingsComponentMessage(c, event, g, settingTabBump)
 }
 
-func handleUpToggle(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
-	if event.GuildID() == nil {
-		return errors.NewError(stderrors.New("guild only"))
+func handleBumpSet(enabled bool) func(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
+	return func(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
+		if event.GuildID() == nil {
+			return errors.NewError(stderrors.New("guild only"))
+		}
+		g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
+		if err != nil {
+			return errors.NewError(err)
+		}
+		g.BumpEnabled = enabled
+		if err := c.GormDB().Save(g).Error; err != nil {
+			return errors.NewError(err)
+		}
+		return updateSettingsComponentMessage(c, event, g, settingTabBump)
 	}
-	g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
-	if err != nil {
-		return errors.NewError(err)
+}
+
+func handleUpSet(enabled bool) func(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
+	return func(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
+		if event.GuildID() == nil {
+			return errors.NewError(stderrors.New("guild only"))
+		}
+		g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
+		if err != nil {
+			return errors.NewError(err)
+		}
+		g.UpEnabled = enabled
+		if err := c.GormDB().Save(g).Error; err != nil {
+			return errors.NewError(err)
+		}
+		return updateSettingsComponentMessage(c, event, g, settingTabUp)
 	}
-	g.UpEnabled = !g.UpEnabled
-	if err := c.GormDB().Save(g).Error; err != nil {
-		return errors.NewError(err)
-	}
-	return updateSettingsComponentMessage(c, event, g, settingTabUp)
 }
 
 func handleBumpMentionSelect(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
@@ -606,6 +710,15 @@ func handleNoticeMessageModalSubmit(isUp bool) generic.ModalHandler {
 	return func(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
 		if event.GuildID() == nil {
 			return errors.NewError(stderrors.New("guild only"))
+		}
+		permNode := "setting.bump.message"
+		if isUp {
+			permNode = "setting.up.message"
+		}
+		perms := []generic.Permission{generic.PermissionString(permNode)}
+		if !generic.CheckEventPermission(c.Ctx(), event, c, perms, discord.PermissionManageGuild) {
+			_ = generic.NoPermissionMessage(event, perms)
+			return nil
 		}
 		g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
 		if err != nil {

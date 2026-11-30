@@ -39,7 +39,7 @@ import (
 	"github.com/sabafly/gobot/internal/i18n"
 )
 
-func noPermissionMessage(event interface {
+func NoPermissionMessage(event interface {
 	CreateMessage(messageCreate discord.MessageCreate, opts ...rest.RequestOpt) error
 	Locale() discord.Locale
 }, perms []Permission) error {
@@ -205,7 +205,7 @@ func RequirePermissions(c *components.Components, dPerm discord.Permissions, per
 				if e.Type() == discord.InteractionTypeAutocomplete {
 					return e.AutocompleteResult(nil)
 				}
-				return noPermissionMessage(e, perms)
+				return NoPermissionMessage(e, perms)
 			}
 			return next(e)
 		}

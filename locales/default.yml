@@ -596,6 +596,8 @@ strings:
   components.setting.locale.choice.auto: "自動（Discordのサーバー言語に従う）"
   components.setting.locale.set: "このサーバーで使用する言語を **{{.locale}}** に上書き設定しました。"
   components.setting.locale.reset: "このサーバーの言語上書きを解除しました（現在の実効言語: **{{.locale}}**）。"
+  components.setting.locale.save_failed: "サーバー言語の保存に失敗しました。現在の設定画面からもう一度お試しください。"
+  components.setting.locale.refresh_failed: "サーバー言語は保存されましたが、設定画面の表示更新に失敗しました。"
   components.setting.locale.invalid: "指定された言語はサポートされていません。選択肢から有効な言語を選んでください。"
   components.setting.locale.view.override: "{{.locale}}（上書き設定）"
   components.setting.locale.view.auto: "自動（現在: {{.locale}}）"
