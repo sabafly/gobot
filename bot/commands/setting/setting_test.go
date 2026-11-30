@@ -806,64 +806,6 @@ func TestBumpHandler_ConcurrentSameMessage(t *testing.T) {
 	}
 }
 
-func newTestSlashCommandEvent(t *testing.T, client *bot.Client, guildID snowflake.ID, subcommand string, localeOpt *string) (*events.ApplicationCommandInteractionCreate, *string, *discord.MessageFlags) {
-	t.Helper()
-	var subOpts []map[string]any
-	if localeOpt != nil {
-		subOpts = append(subOpts, map[string]any{
-			"name":  "locale",
-			"type":  discord.ApplicationCommandOptionTypeString,
-			"value": *localeOpt,
-		})
-	}
-	payload, err := json.Marshal(map[string]any{
-		"type":           discord.InteractionTypeApplicationCommand,
-		"id":             snowflake.New(time.Now()).String(),
-		"application_id": "999000",
-		"token":          "test-setting-token",
-		"guild_id":       guildID.String(),
-		"guild_locale":   "en-US",
-		"locale":         "ja",
-		"channel":        map[string]any{"id": "555001", "type": 0},
-		"member":         map[string]any{"user": map[string]any{"id": "123456", "username": "tester"}},
-		"data": map[string]any{
-			"id":   "111",
-			"name": "setting",
-			"type": discord.ApplicationCommandTypeSlash,
-			"options": []map[string]any{
-				{
-					"name":    subcommand,
-					"type":    discord.ApplicationCommandOptionTypeSubCommand,
-					"options": subOpts,
-				},
-			},
-		},
-	})
-	if err != nil {
-		t.Fatalf("marshal interaction failed: %v", err)
-	}
-	var aci discord.ApplicationCommandInteraction
-	if err := json.Unmarshal(payload, &aci); err != nil {
-		t.Fatalf("unmarshal ApplicationCommandInteraction failed: %v", err)
-	}
-	var capturedBody string
-	var capturedFlags discord.MessageFlags
-	ev := &events.ApplicationCommandInteractionCreate{
-		GenericEvent:                  events.NewGenericEvent(client, 0, 0),
-		ApplicationCommandInteraction: aci,
-		Respond: func(_ discord.InteractionResponseType, data discord.InteractionResponseData, _ ...rest.RequestOpt) error {
-			if mc, ok := data.(discord.MessageCreate); ok {
-				capturedBody = mc.Content
-				capturedFlags = mc.Flags
-			} else if raw, mErr := json.Marshal(data); mErr == nil {
-				capturedBody = string(raw)
-			}
-			return nil
-		},
-	}
-	return ev, &capturedBody, &capturedFlags
-}
-
 func newTestComponentEvent(
 	t *testing.T,
 	client *bot.Client,
