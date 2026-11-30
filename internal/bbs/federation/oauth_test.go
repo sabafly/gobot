@@ -340,9 +340,8 @@ func newOAuthTestHarness(t *testing.T, peers []federation.PeerConfig) *oauthTest
 	completedCh := make(chan federation.BeginAuthRequest, 16)
 	cbSrv, err := federation.NewCallbackServer(federation.CallbackServerDeps{
 		Config: federation.ClientConfig{
-			Enabled:    true,
-			ListenAddr: "127.0.0.1:0",
-			PublicURL:  cbHTTP.URL,
+			Enabled:   true,
+			PublicURL: cbHTTP.URL,
 		},
 		Store:  listenerStore,
 		Cipher: cipher,
@@ -368,11 +367,10 @@ func newOAuthTestHarness(t *testing.T, peers []federation.PeerConfig) *oauthTest
 	originSvc.SetEventSink(hub)
 	originSrv, err := federation.NewServer(federation.ServerDeps{
 		Config: federation.ServerConfig{
-			Enabled:    true,
-			ListenAddr: "127.0.0.1:0",
-			PublicURL:  originHTTP.URL,
-			OAuth:      federation.OAuthConfig{ClientID: "disc-client-id", ClientSecret: "disc-client-secret"},
-			Peers:      resolvedPeers,
+			Enabled:   true,
+			PublicURL: originHTTP.URL,
+			OAuth:     federation.OAuthConfig{ClientID: "disc-client-id", ClientSecret: "disc-client-secret"},
+			Peers:     resolvedPeers,
 		},
 		Service:            originSvc,
 		Hub:                hub,
@@ -739,11 +737,10 @@ func TestOAuth_SecurityAndValidationFailures(t *testing.T) {
 	)
 	originSrvV2, err := federation.NewServer(federation.ServerDeps{
 		Config: federation.ServerConfig{
-			Enabled:    true,
-			ListenAddr: "127.0.0.1:0",
-			PublicURL:  h.originHTTP.URL,
-			OAuth:      federation.OAuthConfig{ClientID: "disc-client-id", ClientSecret: "disc-client-secret"},
-			Peers:      []federation.PeerConfig{{ID: "peer-dev", Name: "Dev Peer", Token: "tok-dev", AllowWrite: true, RedirectURIs: []string{h.cbSrv.CallbackURL()}}},
+			Enabled:   true,
+			PublicURL: h.originHTTP.URL,
+			OAuth:     federation.OAuthConfig{ClientID: "disc-client-id", ClientSecret: "disc-client-secret"},
+			Peers:     []federation.PeerConfig{{ID: "peer-dev", Name: "Dev Peer", Token: "tok-dev", AllowWrite: true, RedirectURIs: []string{h.cbSrv.CallbackURL()}}},
 		},
 		Service:            originSvcV2,
 		Hub:                federation.NewEventHub(64),
@@ -777,7 +774,7 @@ func TestOAuth_SecurityAndValidationFailures(t *testing.T) {
 	}))
 	defer cbV2HTTP.Close()
 	cbSrvV2, err := federation.NewCallbackServer(federation.CallbackServerDeps{
-		Config: federation.ClientConfig{Enabled: true, ListenAddr: "127.0.0.1:0", PublicURL: cbV2HTTP.URL},
+		Config: federation.ClientConfig{Enabled: true, PublicURL: cbV2HTTP.URL},
 		Store:  h.listenerStore,
 		Cipher: h.cipher,
 	})
@@ -794,10 +791,9 @@ func TestOAuth_SecurityAndValidationFailures(t *testing.T) {
 
 	originSrvV2Reauth, err := federation.NewServer(federation.ServerDeps{
 		Config: federation.ServerConfig{
-			Enabled:    true,
-			ListenAddr: "127.0.0.1:0",
-			PublicURL:  originV2HTTP.URL,
-			OAuth:      federation.OAuthConfig{ClientID: "disc-client-id", ClientSecret: "disc-client-secret"},
+			Enabled:   true,
+			PublicURL: originV2HTTP.URL,
+			OAuth:     federation.OAuthConfig{ClientID: "disc-client-id", ClientSecret: "disc-client-secret"},
 			Peers: []federation.PeerConfig{
 				{
 					ID:              "peer-scoped",

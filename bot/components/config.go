@@ -91,14 +91,14 @@ type ConfigBBS struct {
 }
 
 type ConfigBBSFederation struct {
-	Server  ConfigBBSFederationServer   `yaml:"server"`
-	Client  ConfigBBSFederationClient   `yaml:"client"`
-	Remotes []ConfigBBSFederationRemote `yaml:"remotes"`
+	ListenAddr string                      `yaml:"listen_addr"`
+	Server     ConfigBBSFederationServer   `yaml:"server"`
+	Client     ConfigBBSFederationClient   `yaml:"client"`
+	Remotes    []ConfigBBSFederationRemote `yaml:"remotes"`
 }
 
 type ConfigBBSFederationServer struct {
 	Enabled               bool                      `yaml:"enabled"`
-	ListenAddr            string                    `yaml:"listen_addr"`
 	PublicURL             string                    `yaml:"public_url"`
 	BasePath              string                    `yaml:"base_path"`
 	TrustedProxies        []string                  `yaml:"trusted_proxies"`
@@ -128,7 +128,6 @@ type ConfigBBSFederationPeer struct {
 
 type ConfigBBSFederationClient struct {
 	Enabled        bool     `yaml:"enabled"`
-	ListenAddr     string   `yaml:"listen_addr"`
 	PublicURL      string   `yaml:"public_url"`
 	BasePath       string   `yaml:"base_path"`
 	TrustedProxies []string `yaml:"trusted_proxies"`
