@@ -134,19 +134,23 @@ func TestGuildsPanel_EditLeaveDeleteAndPrune(t *testing.T) {
 	p, _ = pumpPanelCmd(t, p, sCtx, cmd, 300*time.Millisecond)
 	_ = p.View(120, 32)
 
-	// Edit modal ('e') -> submit immediately with Enter.
+	// Edit modal ('e') -> move to BumpEnabled (2x Down), toggle with Space, submit with Enter.
+	// Unchanged fields (like BBSEnabled) must remain nil in the PATCH payload.
 	p, _ = p.Update(tea.KeyPressMsg{Code: 'e', Text: "e"}, sCtx)
 	vEdit := p.View(120, 32)
 	if !strings.Contains(vEdit, "Edit Guild Settings") || !strings.Contains(vEdit, "Leveling Disabled") {
 		t.Fatalf("expected guild edit modal, got:\n%s", vEdit)
 	}
+	p, _ = p.Update(tea.KeyPressMsg{Code: tea.KeyDown}, sCtx)
+	p, _ = p.Update(tea.KeyPressMsg{Code: tea.KeyDown}, sCtx)
+	p, _ = p.Update(tea.KeyPressMsg{Code: tea.KeySpace, Text: " "}, sCtx)
 	p, cmd = p.Update(tea.KeyPressMsg{Code: tea.KeyEnter}, sCtx)
 	p, _ = pumpPanelCmd(t, p, sCtx, cmd, 300*time.Millisecond)
 	mu.Lock()
-	gotPatches := len(patchReqs)
+	gotPatches := append([]admin.UpdateGuildRequest(nil), patchReqs...)
 	mu.Unlock()
-	if gotPatches != 1 {
-		t.Fatalf("expected 1 PATCH guild request, got %d", gotPatches)
+	if len(gotPatches) != 1 || gotPatches[0].BumpEnabled == nil || *gotPatches[0].BumpEnabled || gotPatches[0].BBSEnabled != nil {
+		t.Fatalf("expected 1 PATCH with only BumpEnabled=false (BBSEnabled=nil), got %+v", gotPatches)
 	}
 
 	// Leave ('X') -> confirm ('y').
@@ -183,8 +187,8 @@ func TestGuildsPanel_EditLeaveDeleteAndPrune(t *testing.T) {
 	mu.Lock()
 	gotPrunes := append([]admin.GuildPruneRequest(nil), pruneReqs...)
 	mu.Unlock()
-	if len(gotPrunes) != 2 || !gotPrunes[0].DryRun || gotPrunes[1].DryRun {
-		t.Fatalf("expected [dry_run=true, dry_run=false] prune sequence, got %+v", gotPrunes)
+	if len(gotPrunes) != 2 || !gotPrunes[0].DryRun || gotPrunes[1].DryRun || len(gotPrunes[1].CandidateIDs) != 1 || gotPrunes[1].CandidateIDs[0] != "99999" {
+		t.Fatalf("expected [dry_run=true, dry_run=false with candidate_ids=[99999]] prune sequence, got %+v", gotPrunes)
 	}
 }
 

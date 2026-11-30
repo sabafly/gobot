@@ -586,6 +586,7 @@ func (s *Server) handleUpdateGuild(w http.ResponseWriter, r *http.Request, auth 
 	}
 
 	var setupIn bbs.GuildSetupInput
+	var prevBBSIn bbs.GuildSetupInput
 	if req.BBSEnabled != nil {
 		if s.bbsSvc == nil {
 			writeError(w, http.StatusServiceUnavailable, "bbs_unavailable", "BBS system is not initialized")
@@ -601,10 +602,19 @@ func (s *Server) handleUpdateGuild(w http.ResponseWriter, r *http.Request, auth 
 			Enabled:     *req.BBSEnabled,
 			ActorUserID: auth.Session.UserID,
 		}
+		prevBBSIn = bbs.GuildSetupInput{
+			GuildID:     gid,
+			Enabled:     false,
+			ActorUserID: auth.Session.UserID,
+		}
 		if existingCfg != nil {
 			defForum := existingCfg.DefaultUseForum
 			setupIn.DefaultUseForum = &defForum
 			setupIn.ModLogChannelID = existingCfg.ModLogChannelID
+			prevBBSIn.Enabled = existingCfg.Enabled
+			prevDefForum := existingCfg.DefaultUseForum
+			prevBBSIn.DefaultUseForum = &prevDefForum
+			prevBBSIn.ModLogChannelID = existingCfg.ModLogChannelID
 		}
 	}
 
@@ -635,6 +645,20 @@ func (s *Server) handleUpdateGuild(w http.ResponseWriter, r *http.Request, auth 
 	}
 
 	if hasDBField {
+		rollbackPrior := func() {
+			if req.BBSEnabled != nil {
+				if _, rbErr := s.bbsSvc.SetupGuild(ctx, prevBBSIn); rbErr != nil {
+					slog.Error("failed to rollback guild BBS enabled state after db update error",
+						"guild_id", gid, "prev_enabled", prevBBSIn.Enabled, "err", rbErr)
+				}
+			}
+			if req.LocaleOverride != nil {
+				if rbErr := s.components.SetGuildLocaleOverride(ctx, gid, prevLocale); rbErr != nil {
+					slog.Error("failed to rollback guild locale override after db update error",
+						"guild_id", gid, "prev_locale", prevLocale, "err", rbErr)
+				}
+			}
+		}
 		gdb := s.db.DB.WithContext(ctx)
 		gRow := models.Guild{ID: gid}
 		if s.client != nil && s.client.Caches != nil {
@@ -643,6 +667,7 @@ func (s *Server) handleUpdateGuild(w http.ResponseWriter, r *http.Request, auth 
 			}
 		}
 		if err := gdb.FirstOrCreate(&gRow, models.Guild{ID: gid}).Error; err != nil {
+			rollbackPrior()
 			s.audit.RecordAction(ctx, auth.Session.UserID, auth.Principal.DisplayName, auth.Principal.Role,
 				"guild.update", "guild", gid.String(), "Failed to ensure guild record",
 				map[string]any{"error": err.Error()}, "error", s.clientRemoteAddr(r))
@@ -660,6 +685,7 @@ func (s *Server) handleUpdateGuild(w http.ResponseWriter, r *http.Request, auth 
 			updates["leveling_disabled"] = *req.LevelingDisabled
 		}
 		if err := gdb.Model(&models.Guild{}).Where("id = ?", gid).Updates(updates).Error; err != nil {
+			rollbackPrior()
 			s.audit.RecordAction(ctx, auth.Session.UserID, auth.Principal.DisplayName, auth.Principal.Role,
 				"guild.update", "guild", gid.String(), "Failed to update guild settings",
 				map[string]any{"error": err.Error()}, "error", s.clientRemoteAddr(r))
@@ -761,9 +787,21 @@ func (s *Server) handlePruneGuilds(w http.ResponseWriter, r *http.Request, auth 
 		return
 	}
 
-	// Fail closed if Bot client/cache is unavailable or reports 0 guilds, preventing accidental wipe.
+	// Fail closed if Bot client/cache is unavailable, still loading guilds, has unavailable guilds, or reports 0 guilds.
 	if s.client == nil || s.client.Caches == nil {
 		writeError(w, http.StatusServiceUnavailable, "bot_unavailable", "bot guild cache is unavailable; refusing to prune")
+		return
+	}
+	if s.guildsReady != nil && !s.guildsReady() {
+		writeError(w, http.StatusServiceUnavailable, "bot_cache_not_ready", "bot guild cache is not fully ready; refusing to prune")
+		return
+	}
+	if s.client.Caches.UnreadyGuildsLen() > 0 {
+		writeError(w, http.StatusServiceUnavailable, "bot_cache_not_ready", "bot guild cache is still loading; refusing to prune")
+		return
+	}
+	if len(s.client.Caches.UnavailableGuildIDs()) > 0 {
+		writeError(w, http.StatusServiceUnavailable, "bot_guilds_unavailable", "some discord guilds are currently unavailable; refusing to prune")
 		return
 	}
 	activeGuilds := make(map[snowflake.ID]struct{})
@@ -773,6 +811,23 @@ func (s *Server) handlePruneGuilds(w http.ResponseWriter, r *http.Request, auth 
 	if len(activeGuilds) == 0 {
 		writeError(w, http.StatusServiceUnavailable, "bot_cache_empty", "bot guild cache is empty; refusing to prune")
 		return
+	}
+
+	var allowedIDs map[snowflake.ID]struct{}
+	if !req.DryRun {
+		if len(req.CandidateIDs) == 0 {
+			writeError(w, http.StatusBadRequest, "candidate_ids_required", "candidate_ids from dry-run preview are required to execute prune")
+			return
+		}
+		allowedIDs = make(map[snowflake.ID]struct{}, len(req.CandidateIDs))
+		for _, raw := range req.CandidateIDs {
+			gid, parseErr := snowflake.Parse(strings.TrimSpace(raw))
+			if parseErr != nil || gid == 0 {
+				writeError(w, http.StatusBadRequest, "invalid_candidate_id", "invalid guild id in candidate_ids")
+				return
+			}
+			allowedIDs[gid] = struct{}{}
+		}
 	}
 
 	gdb := s.db.DB.WithContext(ctx)
@@ -795,6 +850,11 @@ func (s *Server) handlePruneGuilds(w http.ResponseWriter, r *http.Request, auth 
 	unjoined := make([]models.Guild, 0)
 	for _, g := range dbGuilds {
 		if _, joined := activeGuilds[g.ID]; !joined {
+			if allowedIDs != nil {
+				if _, allowed := allowedIDs[g.ID]; !allowed {
+					continue
+				}
+			}
 			unjoined = append(unjoined, g)
 		}
 	}
@@ -814,10 +874,15 @@ func (s *Server) handlePruneGuilds(w http.ResponseWriter, r *http.Request, auth 
 		}
 	}
 
+	candidateIDs := make([]string, len(unjoined))
+	for i, g := range unjoined {
+		candidateIDs[i] = g.ID.String()
+	}
 	resp := GuildPruneResponse{
 		DryRun:       req.DryRun,
 		MatchedCount: len(unjoined),
 		Candidates:   preview,
+		CandidateIDs: candidateIDs,
 	}
 	if req.DryRun || len(unjoined) == 0 {
 		writeJSON(w, http.StatusOK, resp)
@@ -865,7 +930,7 @@ func (s *Server) collectGuildSummaries(ctx context.Context, query string) ([]Gui
 		if cur, ok := items[id]; ok {
 			return cur
 		}
-		g := &GuildSummary{ID: id.String()}
+		g := &GuildSummary{ID: id.String(), BumpEnabled: true, UpEnabled: true}
 		items[id] = g
 		return g
 	}
@@ -956,8 +1021,11 @@ func (s *Server) collectGuildSummaries(ctx context.Context, query string) ([]Gui
 }
 
 func (s *Server) collectGuildDetail(ctx context.Context, gid snowflake.ID) (GuildDetailResponse, bool, error) {
-	var summary GuildSummary
-	summary.ID = gid.String()
+	summary := GuildSummary{
+		ID:          gid.String(),
+		BumpEnabled: true,
+		UpEnabled:   true,
+	}
 	found := false
 
 	if s.client != nil && s.client.Caches != nil {

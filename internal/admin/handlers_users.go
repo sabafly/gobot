@@ -352,7 +352,11 @@ func (s *Server) handlePruneUsers(w http.ResponseWriter, r *http.Request, auth a
 	err := gdb.Transaction(func(tx *gorm.DB) error {
 		for start := 0; start < len(ids); start += pruneDeleteBatch {
 			end := min(start+pruneDeleteBatch, len(ids))
-			res := tx.Where("id IN ?", ids[start:end]).Delete(&models.User{})
+			del := tx.Where("id IN ?", ids[start:end])
+			if xpZeroOnly {
+				del = del.Where("xp = 0")
+			}
+			res := del.Delete(&models.User{})
 			if res.Error != nil {
 				return res.Error
 			}
@@ -434,23 +438,46 @@ func (s *Server) collectUserDetail(ctx context.Context, uid snowflake.ID) (UserD
 		return UserDetailResponse{}, false, err
 	}
 
-	countWhere := func(table, col string) int64 {
+	countWhere := func(table, col string) (int64, error) {
 		if !gdb.Migrator().HasTable(table) || !gdb.Migrator().HasColumn(table, col) {
-			return 0
+			return 0, nil
 		}
 		var cnt int64
-		_ = gdb.Table(table).Where(fmt.Sprintf("`%s` = ?", col), uid).Count(&cnt).Error
-		return cnt
+		if err := gdb.Table(table).Where(fmt.Sprintf("`%s` = ?", col), uid).Count(&cnt).Error; err != nil {
+			return 0, err
+		}
+		return cnt, nil
+	}
+
+	memberCount, err := countWhere("members", "user_id")
+	if err != nil {
+		return UserDetailResponse{}, false, err
+	}
+	currencyCount, err := countWhere("currencies", "user_id")
+	if err != nil {
+		return UserDetailResponse{}, false, err
+	}
+	ownedGuildCount, err := countWhere("guilds", "owner_id")
+	if err != nil {
+		return UserDetailResponse{}, false, err
+	}
+	bbsPostCount, err := countWhere("bbs_posts", "author_user_id")
+	if err != nil {
+		return UserDetailResponse{}, false, err
+	}
+	activeSessionCount, err := countWhere("admin_sessions", "user_id")
+	if err != nil {
+		return UserDetailResponse{}, false, err
 	}
 
 	return UserDetailResponse{
 		User:               toUserSummary(u),
 		AvailableLocales:   availableLocaleCodes(),
-		MemberCount:        countWhere("members", "user_id"),
-		CurrencyCount:      countWhere("currencies", "user_id"),
-		OwnedGuildCount:    countWhere("guilds", "owner_id"),
-		BBSPostCount:       countWhere("bbs_posts", "author_user_id"),
-		ActiveSessionCount: countWhere("admin_sessions", "user_id"),
+		MemberCount:        memberCount,
+		CurrencyCount:      currencyCount,
+		OwnedGuildCount:    ownedGuildCount,
+		BBSPostCount:       bbsPostCount,
+		ActiveSessionCount: activeSessionCount,
 	}, true, nil
 }
 

@@ -240,7 +240,8 @@ type GuildDeleteResponse struct {
 }
 
 type GuildPruneRequest struct {
-	DryRun bool `json:"dry_run"`
+	DryRun       bool     `json:"dry_run"`
+	CandidateIDs []string `json:"candidate_ids,omitempty"`
 }
 
 type GuildPruneCandidate struct {
@@ -253,6 +254,7 @@ type GuildPruneResponse struct {
 	MatchedCount int                   `json:"matched_count"`
 	DeletedCount int                   `json:"deleted_count"`
 	Candidates   []GuildPruneCandidate `json:"candidates"`
+	CandidateIDs []string              `json:"candidate_ids,omitempty"`
 }
 
 type UserSummary struct {

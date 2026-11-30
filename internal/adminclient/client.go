@@ -411,9 +411,12 @@ func (c *Client) DeleteGuild(ctx context.Context, guildID string) (admin.GuildDe
 }
 
 // PruneGuilds previews (dry_run=true) or deletes (dry_run=false) unjoined DB guild records.
-func (c *Client) PruneGuilds(ctx context.Context, dryRun bool) (admin.GuildPruneResponse, error) {
+func (c *Client) PruneGuilds(ctx context.Context, dryRun bool, candidateIDs ...string) (admin.GuildPruneResponse, error) {
 	var out admin.GuildPruneResponse
-	err := c.doJSON(ctx, http.MethodPost, "/api/v1/guilds/prune", admin.GuildPruneRequest{DryRun: dryRun}, &out)
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/guilds/prune", admin.GuildPruneRequest{
+		DryRun:       dryRun,
+		CandidateIDs: candidateIDs,
+	}, &out)
 	return out, err
 }
 

@@ -76,6 +76,7 @@ type ServerDeps struct {
 	LogHub      *LogHub
 	Version     string
 	StartedAt   time.Time
+	GuildsReady func() bool
 
 	// Optional overrides for Discord OAuth2 endpoints in unit tests.
 	OAuthAPIBase       string
@@ -104,6 +105,7 @@ type Server struct {
 	oauth            *OAuthManager
 	version          string
 	startedAt        time.Time
+	guildsReady      func() bool
 	trustedProxies   []netip.Prefix
 	authStartLimiter *ipRateLimiter
 	authPollLimiter  *ipRateLimiter
@@ -516,6 +518,7 @@ func NewServer(deps ServerDeps) (*Server, error) {
 		oauth:            oauthMgr,
 		version:          deps.Version,
 		startedAt:        startedAt,
+		guildsReady:      deps.GuildsReady,
 		trustedProxies:   trustedProxies,
 		authStartLimiter: newIPRateLimiter(10, float64(10)/60.0, 4096),
 		authPollLimiter:  newIPRateLimiter(60, 2.0, 4096),

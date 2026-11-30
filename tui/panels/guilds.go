@@ -164,78 +164,6 @@ func (p *GuildsPanel) Init(ctx ui.PanelContext) tea.Cmd {
 }
 
 func (p *GuildsPanel) Update(msg tea.Msg, ctx ui.PanelContext) (ui.Panel, tea.Cmd) {
-	if p.formModal.Active {
-		submitted, canceled, tag, vals, payload, cmd := p.formModal.Update(msg)
-		if canceled {
-			return p, cmd
-		}
-		if submitted && tag == guildModalEditTag {
-			gid, _ := payload.(string)
-			loc := strings.TrimSpace(vals["locale_override"])
-			if loc == "auto" {
-				loc = ""
-			}
-			bbsOn := vals["bbs_enabled"] == "true"
-			bumpOn := vals["bump_enabled"] == "true"
-			upOn := vals["up_enabled"] == "true"
-			lvlOff := vals["leveling_disabled"] == "true"
-			p.mutating = true
-			return p, p.updateGuildCmd(ctx.Client, gid, admin.UpdateGuildRequest{
-				LocaleOverride:   &loc,
-				BBSEnabled:       &bbsOn,
-				BumpEnabled:      &bumpOn,
-				UpEnabled:        &upOn,
-				LevelingDisabled: &lvlOff,
-			})
-		}
-		return p, cmd
-	}
-
-	if p.selectModal.Active {
-		opt, canceled, tag, payload := p.selectModal.Update(msg)
-		if canceled {
-			return p, nil
-		}
-		if opt != nil && tag == guildModalLocaleTag {
-			gid, _ := payload.(string)
-			val := opt.Value
-			p.mutating = true
-			return p, p.updateGuildCmd(ctx.Client, gid, admin.UpdateGuildRequest{LocaleOverride: &val})
-		}
-		return p, nil
-	}
-
-	if p.confirmModal.Active {
-		confirmed, canceled, tag, payload := p.confirmModal.Update(msg)
-		if canceled {
-			return p, nil
-		}
-		if confirmed {
-			switch tag {
-			case guildModalToggleBBSTag:
-				if g, ok := payload.(admin.GuildSummary); ok {
-					next := !g.BBSEnabled
-					p.mutating = true
-					return p, p.updateGuildCmd(ctx.Client, g.ID, admin.UpdateGuildRequest{BBSEnabled: &next})
-				}
-			case guildModalLeaveTag:
-				if g, ok := payload.(admin.GuildSummary); ok {
-					p.mutating = true
-					return p, p.leaveGuildCmd(ctx.Client, g.ID)
-				}
-			case guildModalDeleteTag:
-				if g, ok := payload.(admin.GuildSummary); ok {
-					p.mutating = true
-					return p, p.deleteGuildCmd(ctx.Client, g.ID)
-				}
-			case guildModalPruneExecTag:
-				p.mutating = true
-				return p, p.pruneGuildsCmd(ctx.Client, false)
-			}
-		}
-		return p, nil
-	}
-
 	switch m := msg.(type) {
 	case guildsLoadedMsg:
 		p.loadingList = false
@@ -364,13 +292,20 @@ func (p *GuildsPanel) Update(msg tea.Msg, ctx ui.PanelContext) (ui.Panel, tea.Cm
 			if m.Resp.MatchedCount > limit {
 				fmt.Fprintf(&sb, "... and %d more", m.Resp.MatchedCount-limit)
 			}
+			candIDs := m.Resp.CandidateIDs
+			if len(candIDs) == 0 {
+				candIDs = make([]string, len(m.Resp.Candidates))
+				for i, c := range m.Resp.Candidates {
+					candIDs[i] = c.ID
+				}
+			}
 			p.confirmModal.Open(
 				guildModalPruneExecTag,
 				"Confirm Guild Prune",
 				sb.String(),
 				fmt.Sprintf("Prune %d Guilds", m.Resp.MatchedCount),
 				true,
-				nil,
+				candIDs,
 			)
 			return p, nil
 		}
@@ -380,6 +315,105 @@ func (p *GuildsPanel) Update(msg tea.Msg, ctx ui.PanelContext) (ui.Panel, tea.Cm
 			ui.ShowToastCmd(ui.ToastSuccess, fmt.Sprintf("Pruned %d unjoined guilds", m.Resp.DeletedCount)),
 		)
 
+	}
+
+	if p.formModal.Active {
+		submitted, canceled, tag, vals, payload, cmd := p.formModal.Update(msg)
+		if canceled {
+			return p, cmd
+		}
+		if submitted && tag == guildModalEditTag {
+			g, ok := payload.(admin.GuildSummary)
+			if !ok {
+				return p, nil
+			}
+			loc := strings.TrimSpace(vals["locale_override"])
+			if loc == "auto" {
+				loc = ""
+			}
+			bbsOn := vals["bbs_enabled"] == "true"
+			bumpOn := vals["bump_enabled"] == "true"
+			upOn := vals["up_enabled"] == "true"
+			lvlOff := vals["leveling_disabled"] == "true"
+			var req admin.UpdateGuildRequest
+			changed := false
+			if loc != g.LocaleOverride {
+				req.LocaleOverride = &loc
+				changed = true
+			}
+			if bbsOn != g.BBSEnabled {
+				req.BBSEnabled = &bbsOn
+				changed = true
+			}
+			if bumpOn != g.BumpEnabled {
+				req.BumpEnabled = &bumpOn
+				changed = true
+			}
+			if upOn != g.UpEnabled {
+				req.UpEnabled = &upOn
+				changed = true
+			}
+			if lvlOff != g.LevelingDisabled {
+				req.LevelingDisabled = &lvlOff
+				changed = true
+			}
+			if !changed {
+				return p, ui.ShowToastCmd(ui.ToastInfo, "No guild settings changed.")
+			}
+			p.mutating = true
+			return p, p.updateGuildCmd(ctx.Client, g.ID, req)
+		}
+		return p, cmd
+	}
+
+	if p.selectModal.Active {
+		opt, canceled, tag, payload := p.selectModal.Update(msg)
+		if canceled {
+			return p, nil
+		}
+		if opt != nil && tag == guildModalLocaleTag {
+			gid, _ := payload.(string)
+			val := opt.Value
+			p.mutating = true
+			return p, p.updateGuildCmd(ctx.Client, gid, admin.UpdateGuildRequest{LocaleOverride: &val})
+		}
+		return p, nil
+	}
+
+	if p.confirmModal.Active {
+		confirmed, canceled, tag, payload := p.confirmModal.Update(msg)
+		if canceled {
+			return p, nil
+		}
+		if confirmed {
+			switch tag {
+			case guildModalToggleBBSTag:
+				if g, ok := payload.(admin.GuildSummary); ok {
+					next := !g.BBSEnabled
+					p.mutating = true
+					return p, p.updateGuildCmd(ctx.Client, g.ID, admin.UpdateGuildRequest{BBSEnabled: &next})
+				}
+			case guildModalLeaveTag:
+				if g, ok := payload.(admin.GuildSummary); ok {
+					p.mutating = true
+					return p, p.leaveGuildCmd(ctx.Client, g.ID)
+				}
+			case guildModalDeleteTag:
+				if g, ok := payload.(admin.GuildSummary); ok {
+					p.mutating = true
+					return p, p.deleteGuildCmd(ctx.Client, g.ID)
+				}
+			case guildModalPruneExecTag:
+				if ids, ok := payload.([]string); ok && len(ids) > 0 {
+					p.mutating = true
+					return p, p.pruneGuildsCmd(ctx.Client, false, ids...)
+				}
+			}
+		}
+		return p, nil
+	}
+
+	switch m := msg.(type) {
 	case tea.KeyPressMsg:
 		if p.searching {
 			switch m.String() {
@@ -511,7 +545,7 @@ func (p *GuildsPanel) Update(msg tea.Msg, ctx ui.PanelContext) (ui.Panel, tea.Cm
 					{Key: "up_enabled", Label: "Dissoku Up Enabled", Kind: ui.FieldBool, BoolVal: g.UpEnabled},
 					{Key: "leveling_disabled", Label: "Leveling Disabled", Kind: ui.FieldBool, BoolVal: g.LevelingDisabled},
 				},
-				g.ID,
+				g,
 			)
 		case "X":
 			g, ok := p.selectedGuild()
@@ -837,14 +871,15 @@ func (p *GuildsPanel) deleteGuildCmd(client *adminclient.Client, guildID string)
 	}
 }
 
-func (p *GuildsPanel) pruneGuildsCmd(client *adminclient.Client, dryRun bool) tea.Cmd {
+func (p *GuildsPanel) pruneGuildsCmd(client *adminclient.Client, dryRun bool, candidateIDs ...string) tea.Cmd {
+	ids := append([]string(nil), candidateIDs...)
 	return func() tea.Msg {
 		if client == nil {
 			return guildPruneResultMsg{Err: fmt.Errorf("admin client not initialized")}
 		}
 		reqCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		resp, err := client.PruneGuilds(reqCtx, dryRun)
+		resp, err := client.PruneGuilds(reqCtx, dryRun, ids...)
 		return guildPruneResultMsg{Resp: resp, Err: err}
 	}
 }

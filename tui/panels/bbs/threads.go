@@ -43,6 +43,7 @@ const (
 )
 
 type globalThreadsLoadedMsg struct {
+	Gen  uint64
 	Resp admin.BBSThreadsResponse
 	Err  error
 }
@@ -76,6 +77,7 @@ type threadsTabState struct {
 	inspecting bool
 
 	detailVP viewport.Model
+	listGen  uint64
 	loaded   bool
 	loading  bool
 	errMsg   string
@@ -109,6 +111,14 @@ func (s *threadsTabState) selectedPost() (admin.BBSPostDTO, bool) {
 }
 
 func (s *threadsTabState) rebuildDetail(theme ui.Theme) {
+	s.rebuildDetailWithScroll(theme, true)
+}
+
+func (s *threadsTabState) rebuildDetailKeepScroll(theme ui.Theme) {
+	s.rebuildDetailWithScroll(theme, false)
+}
+
+func (s *threadsTabState) rebuildDetailWithScroll(theme ui.Theme, resetScroll bool) {
 	wrapW := max(s.detailVP.Width(), 1)
 	if s.errMsg != "" && len(s.items) == 0 {
 		s.detailVP.SetContent(ui.WrapViewportText(theme.BadgeErr.Render("Error: "+s.errMsg), wrapW))
@@ -138,7 +148,9 @@ func (s *threadsTabState) rebuildDetail(theme ui.Theme) {
 			theme.MutedText.Render("Press [Enter] to view posts and inspect authors ([i]), [x] to archive."),
 		}
 		s.detailVP.SetContent(ui.WrapViewportText(strings.Join(lines, "\n"), wrapW))
-		s.detailVP.GotoTop()
+		if resetScroll {
+			s.detailVP.GotoTop()
+		}
 
 	case threadsLevelPosts:
 		post, ok := s.selectedPost()
@@ -181,16 +193,20 @@ func (s *threadsTabState) rebuildDetail(theme ui.Theme) {
 			lines = append(lines, "", theme.MutedText.Render("Press [i] to inspect author attribution (PermBBSModerate, audited)."))
 		}
 		s.detailVP.SetContent(ui.WrapViewportText(strings.Join(lines, "\n"), wrapW))
-		s.detailVP.GotoTop()
+		if resetScroll {
+			s.detailVP.GotoTop()
+		}
 	}
 }
 
 func (p *Panel) fetchGlobalThreadsCmd(client *adminclient.Client) tea.Cmd {
+	p.threads.listGen++
+	gen := p.threads.listGen
 	status := p.threads.currentStatus()
 	query := p.threads.appliedQuery
 	return func() tea.Msg {
 		if client == nil {
-			return globalThreadsLoadedMsg{Err: fmt.Errorf("admin client not initialized")}
+			return globalThreadsLoadedMsg{Gen: gen, Err: fmt.Errorf("admin client not initialized")}
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -199,7 +215,7 @@ func (p *Panel) fetchGlobalThreadsCmd(client *adminclient.Client) tea.Cmd {
 			Query:  query,
 			Limit:  100,
 		})
-		return globalThreadsLoadedMsg{Resp: resp, Err: err}
+		return globalThreadsLoadedMsg{Gen: gen, Resp: resp, Err: err}
 	}
 }
 
@@ -350,29 +366,28 @@ func (p *Panel) handleThreadsKey(m tea.KeyPressMsg, ctx ui.PanelContext) (tea.Cm
 				[]ui.FormField{
 					{Key: "reason", Label: "Abone Reason", Kind: ui.FieldText, Value: "moderator action", Placeholder: "reason"},
 				},
-				post.ID,
+				post,
 			), true
 		}
 	case "x":
-		var thID, thTitle string
+		var target admin.BBSThreadDTO
+		var hasTarget bool
 		if st.level == threadsLevelList {
-			if th, ok := st.selectedThread(); ok {
-				thID, thTitle = th.ID, th.Title
-			}
+			target, hasTarget = st.selectedThread()
 		} else if st.detail != nil {
-			thID, thTitle = st.detail.Thread.ID, st.detail.Thread.Title
+			target, hasTarget = st.detail.Thread, true
 		}
-		if thID != "" {
+		if hasTarget && target.ID != "" {
 			if !ctx.HasPerm(admin.PermBBSModerate) {
 				return ui.ShowToastCmd(ui.ToastWarn, "Permission bbs.moderate required"), true
 			}
 			p.confirmModal.Open(
 				"thread.archive",
 				"Archive Thread",
-				fmt.Sprintf("Thread: %s (%s)\nThis marks the thread as archived (dat-ochi).", thTitle, thID),
+				fmt.Sprintf("Thread: %s (%s)\nThis marks the thread as archived (dat-ochi).", target.Title, target.ID),
 				"Archive",
 				true,
-				thID,
+				target,
 			)
 			return nil, true
 		}
@@ -394,9 +409,13 @@ func (p *Panel) renderThreadsTab(width, bodyH int) string {
 		listInnerH = max((bodyH/2)-3, 3)
 		detailInnerH = max(bodyH-listInnerH-6, 4)
 	}
-	st.detailVP.SetWidth(max(detailW-4, 20))
-	st.detailVP.SetHeight(max(detailInnerH-1, 1))
-	st.rebuildDetail(p.theme)
+	vpW := max(detailW-4, 20)
+	vpH := max(detailInnerH-1, 1)
+	if st.detailVP.Width() != vpW || st.detailVP.Height() != vpH {
+		st.detailVP.SetWidth(vpW)
+		st.detailVP.SetHeight(vpH)
+		st.rebuildDetailKeepScroll(p.theme)
+	}
 
 	var topBar string
 	if st.level == threadsLevelList {

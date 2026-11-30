@@ -208,7 +208,17 @@ func TestAdminServer_BBSPostInspect_Guilds_Users_And_Prune(t *testing.T) {
 	if dryGuildPrune.MatchedCount != 1 || dryGuildPrune.DeletedCount != 0 || len(dryGuildPrune.Candidates) != 1 || dryGuildPrune.Candidates[0].ID != guildStale.String() {
 		t.Fatalf("unexpected guild prune dry-run: %+v", dryGuildPrune)
 	}
-	execGuildPrune, err := superCli.PruneGuilds(ctx, false)
+	if _, err := superCli.PruneGuilds(ctx, false); err == nil {
+		t.Fatal("expected 400 when executing PruneGuilds without candidate_ids")
+	}
+	// Unready guild in cache must fail closed with 503.
+	botClient.Caches.SetGuildUnready(snowflake.ID(999999), true)
+	if _, err := superCli.PruneGuilds(ctx, true); err == nil {
+		t.Fatal("expected 503 when guild cache has unready guilds")
+	}
+	botClient.Caches.SetGuildUnready(snowflake.ID(999999), false)
+
+	execGuildPrune, err := superCli.PruneGuilds(ctx, false, dryGuildPrune.CandidateIDs...)
 	if err != nil {
 		t.Fatalf("PruneGuilds execute failed: %v", err)
 	}

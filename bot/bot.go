@@ -183,6 +183,8 @@ func run() error {
 	component.AddCommands(commands.BuildRuntimeCommands(component, bbsSys)...)
 
 	ready := make(chan *events.Ready)
+	var readyShardsMu sync.RWMutex
+	readyShards := make(map[int]bool)
 
 	token := os.Getenv("DISCORD_TOKEN")
 	if token == "" {
@@ -214,6 +216,11 @@ func run() error {
 			bot.WithAsyncEventsEnabled(),
 			bot.WithListeners(
 				bot.NewListenerChan(ready),
+				bot.NewListenerFunc(func(e *events.GuildsReady) {
+					readyShardsMu.Lock()
+					readyShards[e.ShardID()] = true
+					readyShardsMu.Unlock()
+				}),
 			),
 		),
 	)
@@ -227,7 +234,25 @@ func run() error {
 
 	var adminDone chan struct{}
 	if config.Admin.Enabled {
-		adminSrv, adminErr := initAdminServer(component, config, gormDB, client, bbsSys, logHub, version, startedAt)
+		guildsReadyFn := func() bool {
+			if client == nil || client.Caches == nil || client.ShardManager == nil {
+				return false
+			}
+			if client.Caches.UnreadyGuildsLen() > 0 || len(client.Caches.UnavailableGuildIDs()) > 0 {
+				return false
+			}
+			readyShardsMu.RLock()
+			defer readyShardsMu.RUnlock()
+			shardCount := 0
+			for shard := range client.ShardManager.Shards() {
+				shardCount++
+				if shard.Status() != gateway.StatusReady || !readyShards[shard.ShardID()] {
+					return false
+				}
+			}
+			return shardCount > 0
+		}
+		adminSrv, adminErr := initAdminServer(component, config, gormDB, client, bbsSys, logHub, version, startedAt, guildsReadyFn)
 		if adminErr != nil {
 			slog.Error("管理APIサーバーの初期化に失敗したため管理APIを無効化します", slog.Any("error", adminErr))
 		} else {
@@ -335,6 +360,7 @@ func initAdminServer(
 	logHub *admin.LogHub,
 	ver string,
 	startedAt time.Time,
+	guildsReady func() bool,
 ) (*admin.Server, error) {
 	if config == nil {
 		return nil, fmt.Errorf("設定が空です")
@@ -356,6 +382,7 @@ func initAdminServer(
 		LogHub:      logHub,
 		Version:     ver,
 		StartedAt:   startedAt,
+		GuildsReady: guildsReady,
 	})
 }
 

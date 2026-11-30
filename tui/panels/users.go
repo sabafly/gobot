@@ -47,6 +47,7 @@ const (
 )
 
 type usersLoadedMsg struct {
+	Gen  uint64
 	Resp admin.UsersResponse
 	Err  error
 }
@@ -87,6 +88,7 @@ type UsersPanel struct {
 	selectedID       string
 	detail           *admin.UserDetailResponse
 	detailVP         viewport.Model
+	listGen          uint64
 	loadingList      bool
 	loadingDetail    bool
 	mutating         bool
@@ -158,73 +160,11 @@ func (p *UsersPanel) Init(ctx ui.PanelContext) tea.Cmd {
 }
 
 func (p *UsersPanel) Update(msg tea.Msg, ctx ui.PanelContext) (ui.Panel, tea.Cmd) {
-	if p.formModal.Active {
-		submitted, canceled, tag, vals, payload, cmd := p.formModal.Update(msg)
-		if canceled {
-			return p, cmd
-		}
-		if submitted {
-			switch tag {
-			case userModalEditTag:
-				uid, _ := payload.(string)
-				loc := strings.TrimSpace(vals["locale"])
-				dm := vals["dm_enabled"] == "true"
-				xpVal, err := strconv.ParseInt(strings.TrimSpace(vals["xp"]), 10, 64)
-				if err != nil || xpVal < 0 {
-					return p, ui.ShowToastCmd(ui.ToastError, "XP must be a non-negative integer")
-				}
-				p.mutating = true
-				return p, p.updateUserCmd(ctx.Client, uid, admin.UpdateUserRequest{
-					Locale:    &loc,
-					DMEnabled: &dm,
-					XP:        &xpVal,
-				})
-			case userModalPruneFormTag:
-				xpZero := vals["xp_zero_only"] == "true"
-				days := 0
-				if raw := strings.TrimSpace(vals["older_than_days"]); raw != "" {
-					v, err := strconv.Atoi(raw)
-					if err != nil || v < 0 {
-						return p, ui.ShowToastCmd(ui.ToastError, "Older Than Days must be >= 0")
-					}
-					days = v
-				}
-				p.mutating = true
-				return p, p.pruneUsersCmd(ctx.Client, admin.UserPruneRequest{
-					DryRun:        true,
-					XPZeroOnly:    &xpZero,
-					OlderThanDays: days,
-				})
-			}
-		}
-		return p, cmd
-	}
-
-	if p.confirmModal.Active {
-		confirmed, canceled, tag, payload := p.confirmModal.Update(msg)
-		if canceled {
-			return p, nil
-		}
-		if confirmed {
-			switch tag {
-			case userModalDeleteTag:
-				if u, ok := payload.(admin.UserSummary); ok {
-					p.mutating = true
-					return p, p.deleteUserCmd(ctx.Client, u.ID)
-				}
-			case userModalPruneExecTag:
-				if req, ok := payload.(admin.UserPruneRequest); ok {
-					req.DryRun = false
-					p.mutating = true
-					return p, p.pruneUsersCmd(ctx.Client, req)
-				}
-			}
-		}
-		return p, nil
-	}
-
 	switch m := msg.(type) {
 	case usersLoadedMsg:
+		if m.Gen != p.listGen {
+			return p, nil
+		}
 		p.loadingList = false
 		if m.Err != nil {
 			if adminclient.IsUnauthorized(m.Err) {
@@ -351,12 +291,81 @@ func (p *UsersPanel) Update(msg tea.Msg, ctx ui.PanelContext) (ui.Panel, tea.Cmd
 			)
 			return p, nil
 		}
+		p.offset = 0
 		p.loadingList = true
 		return p, tea.Batch(
 			p.fetchUsersCmd(ctx.Client, p.appliedQuery, 0),
 			ui.ShowToastCmd(ui.ToastSuccess, fmt.Sprintf("Pruned %d orphan users", m.Resp.DeletedCount)),
 		)
 
+	}
+
+	if p.formModal.Active {
+		submitted, canceled, tag, vals, payload, cmd := p.formModal.Update(msg)
+		if canceled {
+			return p, cmd
+		}
+		if submitted {
+			switch tag {
+			case userModalEditTag:
+				uid, _ := payload.(string)
+				loc := strings.TrimSpace(vals["locale"])
+				dm := vals["dm_enabled"] == "true"
+				xpVal, err := strconv.ParseInt(strings.TrimSpace(vals["xp"]), 10, 64)
+				if err != nil || xpVal < 0 {
+					return p, ui.ShowToastCmd(ui.ToastError, "XP must be a non-negative integer")
+				}
+				p.mutating = true
+				return p, p.updateUserCmd(ctx.Client, uid, admin.UpdateUserRequest{
+					Locale:    &loc,
+					DMEnabled: &dm,
+					XP:        &xpVal,
+				})
+			case userModalPruneFormTag:
+				xpZero := vals["xp_zero_only"] == "true"
+				days := 0
+				if raw := strings.TrimSpace(vals["older_than_days"]); raw != "" {
+					v, err := strconv.Atoi(raw)
+					if err != nil || v < 0 {
+						return p, ui.ShowToastCmd(ui.ToastError, "Older Than Days must be >= 0")
+					}
+					days = v
+				}
+				p.mutating = true
+				return p, p.pruneUsersCmd(ctx.Client, admin.UserPruneRequest{
+					DryRun:        true,
+					XPZeroOnly:    &xpZero,
+					OlderThanDays: days,
+				})
+			}
+		}
+		return p, cmd
+	}
+
+	if p.confirmModal.Active {
+		confirmed, canceled, tag, payload := p.confirmModal.Update(msg)
+		if canceled {
+			return p, nil
+		}
+		if confirmed {
+			switch tag {
+			case userModalDeleteTag:
+				if u, ok := payload.(admin.UserSummary); ok {
+					p.mutating = true
+					return p, p.deleteUserCmd(ctx.Client, u.ID)
+				}
+			case userModalPruneExecTag:
+				if req, ok := payload.(admin.UserPruneRequest); ok {
+					req.DryRun = false
+					p.mutating = true
+					return p, p.pruneUsersCmd(ctx.Client, req)
+				}
+			}
+		}
+		return p, nil
+	}
+
+	switch m := msg.(type) {
 	case tea.KeyPressMsg:
 		if p.searching {
 			switch m.String() {
@@ -653,14 +662,16 @@ func (p *UsersPanel) rebuildDetail() {
 }
 
 func (p *UsersPanel) fetchUsersCmd(client *adminclient.Client, query string, offset int) tea.Cmd {
+	p.listGen++
+	gen := p.listGen
 	return func() tea.Msg {
 		if client == nil {
-			return usersLoadedMsg{Err: fmt.Errorf("admin client not initialized")}
+			return usersLoadedMsg{Gen: gen, Err: fmt.Errorf("admin client not initialized")}
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		resp, err := client.ListUsers(ctx, query, usersPageSize, offset)
-		return usersLoadedMsg{Resp: resp, Err: err}
+		return usersLoadedMsg{Gen: gen, Resp: resp, Err: err}
 	}
 }
 

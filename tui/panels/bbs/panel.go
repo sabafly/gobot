@@ -607,6 +607,9 @@ func (p *Panel) handleAsyncMsg(msg tea.Msg, ctx ui.PanelContext) (tea.Cmd, bool)
 		return tea.Batch(p.fetchBoardsCmd(ctx.Client), p.fetchStatsCmd(ctx.Client), ui.ShowToastCmd(ui.ToastSuccess, "Board deleted")), true
 
 	case globalThreadsLoadedMsg:
+		if m.Gen != p.threads.listGen {
+			return nil, true
+		}
 		p.threads.loading = false
 		p.threads.loaded = true
 		if m.Err != nil {
@@ -626,6 +629,9 @@ func (p *Panel) handleAsyncMsg(msg tea.Msg, ctx ui.PanelContext) (tea.Cmd, bool)
 		return nil, true
 
 	case globalThreadDetailLoadedMsg:
+		if th, ok := p.threads.selectedThread(); !ok || th.ID != m.ThreadID {
+			return nil, true
+		}
 		p.threads.loading = false
 		if m.Err != nil {
 			if adminclient.IsUnauthorized(m.Err) {
@@ -646,8 +652,13 @@ func (p *Panel) handleAsyncMsg(msg tea.Msg, ctx ui.PanelContext) (tea.Cmd, bool)
 
 	case postInspectedMsg:
 		if m.FromThreadsTab {
+			post, ok := p.threads.selectedPost()
+			if !ok || post.ID != m.PostID {
+				return nil, true
+			}
 			p.threads.inspecting = false
 			if m.Err != nil {
+				p.threads.rebuildDetailKeepScroll(p.theme)
 				if adminclient.IsUnauthorized(m.Err) {
 					return func() tea.Msg { return ui.UnauthorizedMsg{Err: m.Err} }, true
 				}
@@ -655,11 +666,16 @@ func (p *Panel) handleAsyncMsg(msg tea.Msg, ctx ui.PanelContext) (tea.Cmd, bool)
 			}
 			resp := m.Resp
 			p.threads.inspect = &resp
-			p.threads.rebuildDetail(p.theme)
+			p.threads.rebuildDetailKeepScroll(p.theme)
 			return ui.ShowToastCmd(ui.ToastInfo, "Post attribution inspected (audited)"), true
+		}
+		post, ok := p.boards.selectedPost()
+		if !ok || post.ID != m.PostID {
+			return nil, true
 		}
 		p.boards.postInspecting = false
 		if m.Err != nil {
+			p.boards.rebuildDetail(p.theme)
 			if adminclient.IsUnauthorized(m.Err) {
 				return func() tea.Msg { return ui.UnauthorizedMsg{Err: m.Err} }, true
 			}
