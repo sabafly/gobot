@@ -62,15 +62,17 @@ func buildCommand() *generic.Command {
 		Namespace: "role",
 		CommandCreate: []discord.ApplicationCommandCreate{
 			discord.SlashCommandCreate{
-				Name:        "role",
-				Description: "role",
+				Name:                     "role",
+				Description:              "Manage roles and role panels",
+				DescriptionLocalizations: i18n.TranslateTextMap("components.role.command.description"),
 				Contexts: []discord.InteractionContextType{
 					discord.InteractionContextTypeGuild,
 				},
 				Options: []discord.ApplicationCommandOption{
 					discord.ApplicationCommandOptionSubCommandGroup{
-						Name:        "panel",
-						Description: "panel",
+						Name:                     "panel",
+						Description:              "Manage role panels",
+						DescriptionLocalizations: i18n.TranslateTextMap("components.role.panel.command.description"),
 						Options: []discord.ApplicationCommandOptionSubCommand{
 							{
 								Name:                     "create",

@@ -56,8 +56,9 @@ func buildCommand() *generic.Command {
 		Namespace: "play",
 		CommandCreate: []discord.ApplicationCommandCreate{
 			discord.SlashCommandCreate{
-				Name:        "play",
-				Description: "Play some games with your friends!",
+				Name:                     "play",
+				Description:              "Play some games with your friends!",
+				DescriptionLocalizations: i18n.TranslateTextMap("command.play.description"),
 				IntegrationTypes: []discord.ApplicationIntegrationType{
 					discord.ApplicationIntegrationTypeGuildInstall,
 				},
@@ -95,12 +96,12 @@ func buildCommand() *generic.Command {
 					},
 					discord.ApplicationCommandOptionSubCommand{
 						Name:                     "chinchiro",
-						Description:              "チンチロリンをマルチプレイで開始します",
+						Description:              "Start a multiplayer Chinchiro game",
 						DescriptionLocalizations: i18n.TranslateTextMap("command.play.chinchiro.description"),
 						Options: []discord.ApplicationCommandOption{
 							discord.ApplicationCommandOptionInt{
 								Name:                     "bet",
-								Description:              "掛け金を指定します (デフォルト: 10)",
+								Description:              "Bet amount (default: 10)",
 								DescriptionLocalizations: i18n.TranslateTextMap("command.play.chinchiro.option.bet.description"),
 								Required:                 false,
 								MinValue:                 new(1),

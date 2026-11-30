@@ -36,10 +36,10 @@ func TestGenerate_PublicCommandsBilingual(t *testing.T) {
 		t.Fatalf("write stale file failed: %v", err)
 	}
 
-	defs := commands.PublicDefinitions()
-	if err := generate("../../locales", outDir, defs); err != nil {
+	if err := generate("../../locales", outDir, commands.PublicDefinitions); err != nil {
 		t.Fatalf("generate failed: %v", err)
 	}
+	defs := commands.PublicDefinitions()
 
 	if _, err := os.Stat(stale); !os.IsNotExist(err) {
 		t.Fatalf("expected stale markdown file to be removed, err=%v", err)

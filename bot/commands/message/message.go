@@ -79,15 +79,17 @@ func buildCommand() *generic.Command {
 		Namespace: "message",
 		CommandCreate: []discord.ApplicationCommandCreate{
 			discord.SlashCommandCreate{
-				Name:        "message",
-				Description: "message",
+				Name:                     "message",
+				Description:              "Manage message features (suffixes, pins, reminders)",
+				DescriptionLocalizations: i18n.TranslateTextMap("components.message.command.description"),
 				Contexts: []discord.InteractionContextType{
 					discord.InteractionContextTypeGuild,
 				},
 				Options: []discord.ApplicationCommandOption{
 					discord.ApplicationCommandOptionSubCommandGroup{
-						Name:        "suffix",
-						Description: "suffix",
+						Name:                     "suffix",
+						Description:              "Manage member message suffixes",
+						DescriptionLocalizations: i18n.TranslateTextMap("components.message.suffix.command.description"),
 						Options: []discord.ApplicationCommandOptionSubCommand{
 							{
 								Name:                     "set",
@@ -194,58 +196,68 @@ func buildCommand() *generic.Command {
 								},
 							},
 							{
-								Name:        "check",
-								Description: "check member's suffix",
+								Name:                     "check",
+								Description:              "Check a member's suffix",
+								DescriptionLocalizations: i18n.TranslateTextMap("components.message.suffix.check.command.description"),
 								Options: []discord.ApplicationCommandOption{
 									discord.ApplicationCommandOptionUser{
-										Name:        "target",
-										Description: "target",
-										Required:    false,
+										Name:                     "target",
+										Description:              "Target user",
+										DescriptionLocalizations: i18n.TranslateTextMap("components.message.suffix.check.command.options.target.description"),
+										Required:                 false,
 									},
 								},
 							},
 						},
 					},
 					discord.ApplicationCommandOptionSubCommandGroup{
-						Name:        "pin",
-						Description: "pin",
+						Name:                     "pin",
+						Description:              "Manage auto-reposted pinned messages",
+						DescriptionLocalizations: i18n.TranslateTextMap("components.message.pin.command.description"),
 						Options: []discord.ApplicationCommandOptionSubCommand{
 							{
-								Name:        "create",
-								Description: "create pinned message",
+								Name:                     "create",
+								Description:              "Create a pinned message",
+								DescriptionLocalizations: i18n.TranslateTextMap("components.message.pin.create.command.description"),
 							},
 							{
-								Name:        "delete",
-								Description: "delete pinned message",
+								Name:                     "delete",
+								Description:              "Delete a pinned message",
+								DescriptionLocalizations: i18n.TranslateTextMap("components.message.pin.delete.command.description"),
 							},
 						},
 					},
 					discord.ApplicationCommandOptionSubCommandGroup{
-						Name:        "remind",
-						Description: "remind",
+						Name:                     "remind",
+						Description:              "Manage message reminders",
+						DescriptionLocalizations: i18n.TranslateTextMap("components.message.remind.command.description"),
 						Options: []discord.ApplicationCommandOptionSubCommand{
 							{
-								Name:        "set",
-								Description: "set remind",
+								Name:                     "set",
+								Description:              "Set a reminder",
+								DescriptionLocalizations: i18n.TranslateTextMap("components.message.remind.set.command.description"),
 								Options: []discord.ApplicationCommandOption{
 									discord.ApplicationCommandOptionString{
-										Name:        "time",
-										Description: "format 2023-01-23 15:16",
-										MinLength:   new(1),
-										MaxLength:   new(16),
-										Required:    true,
+										Name:                     "time",
+										Description:              "Reminder time (format: 2023-01-23 15:16)",
+										DescriptionLocalizations: i18n.TranslateTextMap("components.message.remind.set.command.options.time.description"),
+										MinLength:                new(1),
+										MaxLength:                new(16),
+										Required:                 true,
 									},
 								},
 							},
 							{
-								Name:        "cancel",
-								Description: "cancel remind",
+								Name:                     "cancel",
+								Description:              "Cancel a reminder",
+								DescriptionLocalizations: i18n.TranslateTextMap("components.message.remind.cancel.command.description"),
 								Options: []discord.ApplicationCommandOption{
 									discord.ApplicationCommandOptionString{
-										Name:         "remind",
-										Description:  "remind name",
-										Autocomplete: true,
-										Required:     true,
+										Name:                     "remind",
+										Description:              "Reminder to cancel",
+										DescriptionLocalizations: i18n.TranslateTextMap("components.message.remind.cancel.command.options.remind.description"),
+										Autocomplete:             true,
+										Required:                 true,
 									},
 								},
 							},
