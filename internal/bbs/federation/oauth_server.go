@@ -376,7 +376,7 @@ func (m *oauthManager) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 
 	peer, ok := m.srv.peerByID(clientID)
 	if !ok {
-		renderStatusPage(w, http.StatusBadRequest, false, "連携エラー / Invalid Client", "指定された client_id (peer) が登録されていません。", clientID)
+		renderStatusPage(w, http.StatusBadRequest, false, "連携エラー / Invalid Client", "指定された連携先クライアントが登録されていません。", clientID)
 		return
 	}
 	if !peer.AllowWrite && !peer.EffectiveAllowReport() {
@@ -384,7 +384,7 @@ func (m *oauthManager) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if redirectURI == "" || !slices.Contains(peer.RedirectURIs, redirectURI) {
-		renderStatusPage(w, http.StatusBadRequest, false, "リダイレクト先不正 / Invalid Redirect URI", "redirect_uri が本番側で許可された URI と一致しません。", "")
+		renderStatusPage(w, http.StatusBadRequest, false, "リダイレクト先不正 / Invalid Redirect URI", "redirect_uri が許可された URI と一致しません。", "")
 		return
 	}
 	if responseType != "code" {
@@ -534,7 +534,7 @@ func (m *oauthManager) handleDiscordCallback(w http.ResponseWriter, r *http.Requ
 	}
 	if banned {
 		deleteTx()
-		renderStatusPage(w, http.StatusForbidden, false, "利用制限中 / Globally Banned", "この Discord アカウントは本番掲示板でグローバル規制中のため連携を許可できません。", "")
+		renderStatusPage(w, http.StatusForbidden, false, "利用制限中 / Globally Banned", "この Discord アカウントはこの掲示板でグローバル規制中のため連携を許可できません。", "")
 		return
 	}
 
@@ -633,7 +633,7 @@ func (m *oauthManager) renderConsentForm(w http.ResponseWriter, r *http.Request,
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'")
+	w.Header().Set("Content-Security-Policy", consentFormActionCSP(tx.RedirectURI))
 	w.WriteHeader(http.StatusOK)
 	_ = consentPageTmpl.Execute(w, map[string]any{
 		"ActionURL":      m.srv.basePath + "/api/v1/bbs/federation/oauth/consent",
@@ -708,7 +708,7 @@ func (m *oauthManager) handleConsentPost(w http.ResponseWriter, r *http.Request)
 		delete(m.txByID, tx.TxID)
 		m.mu.Unlock()
 		m.clearSessionCookie(w)
-		renderStatusPage(w, http.StatusForbidden, false, "利用制限中 / Globally Banned", "この Discord アカウントは本番掲示板でグローバル規制中です。", "")
+		renderStatusPage(w, http.StatusForbidden, false, "利用制限中 / Globally Banned", "この Discord アカウントはこの掲示板でグローバル規制中です。", "")
 		return
 	}
 
@@ -1137,7 +1137,7 @@ var consentPageTmpl = template.Must(template.New("fed_consent").Parse(`<!DOCTYPE
     <div class="meta">
       <div><strong>認証済み Discord アカウント:</strong> {{.UserName}}</div>
       <div><strong>委譲先インスタンス:</strong> {{.PeerName}} (<code>{{.PeerID}}</code>)</div>
-      <div><strong>本番ポリシーバージョン:</strong> <code>{{.PolicyVersion}}</code></div>
+      <div><strong>ポリシーバージョン:</strong> <code>{{.PolicyVersion}}</code></div>
       <div><strong>要求される権限:</strong>
         <ul class="scopes">
           {{if .AllowWrite}}<li>グローバル板でのスレッド作成およびレス投稿</li>{{end}}
@@ -1161,14 +1161,14 @@ var consentPageTmpl = template.Must(template.New("fed_consent").Parse(`<!DOCTYPE
       <input type="hidden" name="tx" value="{{.TxID}}" />
       <input type="hidden" name="csrf_token" value="{{.CSRFToken}}" />
 
-      <label class="check"><input type="checkbox" name="agree_terms" value="on" /> <span>本番インスタンスの利用規約に同意します（必須）</span></label>
-      <label class="check"><input type="checkbox" name="agree_guidelines" value="on" /> <span>本番インスタンスのコミュニティガイドラインに同意します（必須）</span></label>
-      <label class="check"><input type="checkbox" name="agree_privacy" value="on" /> <span>本番インスタンスのプライバシーポリシーに同意します（必須）</span></label>
+      <label class="check"><input type="checkbox" name="agree_terms" value="on" /> <span>このインスタンスの利用規約に同意します（必須）</span></label>
+      <label class="check"><input type="checkbox" name="agree_guidelines" value="on" /> <span>このインスタンスのコミュニティガイドラインに同意します（必須）</span></label>
+      <label class="check"><input type="checkbox" name="agree_privacy" value="on" /> <span>このインスタンスのプライバシーポリシーに同意します（必須）</span></label>
       <label class="check"><input type="checkbox" name="agree_delegate" value="on" /> <span>外部インスタンス <strong>{{.PeerName}}</strong> が私に代わってグローバル板へ投稿・通報することを許可します（必須・/bbs policy からいつでも解除可能）</span></label>
 
       {{if .ShowCapsOption}}
       <div class="caps-box">
-        <label class="check"><input type="checkbox" name="agree_caps" value="on" /> <span><strong>[任意]</strong> 本番で所持しているキャップ（★: {{.CapNames}}）の利用もこのインスタンスに許可する</span></label>
+        <label class="check"><input type="checkbox" name="agree_caps" value="on" /> <span><strong>[任意]</strong> このインスタンスで所持しているキャップ（★: {{.CapNames}}）の利用も委譲先に許可する</span></label>
       </div>
       {{end}}
 
@@ -1180,6 +1180,17 @@ var consentPageTmpl = template.Must(template.New("fed_consent").Parse(`<!DOCTYPE
   </div>
 </body>
 </html>`))
+
+func consentFormActionCSP(redirectURI string) string {
+	formAction := "'self'"
+	if u, err := url.Parse(strings.TrimSpace(redirectURI)); err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" {
+		origin := u.Scheme + "://" + u.Host
+		if !strings.ContainsAny(origin, " \t\r\n;,") {
+			formAction = "'self' " + origin
+		}
+	}
+	return "default-src 'none'; style-src 'unsafe-inline'; form-action " + formAction
+}
 
 func renderStatusPage(w http.ResponseWriter, statusCode int, success bool, heading, message, detail string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
