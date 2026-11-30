@@ -255,7 +255,7 @@ func (gc *Command) CommandHandler() func(event *events.ApplicationCommandInterac
 			return err
 		}
 		if c := permissionCheck(gc.component.Ctx(), event, gc.component, cmd.Permissions(), cmd.DiscordPermission()); !c {
-			if err := noPermissionMessage(event, cmd.Permissions()); err != nil {
+			if err := NoPermissionMessage(event, cmd.Permissions()); err != nil {
 				createErrorMessage(errors.NewError(err), event)
 				return err
 			}
@@ -282,7 +282,7 @@ func (gc *Command) ComponentHandler() func(event *events.ComponentInteractionCre
 			return fmt.Errorf("unknown handler: custom_id=%s", event.Data.CustomID())
 		}
 		if c := permissionCheck(gc.component.Ctx(), event, gc.component, cmd.Permissions(), cmd.DiscordPermission()); !c {
-			if err := noPermissionMessage(event, cmd.Permissions()); err != nil {
+			if err := NoPermissionMessage(event, cmd.Permissions()); err != nil {
 				createErrorMessage(errors.NewError(err), event)
 				return err
 			}
@@ -371,7 +371,7 @@ func (gc *Command) RegisterRoutes(r handler.Router) {
 			name := after
 			r.MessageCommand("/"+name, func(data discord.MessageCommandInteractionData, e *handler.CommandEvent) error {
 				if hasPerms && !permissionCheck(e.Ctx, e, gc.component, perms, dPerm) {
-					return noPermissionMessage(e, perms)
+					return NoPermissionMessage(e, perms)
 				}
 				if err := c.Handler()(gc.component, e.ApplicationCommandInteractionCreate); err != nil {
 					CreateErrorMessage(err, e)
@@ -383,7 +383,7 @@ func (gc *Command) RegisterRoutes(r handler.Router) {
 			name := after
 			r.UserCommand("/"+name, func(data discord.UserCommandInteractionData, e *handler.CommandEvent) error {
 				if hasPerms && !permissionCheck(e.Ctx, e, gc.component, perms, dPerm) {
-					return noPermissionMessage(e, perms)
+					return NoPermissionMessage(e, perms)
 				}
 				if err := c.Handler()(gc.component, e.ApplicationCommandInteractionCreate); err != nil {
 					CreateErrorMessage(err, e)
@@ -398,7 +398,7 @@ func (gc *Command) RegisterRoutes(r handler.Router) {
 			}
 			r.SlashCommand(cleanPattern, func(data discord.SlashCommandInteractionData, e *handler.CommandEvent) error {
 				if hasPerms && !permissionCheck(e.Ctx, e, gc.component, perms, dPerm) {
-					return noPermissionMessage(e, perms)
+					return NoPermissionMessage(e, perms)
 				}
 				if err := c.Handler()(gc.component, e.ApplicationCommandInteractionCreate); err != nil {
 					CreateErrorMessage(err, e)
@@ -423,7 +423,7 @@ func (gc *Command) RegisterRoutes(r handler.Router) {
 
 		r.Component(cleanPattern, func(e *handler.ComponentEvent) error {
 			if hasPerms && !permissionCheck(e.Ctx, e, gc.component, perms, dPerm) {
-				return noPermissionMessage(e, perms)
+				return NoPermissionMessage(e, perms)
 			}
 			if err := c.Handler()(gc.component, e.ComponentInteractionCreate); err != nil {
 				CreateErrorMessage(err, e)

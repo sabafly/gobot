@@ -23,7 +23,6 @@ package setting
 import (
 	stderrors "errors"
 	"log/slog"
-	"strings"
 	"sync"
 	"time"
 
@@ -64,469 +63,89 @@ func buildCommand() *generic.Command {
 		CommandCreate: []discord.ApplicationCommandCreate{
 			discord.SlashCommandCreate{
 				Name:                     "settings",
-				Description:              "view settings",
+				Description:              "View or modify server settings",
 				DescriptionLocalizations: i18n.TranslateTextMap("components.settings"),
 				Contexts: []discord.InteractionContextType{
 					discord.InteractionContextTypeGuild,
 				},
 			},
-			discord.SlashCommandCreate{
-				Name:        "setting",
-				Description: "setting",
-				Contexts: []discord.InteractionContextType{
-					discord.InteractionContextTypeGuild,
-				},
-				Options: []discord.ApplicationCommandOption{
-					discord.ApplicationCommandOptionSubCommandGroup{
-						Name:        "bump",
-						Description: "bump",
-						Options: []discord.ApplicationCommandOptionSubCommand{
-							{
-								Name:                     "toggle",
-								Description:              "toggle",
-								DescriptionLocalizations: i18n.TranslateTextMap("components.setting.bump.toggle"),
-							},
-							{
-								Name:                     "message",
-								Description:              "set message",
-								DescriptionLocalizations: i18n.TranslateTextMap("components.setting.bump.message"),
-							},
-							{
-								Name:                     "mention",
-								Description:              "set mention target",
-								DescriptionLocalizations: i18n.TranslateTextMap("components.setting.bump.mention"),
-								Options: []discord.ApplicationCommandOption{
-									discord.ApplicationCommandOptionRole{
-										Name:                     "target",
-										Description:              "target role",
-										DescriptionLocalizations: i18n.TranslateTextMap("components.setting.mention.target"),
-									},
-								},
-							},
-						},
-					},
-					discord.ApplicationCommandOptionSubCommandGroup{
-						Name:        "up",
-						Description: "up",
-						Options: []discord.ApplicationCommandOptionSubCommand{
-							{
-								Name:                     "toggle",
-								Description:              "toggle",
-								DescriptionLocalizations: i18n.TranslateTextMap("components.setting.up.toggle"),
-							},
-							{
-								Name:                     "message",
-								Description:              "set message",
-								DescriptionLocalizations: i18n.TranslateTextMap("components.setting.up.message"),
-							},
-							{
-								Name:                     "mention",
-								Description:              "set mention target",
-								DescriptionLocalizations: i18n.TranslateTextMap("components.setting.up.mention"),
-								Options: []discord.ApplicationCommandOption{
-									discord.ApplicationCommandOptionRole{
-										Name:                     "target",
-										Description:              "target role",
-										DescriptionLocalizations: i18n.TranslateTextMap("components.setting.mention.target"),
-									},
-								},
-							},
-						},
-					},
-					discord.ApplicationCommandOptionSubCommandGroup{
-						Name:        "leveling",
-						Description: "leveling",
-						Options: []discord.ApplicationCommandOptionSubCommand{
-							{
-								Name:                     "toggle",
-								Description:              "toggle leveling",
-								DescriptionLocalizations: i18n.TranslateTextMap("components.setting.leveling.toggle"),
-							},
-						},
-					},
-					discord.ApplicationCommandOptionSubCommand{
-						Name:                     "locale",
-						Description:              "override guild language",
-						DescriptionLocalizations: i18n.TranslateTextMap("components.setting.locale"),
-						Options: []discord.ApplicationCommandOption{
-							discord.ApplicationCommandOptionString{
-								Name:                     "locale",
-								Description:              "language to use for this server (omit or select auto to reset)",
-								DescriptionLocalizations: i18n.TranslateTextMap("components.setting.locale.option"),
-								Required:                 false,
-								Choices:                  buildLocaleChoices(),
-							},
-						},
-					},
-				},
-			},
 		},
 		CommandHandlers: map[string]generic.PermissionCommandHandler{
-			"/settings": generic.PCommandHandler{
-				Permission: []generic.Permission{
-					generic.PermissionString("setting.view"),
-				},
-				DiscordPerm: discord.PermissionManageGuild,
-				CommandHandler: func(c *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
-					g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
-					if err != nil {
-						return errors.NewError(err)
-					}
-					l := i18n.TranslateLayout(event.Locale(), "command.settings.view")
-					if err := event.CreateMessage(
-						discordutil.NewMessageBuilder().
-							SetIsComponentsV2(true).
-							SetComponents(i18n.BuildContext().
-								WithText("guild_name", g.Name).
-								WithText("guild_id", g.ID.String()).
-								WithText("guild_locale", formatGuildLocaleView(c, event, g)).
-								WithText("bump_enabled", builtin.Or(g.BumpEnabled, i18n.TranslateText(event.Locale(), "general.state.enabled"), i18n.TranslateText(event.Locale(), "general.state.disabled"))).
-								WithText("bump_mention", builtin.Or(g.BumpMention != nil, discord.RoleMention(builtin.NonNil(g.BumpMention)), i18n.TranslateText(event.Locale(), "general.value.none"))).
-								WithText("bump_message_title", g.BumpMessageTitle).
-								WithText("bump_message", g.BumpMessage).
-								WithText("bump_remind_message_title", g.BumpRemindMessageTitle).
-								WithText("bump_remind_message", g.BumpRemindMessage).
-								WithText("up_enabled", builtin.Or(g.UpEnabled, i18n.TranslateText(event.Locale(), "general.state.enabled"), i18n.TranslateText(event.Locale(), "general.state.disabled"))).
-								WithText("up_mention", builtin.Or(g.UpMention != nil, discord.RoleMention(builtin.NonNil(g.UpMention)), i18n.TranslateText(event.Locale(), "general.value.none"))).
-								WithText("up_message_title", g.UpMessageTitle).
-								WithText("up_message", g.UpMessage).
-								WithText("up_remind_message_title", g.UpRemindMessageTitle).
-								WithText("up_remind_message", g.UpRemindMessage).
-								WithText("leveling_enabled", builtin.Or(!g.LevelingDisabled, i18n.TranslateText(event.Locale(), "general.state.enabled"), i18n.TranslateText(event.Locale(), "general.state.disabled"))).
-								Translate(l)...).
-							BuildCreate(),
-					); err != nil {
-						return errors.NewError(err)
-					}
-					return nil
-				},
+			"/settings": generic.CommandHandler(handleSettingsCommand),
+		},
+		ComponentHandlers: map[string]generic.PermissionComponentHandler{
+			customIDTabGeneral: generic.ComponentHandler(handleTabSwitch(settingTabGeneral)),
+			customIDTabBump:    generic.ComponentHandler(handleTabSwitch(settingTabBump)),
+			customIDTabUp:      generic.ComponentHandler(handleTabSwitch(settingTabUp)),
+			customIDLocaleSelect: generic.PComponentHandler{
+				Permission:       []generic.Permission{generic.PermissionString("setting.locale")},
+				DiscordPerm:      discord.PermissionManageGuild,
+				ComponentHandler: handleLocaleSelect,
 			},
-			"/setting/bump/toggle": generic.PCommandHandler{
-				Permission: []generic.Permission{
-					generic.PermissionString("setting.bump.toggle"),
-				},
-				DiscordPerm: discord.PermissionManageGuild,
-				CommandHandler: func(c *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
-					g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
-					if err != nil {
-						return errors.NewError(err)
-					}
-					g.BumpEnabled = !g.BumpEnabled
-					if err := c.GormDB().Save(g).Error; err != nil {
-						return errors.NewError(err)
-					}
-
-					if err := event.CreateMessage(
-						discordutil.NewMessageBuilder().
-							SetContent(builtin.Or(g.BumpEnabled, i18n.TranslateText(event.Locale(), "components.setting.bump.toggle.enabled"), i18n.TranslateText(event.Locale(), "components.setting.bump.toggle.disabled"))).
-							BuildCreate(),
-					); err != nil {
-						return errors.NewError(err)
-					}
-					return nil
-				},
+			customIDLevelingEnable: generic.PComponentHandler{
+				Permission:       []generic.Permission{generic.PermissionString("setting.leveling.toggle")},
+				DiscordPerm:      discord.PermissionManageGuild,
+				ComponentHandler: handleLevelingSet(true),
 			},
-			"/setting/up/toggle": generic.PCommandHandler{
-				Permission: []generic.Permission{
-					generic.PermissionString("setting.up.toggle"),
-				},
-				DiscordPerm: discord.PermissionManageGuild,
-				CommandHandler: func(c *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
-					g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
-					if err != nil {
-						return errors.NewError(err)
-					}
-					g.UpEnabled = !g.UpEnabled
-					if err := c.GormDB().Save(g).Error; err != nil {
-						return errors.NewError(err)
-					}
-
-					if err := event.CreateMessage(
-						discordutil.NewMessageBuilder().
-							SetContent(builtin.Or(g.UpEnabled, i18n.TranslateText(event.Locale(), "components.setting.up.toggle.enabled"), i18n.TranslateText(event.Locale(), "components.setting.up.toggle.disabled"))).
-							BuildCreate(),
-					); err != nil {
-						return errors.NewError(err)
-					}
-					return nil
-				},
+			customIDLevelingDisable: generic.PComponentHandler{
+				Permission:       []generic.Permission{generic.PermissionString("setting.leveling.toggle")},
+				DiscordPerm:      discord.PermissionManageGuild,
+				ComponentHandler: handleLevelingSet(false),
 			},
-			"/setting/bump/mention": generic.PCommandHandler{
-				Permission: []generic.Permission{
-					generic.PermissionString("setting.bump.mention"),
-				},
-				DiscordPerm: discord.PermissionManageGuild,
-				CommandHandler: func(c *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
-					g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
-					if err != nil {
-						return errors.NewError(err)
-					}
-					if r, ok := event.SlashCommandInteractionData().OptRole("target"); ok {
-						g.BumpMention = &r.ID
-					} else {
-						g.BumpMention = nil
-					}
-					if err := c.GormDB().Save(g).Error; err != nil {
-						return errors.NewError(err)
-					}
-
-					if err := event.CreateMessage(
-						discordutil.NewMessageBuilder().
-							SetContent(i18n.TranslateText(event.Locale(), "components.setting.bump.mention.used", map[string]any{
-								"role": builtin.Or(g.BumpMention != nil,
-									discord.RoleMention(builtin.NonNil(g.BumpMention)),
-									"`"+i18n.TranslateText(event.Locale(), "components.setting.mention.none")+"`",
-								),
-							})).
-							BuildCreate(),
-					); err != nil {
-						return errors.NewError(err)
-					}
-					return nil
-				},
+			customIDBumpEnable: generic.PComponentHandler{
+				Permission:       []generic.Permission{generic.PermissionString("setting.bump.toggle")},
+				DiscordPerm:      discord.PermissionManageGuild,
+				ComponentHandler: handleBumpSet(true),
 			},
-			"/setting/up/mention": generic.PCommandHandler{
-				Permission: []generic.Permission{
-					generic.PermissionString("setting.up.mention"),
-				},
-				DiscordPerm: discord.PermissionManageGuild,
-				CommandHandler: func(c *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
-					g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
-					if err != nil {
-						return errors.NewError(err)
-					}
-					if r, ok := event.SlashCommandInteractionData().OptRole("target"); ok {
-						g.UpMention = &r.ID
-					} else {
-						g.UpMention = nil
-					}
-					if err := c.GormDB().Save(g).Error; err != nil {
-						return errors.NewError(err)
-					}
-
-					if err := event.CreateMessage(
-						discordutil.NewMessageBuilder().
-							SetContent(i18n.TranslateText(event.Locale(), "components.setting.up.mention.used", map[string]any{
-								"role": builtin.Or(g.UpMention != nil,
-									discord.RoleMention(builtin.NonNil(g.UpMention)),
-									"`"+i18n.TranslateText(event.Locale(), "components.setting.mention.none")+"`",
-								),
-							})).
-							BuildCreate(),
-					); err != nil {
-						return errors.NewError(err)
-					}
-					return nil
-				},
+			customIDBumpDisable: generic.PComponentHandler{
+				Permission:       []generic.Permission{generic.PermissionString("setting.bump.toggle")},
+				DiscordPerm:      discord.PermissionManageGuild,
+				ComponentHandler: handleBumpSet(false),
 			},
-			"/setting/bump/message": generic.PCommandHandler{
-				Permission: []generic.Permission{
-					generic.PermissionString("setting.bump.message"),
-				},
-				DiscordPerm: discord.PermissionManageGuild,
-				CommandHandler: func(c *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
-					g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
-					if err != nil {
-						return errors.NewError(err)
-					}
-					if err := event.Modal(
-						discordutil.NewModalCreateBuilder().
-							SetTitle(i18n.TranslateText(event.Locale(), "components.setting.bump.message.modal.title")).
-							SetCustomID("setting:bump_message").
-							SetComponents(
-								discord.NewLabel(i18n.TranslateText(event.Locale(), "components.setting.message.modal.message_title"),
-									discord.TextInputComponent{
-										CustomID:  "message_title",
-										Style:     discord.TextInputStyleShort,
-										MinLength: new(1),
-										MaxLength: 30,
-										Required:  true,
-										Value:     g.BumpMessageTitle,
-									},
-								),
-								discord.NewLabel(i18n.TranslateText(event.Locale(), "components.setting.message.modal.message"),
-									discord.TextInputComponent{
-										CustomID:  "message",
-										Style:     discord.TextInputStyleParagraph,
-										MinLength: new(1),
-										MaxLength: 300,
-										Required:  true,
-										Value:     g.BumpMessage,
-									},
-								),
-								discord.NewLabel(i18n.TranslateText(event.Locale(), "components.setting.message.modal.remind.message_title"),
-									discord.TextInputComponent{
-										CustomID:  "remind.message_title",
-										Style:     discord.TextInputStyleShort,
-										MinLength: new(1),
-										MaxLength: 30,
-										Required:  true,
-										Value:     g.BumpRemindMessageTitle,
-									},
-								),
-								discord.NewLabel(i18n.TranslateText(event.Locale(), "components.setting.message.modal.remind.message"),
-									discord.TextInputComponent{
-										CustomID:  "remind.message",
-										Style:     discord.TextInputStyleParagraph,
-										MinLength: new(1),
-										MaxLength: 300,
-										Required:  true,
-										Value:     g.BumpRemindMessage,
-									},
-								),
-							).
-							Build(),
-					); err != nil {
-						return errors.NewError(err)
-					}
-					return nil
-				},
+			customIDBumpMentionSelect: generic.PComponentHandler{
+				Permission:       []generic.Permission{generic.PermissionString("setting.bump.mention")},
+				DiscordPerm:      discord.PermissionManageGuild,
+				ComponentHandler: handleBumpMentionSelect,
 			},
-			"/setting/up/message": generic.PCommandHandler{
-				Permission: []generic.Permission{
-					generic.PermissionString("setting.up.message"),
-				},
-				DiscordPerm: discord.PermissionManageGuild,
-				CommandHandler: func(c *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
-					g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
-					if err != nil {
-						return errors.NewError(err)
-					}
-					if err := event.Modal(
-						discordutil.NewModalCreateBuilder().
-							SetTitle(i18n.TranslateText(event.Locale(), "components.setting.up.message.modal.title")).
-							SetCustomID("setting:up_message").
-							SetComponents(
-								discord.NewLabel(i18n.TranslateText(event.Locale(), "components.setting.message.modal.message_title"),
-									discord.TextInputComponent{
-										CustomID:  "message_title",
-										Style:     discord.TextInputStyleShort,
-										MinLength: new(1),
-										MaxLength: 30,
-										Required:  true,
-										Value:     g.UpMessageTitle,
-									},
-								),
-								discord.NewLabel(i18n.TranslateText(event.Locale(), "components.setting.message.modal.message"),
-									discord.TextInputComponent{
-										CustomID:  "message",
-										Style:     discord.TextInputStyleParagraph,
-										MinLength: new(1),
-										MaxLength: 300,
-										Required:  true,
-										Value:     g.UpMessage,
-									},
-								),
-								discord.NewLabel(i18n.TranslateText(event.Locale(), "components.setting.message.modal.remind.message_title"),
-									discord.TextInputComponent{
-										CustomID:  "remind.message_title",
-										Style:     discord.TextInputStyleShort,
-										MinLength: new(1),
-										MaxLength: 30,
-										Required:  true,
-										Value:     g.UpRemindMessageTitle,
-									},
-								),
-								discord.NewLabel(i18n.TranslateText(event.Locale(), "components.setting.message.modal.remind.message"),
-									discord.TextInputComponent{
-										CustomID:  "remind.message",
-										Style:     discord.TextInputStyleParagraph,
-										MinLength: new(1),
-										MaxLength: 300,
-										Required:  true,
-										Value:     g.UpRemindMessage,
-									},
-								),
-							).
-							Build(),
-					); err != nil {
-						return errors.NewError(err)
-					}
-					return nil
-				},
+			customIDBumpMentionClear: generic.PComponentHandler{
+				Permission:       []generic.Permission{generic.PermissionString("setting.bump.mention")},
+				DiscordPerm:      discord.PermissionManageGuild,
+				ComponentHandler: handleBumpMentionClear,
 			},
-			"/setting/welcome/set-channel": generic.PCommandHandler{
-				Permission: []generic.Permission{
-					generic.PermissionString("setting.welcome.set-channel"),
-				},
-				DiscordPerm: discord.PermissionManageGuild,
-				CommandHandler: func(c *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
-
-					return nil
-				},
+			customIDBumpMessageOpen: generic.PComponentHandler{
+				Permission:       []generic.Permission{generic.PermissionString("setting.bump.message")},
+				DiscordPerm:      discord.PermissionManageGuild,
+				ComponentHandler: handleOpenNoticeMessageModal(false),
 			},
-			"/setting/leveling/toggle": generic.PCommandHandler{
-				Permission: []generic.Permission{
-					generic.PermissionString("setting.leveling.toggle"),
-				},
-				DiscordPerm: discord.PermissionManageGuild,
-				CommandHandler: func(c *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
-					g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
-					if err != nil {
-						return errors.NewError(err)
-					}
-					g.LevelingDisabled = !g.LevelingDisabled
-					if err := c.GormDB().Save(g).Error; err != nil {
-						return errors.NewError(err)
-					}
-
-					if err := event.CreateMessage(
-						discordutil.NewMessageBuilder().
-							SetContent(builtin.Or(!g.LevelingDisabled, i18n.TranslateText(event.Locale(), "components.setting.leveling.enable.enabled"), i18n.TranslateText(event.Locale(), "components.setting.leveling.enable.disabled"))).
-							BuildCreate(),
-					); err != nil {
-						return errors.NewError(err)
-					}
-					return nil
-				},
+			customIDUpEnable: generic.PComponentHandler{
+				Permission:       []generic.Permission{generic.PermissionString("setting.up.toggle")},
+				DiscordPerm:      discord.PermissionManageGuild,
+				ComponentHandler: handleUpSet(true),
 			},
-			"/setting/locale": generic.PCommandHandler{
-				Permission: []generic.Permission{
-					generic.PermissionString("setting.locale"),
-				},
-				DiscordPerm: discord.PermissionManageGuild,
-				CommandHandler: func(c *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
-					return handleSettingLocale(c, event)
-				},
+			customIDUpDisable: generic.PComponentHandler{
+				Permission:       []generic.Permission{generic.PermissionString("setting.up.toggle")},
+				DiscordPerm:      discord.PermissionManageGuild,
+				ComponentHandler: handleUpSet(false),
+			},
+			customIDUpMentionSelect: generic.PComponentHandler{
+				Permission:       []generic.Permission{generic.PermissionString("setting.up.mention")},
+				DiscordPerm:      discord.PermissionManageGuild,
+				ComponentHandler: handleUpMentionSelect,
+			},
+			customIDUpMentionClear: generic.PComponentHandler{
+				Permission:       []generic.Permission{generic.PermissionString("setting.up.mention")},
+				DiscordPerm:      discord.PermissionManageGuild,
+				ComponentHandler: handleUpMentionClear,
+			},
+			customIDUpMessageOpen: generic.PComponentHandler{
+				Permission:       []generic.Permission{generic.PermissionString("setting.up.message")},
+				DiscordPerm:      discord.PermissionManageGuild,
+				ComponentHandler: handleOpenNoticeMessageModal(true),
 			},
 		},
 		ModalHandlers: map[string]generic.ModalHandler{
-			"setting:bump_message": func(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
-				g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
-				if err != nil {
-					return errors.NewError(err)
-				}
-				g.BumpMessageTitle = event.Data.Text("message_title")
-				g.BumpMessage = event.Data.Text("message")
-				g.BumpRemindMessageTitle = event.Data.Text("remind.message_title")
-				g.BumpRemindMessage = event.Data.Text("remind.message")
-				if err := c.GormDB().Save(g).Error; err != nil {
-					return errors.NewError(err)
-				}
-
-				if err := event.DeferUpdateMessage(); err != nil {
-					return errors.NewError(err)
-				}
-				return nil
-			},
-			"setting:up_message": func(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
-				g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
-				if err != nil {
-					return errors.NewError(err)
-				}
-				g.UpMessageTitle = event.Data.Text("message_title")
-				g.UpMessage = event.Data.Text("message")
-				g.UpRemindMessageTitle = event.Data.Text("remind.message_title")
-				g.UpRemindMessage = event.Data.Text("remind.message")
-				if err := c.GormDB().Save(g).Error; err != nil {
-					return errors.NewError(err)
-				}
-
-				if err := event.DeferUpdateMessage(); err != nil {
-					return errors.NewError(err)
-				}
-				return nil
-			},
+			customIDBumpMessageModal: handleNoticeMessageModalSubmit(false),
+			customIDUpMessageModal:   handleNoticeMessageModalSubmit(true),
 		},
 
 		EventHandler: func(c *components.Components, event bot.Event) errors.Error {
@@ -791,139 +410,3 @@ func createNotice(title, message string, channelID snowflake.ID, client *bot.Cli
 }
 
 const localeChoiceAuto = "auto"
-
-func buildLocaleChoices() []discord.ApplicationCommandOptionChoiceString {
-	choices := []discord.ApplicationCommandOptionChoiceString{
-		{
-			Name:              "Auto (Follow Discord server language)",
-			NameLocalizations: i18n.TranslateTextMap("components.setting.locale.choice.auto"),
-			Value:             localeChoiceAuto,
-		},
-	}
-	locs := i18n.AvailableLocales()
-	if len(locs) == 0 {
-		locs = []discord.Locale{discord.LocaleJapanese, discord.LocaleEnglishUS}
-	}
-	seen := make(map[discord.Locale]struct{}, len(locs))
-	for _, loc := range locs {
-		if loc == "" || loc == discord.LocaleUnknown {
-			continue
-		}
-		if _, ok := seen[loc]; ok {
-			continue
-		}
-		seen[loc] = struct{}{}
-		if len(choices) >= 25 {
-			break
-		}
-		choices = append(choices, discord.ApplicationCommandOptionChoiceString{
-			Name:  i18n.LocaleDisplayName(loc),
-			Value: loc.Code(),
-		})
-	}
-	return choices
-}
-
-func formatGuildLocaleView(c *components.Components, event *events.ApplicationCommandInteractionCreate, g *models.Guild) string {
-	if g != nil && g.LocaleOverride != "" && g.LocaleOverride != discord.LocaleUnknown {
-		return i18n.TranslateText(event.Locale(), "components.setting.locale.view.override", map[string]any{
-			"locale": i18n.LocaleDisplayName(g.LocaleOverride),
-		})
-	}
-	var gid snowflake.ID
-	if g != nil {
-		gid = g.ID
-	} else if event.GuildID() != nil {
-		gid = *event.GuildID()
-	}
-	effective := c.ResolveGuildLocaleWithInteraction(c.Ctx(), event.Client(), gid, event.GuildLocale(), i18n.DefaultLocale())
-	return i18n.TranslateText(event.Locale(), "components.setting.locale.view.auto", map[string]any{
-		"locale": i18n.LocaleDisplayName(effective),
-	})
-}
-
-func sendSettingLocaleResponse(event *events.ApplicationCommandInteractionCreate, deferred bool, content string) errors.Error {
-	if deferred && event.Client() != nil && event.Client().Rest != nil {
-		if _, err := event.Client().Rest.UpdateInteractionResponse(
-			event.ApplicationID(),
-			event.Token(),
-			discordutil.NewMessageBuilder().
-				SetContent(content).
-				BuildUpdate(),
-		); err != nil {
-			return errors.NewError(err)
-		}
-		return nil
-	}
-	if err := event.CreateMessage(
-		discordutil.NewMessageBuilder().
-			SetContent(content).
-			BuildCreate(),
-	); err != nil {
-		return errors.NewError(err)
-	}
-	return nil
-}
-
-func handleSettingLocale(c *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
-	if event.GuildID() == nil {
-		return errors.NewError(stderrors.New("guild only"))
-	}
-	guildID := *event.GuildID()
-	rawLocale, ok := event.SlashCommandInteractionData().OptString("locale")
-	trimmed := strings.TrimSpace(rawLocale)
-	isReset := !ok || trimmed == "" || trimmed == localeChoiceAuto
-
-	var targetLocale discord.Locale
-	if !isReset {
-		loc := discord.Locale(trimmed)
-		if !i18n.IsSupportedLocale(loc) {
-			if err := event.CreateMessage(
-				discordutil.NewMessageBuilder().
-					SetContent(i18n.TranslateText(event.Locale(), "components.setting.locale.invalid")).
-					SetFlags(discord.MessageFlagEphemeral).
-					BuildCreate(),
-			); err != nil {
-				return errors.NewError(err)
-			}
-			return nil
-		}
-		targetLocale = loc
-	}
-
-	// Defer before performing database writes when a REST client is available so Discord's 3s window is never exceeded.
-	useDefer := event.Client() != nil && event.Client().Rest != nil
-	if useDefer {
-		if err := event.DeferCreateMessage(false); err != nil {
-			return errors.NewError(err)
-		}
-	}
-
-	if err := c.SetGuildLocaleOverride(c.Ctx(), guildID, targetLocale); err != nil {
-		if useDefer {
-			_, _ = event.Client().Rest.UpdateInteractionResponse(
-				event.ApplicationID(),
-				event.Token(),
-				discordutil.NewMessageBuilder().
-					SetContent(i18n.TranslateText(event.Locale(), "errors.generic.message")).
-					BuildUpdate(),
-			)
-		}
-		return errors.NewError(err)
-	}
-
-	var responseText string
-	if isReset {
-		effective := c.ResolveGuildLocaleWithInteraction(c.Ctx(), event.Client(), guildID, event.GuildLocale(), i18n.DefaultLocale())
-		c.NotifyGuildLocaleChanged(c.Ctx(), event.Client(), guildID, effective)
-		responseText = i18n.TranslateText(event.Locale(), "components.setting.locale.reset", map[string]any{
-			"locale": i18n.LocaleDisplayName(effective),
-		})
-	} else {
-		c.NotifyGuildLocaleChanged(c.Ctx(), event.Client(), guildID, targetLocale)
-		responseText = i18n.TranslateText(event.Locale(), "components.setting.locale.set", map[string]any{
-			"locale": i18n.LocaleDisplayName(targetLocale),
-		})
-	}
-	return sendSettingLocaleResponse(event, useDefer, responseText)
-}

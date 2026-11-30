@@ -37,6 +37,7 @@ import (
 	"github.com/sabafly/gobot/database/models"
 	"github.com/sabafly/gobot/internal/builtin"
 	"github.com/sabafly/gobot/internal/discordutil"
+	"github.com/sabafly/gobot/internal/i18n"
 )
 
 // Definition returns the static command specification without requiring runtime dependencies.
@@ -53,65 +54,77 @@ func buildCommand() *generic.Command {
 		Namespace: "level",
 		CommandCreate: []discord.ApplicationCommandCreate{
 			discord.SlashCommandCreate{
-				Name:        "level",
-				Description: "level",
+				Name:                     "level",
+				Description:              "Manage server leveling and XP",
+				DescriptionLocalizations: i18n.TranslateTextMap("components.level.command.description"),
 				Contexts: []discord.InteractionContextType{
 					discord.InteractionContextTypeGuild,
 				},
 				Options: []discord.ApplicationCommandOption{
 					discord.ApplicationCommandOptionSubCommand{
-						Name:        "rank",
-						Description: "view your level and points",
+						Name:                     "rank",
+						Description:              "View your or another user's level and XP",
+						DescriptionLocalizations: i18n.TranslateTextMap("components.level.rank.command.description"),
 						Options: []discord.ApplicationCommandOption{
 							discord.ApplicationCommandOptionUser{
-								Name:        "target",
-								Description: "target user",
+								Name:                     "target",
+								Description:              "Target user",
+								DescriptionLocalizations: i18n.TranslateTextMap("components.level.rank.command.options.target.description"),
 							},
 						},
 					},
 					discord.ApplicationCommandOptionSubCommand{
-						Name:        "leaderboard",
-						Description: "view guild rank leaderboard",
+						Name:                     "leaderboard",
+						Description:              "View the server level leaderboard",
+						DescriptionLocalizations: i18n.TranslateTextMap("components.level.leaderboard.command.description"),
 						Options: []discord.ApplicationCommandOption{
 							discord.ApplicationCommandOptionInt{
-								Name:        "page",
-								Description: "page number",
-								Required:    false,
-								MinValue:    new(1),
+								Name:                     "page",
+								Description:              "Page number",
+								DescriptionLocalizations: i18n.TranslateTextMap("components.level.leaderboard.command.options.page.description"),
+								Required:                 false,
+								MinValue:                 new(1),
 							},
 						},
 					},
 					discord.ApplicationCommandOptionSubCommand{
-						Name:        "transfer",
-						Description: "transfer xp to someone",
+						Name:                     "transfer",
+						Description:              "Transfer XP to another user",
+						DescriptionLocalizations: i18n.TranslateTextMap("components.level.transfer.command.description"),
 						Options: []discord.ApplicationCommandOption{
 							discord.ApplicationCommandOptionUser{
-								Name:        "to",
-								Description: "who transfer xp to",
-								Required:    true,
+								Name:                     "to",
+								Description:              "User to transfer XP to",
+								DescriptionLocalizations: i18n.TranslateTextMap("components.level.transfer.command.options.to.description"),
+								Required:                 true,
 							},
 							discord.ApplicationCommandOptionUser{
-								Name:        "from",
-								Description: "who transfer xp from",
+								Name:                     "from",
+								Description:              "User to transfer XP from",
+								DescriptionLocalizations: i18n.TranslateTextMap("components.level.transfer.command.options.from.description"),
 							},
 						},
 					},
 					discord.ApplicationCommandOptionSubCommandGroup{
-						Name:        "up",
-						Description: "up",
+						Name:                     "up",
+						Description:              "Configure level-up notifications",
+						DescriptionLocalizations: i18n.TranslateTextMap("components.level.up.command.description"),
 						Options: []discord.ApplicationCommandOptionSubCommand{
 							{
-								Name:        "message",
-								Description: "set level up message",
+								Name:                     "message",
+								Description:              "Set the level-up message",
+								DescriptionLocalizations: i18n.TranslateTextMap("components.level.up.message.command.description"),
 							},
 							{
-								Name:        "message-channel",
-								Description: "set level up message channel",
+								Name:                     "message-channel",
+								Description:              "Set the level-up notification channel",
+								DescriptionLocalizations: i18n.TranslateTextMap("components.level.up.message-channel.command.description"),
 								Options: []discord.ApplicationCommandOption{
 									discord.ApplicationCommandOptionChannel{
-										Name:        "channel",
-										Description: "channel",
-										Required:    false,
+										Name:                     "channel",
+										Description:              "Target channel",
+										DescriptionLocalizations: i18n.TranslateTextMap("components.level.up.message-channel.command.options.channel.description"),
+										Required:                 false,
 										ChannelTypes: []discord.ChannelType{
 											discord.ChannelTypeGuildText,
 											discord.ChannelTypeGuildNews,
@@ -122,17 +135,20 @@ func buildCommand() *generic.Command {
 						},
 					},
 					discord.ApplicationCommandOptionSubCommandGroup{
-						Name:        "exclude-channel",
-						Description: "exclude-channel",
+						Name:                     "exclude-channel",
+						Description:              "Manage channels excluded from XP gain",
+						DescriptionLocalizations: i18n.TranslateTextMap("components.level.exclude-channel.command.description"),
 						Options: []discord.ApplicationCommandOptionSubCommand{
 							{
-								Name:        "add",
-								Description: "add exclude channel",
+								Name:                     "add",
+								Description:              "Add a channel excluded from XP gain",
+								DescriptionLocalizations: i18n.TranslateTextMap("components.level.exclude-channel.add.command.description"),
 								Options: []discord.ApplicationCommandOption{
 									discord.ApplicationCommandOptionChannel{
-										Name:        "channel",
-										Description: "channel",
-										Required:    true,
+										Name:                     "channel",
+										Description:              "Channel to exclude",
+										DescriptionLocalizations: i18n.TranslateTextMap("components.level.exclude-channel.add.command.options.channel.description"),
+										Required:                 true,
 										ChannelTypes: []discord.ChannelType{
 											discord.ChannelTypeGuildText,
 											discord.ChannelTypeGuildNews,
@@ -144,13 +160,15 @@ func buildCommand() *generic.Command {
 								},
 							},
 							{
-								Name:        "remove",
-								Description: "remove exclude channel",
+								Name:                     "remove",
+								Description:              "Remove a channel from the XP exclusion list",
+								DescriptionLocalizations: i18n.TranslateTextMap("components.level.exclude-channel.remove.command.description"),
 								Options: []discord.ApplicationCommandOption{
 									discord.ApplicationCommandOptionChannel{
-										Name:        "channel",
-										Description: "channel",
-										Required:    true,
+										Name:                     "channel",
+										Description:              "Channel to remove from exclusions",
+										DescriptionLocalizations: i18n.TranslateTextMap("components.level.exclude-channel.remove.command.options.channel.description"),
+										Required:                 true,
 										ChannelTypes: []discord.ChannelType{
 											discord.ChannelTypeGuildText,
 											discord.ChannelTypeGuildNews,
@@ -162,79 +180,93 @@ func buildCommand() *generic.Command {
 								},
 							},
 							{
-								Name:        "clear",
-								Description: "clear exclude channels",
+								Name:                     "clear",
+								Description:              "Clear all excluded channels",
+								DescriptionLocalizations: i18n.TranslateTextMap("components.level.exclude-channel.clear.command.description"),
 							},
 							{
-								Name:        "list",
-								Description: "list exclude channels",
+								Name:                     "list",
+								Description:              "List all excluded channels",
+								DescriptionLocalizations: i18n.TranslateTextMap("components.level.exclude-channel.list.command.description"),
 							},
 						},
 					},
 					discord.ApplicationCommandOptionSubCommand{
-						Name:        "import-mee6",
-						Description: "import xp point from mee6",
+						Name:                     "import-mee6",
+						Description:              "Import XP from MEE6",
+						DescriptionLocalizations: i18n.TranslateTextMap("components.level.import-mee6.command.description"),
 					},
 					discord.ApplicationCommandOptionSubCommand{
-						Name:        "reset",
-						Description: "reset user xp",
+						Name:                     "reset",
+						Description:              "Reset a user's XP",
+						DescriptionLocalizations: i18n.TranslateTextMap("components.level.reset.command.description"),
 						Options: []discord.ApplicationCommandOption{
 							discord.ApplicationCommandOptionUser{
-								Name:        "target",
-								Description: "target user",
-								Required:    true,
+								Name:                     "target",
+								Description:              "Target user",
+								DescriptionLocalizations: i18n.TranslateTextMap("components.level.reset.command.options.target.description"),
+								Required:                 true,
 							},
 						},
 					},
 					discord.ApplicationCommandOptionSubCommandGroup{
-						Name:        "role",
-						Description: "role",
+						Name:                     "role",
+						Description:              "Manage level reward roles",
+						DescriptionLocalizations: i18n.TranslateTextMap("components.level.role.command.description"),
 						Options: []discord.ApplicationCommandOptionSubCommand{
 							{
-								Name:        "set",
-								Description: "set level role",
+								Name:                     "set",
+								Description:              "Set a reward role for a level",
+								DescriptionLocalizations: i18n.TranslateTextMap("components.level.role.set.command.description"),
 								Options: []discord.ApplicationCommandOption{
 									discord.ApplicationCommandOptionInt{
-										Name:        "level",
-										Description: "level number",
-										Required:    true,
-										MinValue:    new(1),
-										MaxValue:    new(1000),
+										Name:                     "level",
+										Description:              "Target level",
+										DescriptionLocalizations: i18n.TranslateTextMap("components.level.role.set.command.options.level.description"),
+										Required:                 true,
+										MinValue:                 new(1),
+										MaxValue:                 new(1000),
 									},
 									discord.ApplicationCommandOptionRole{
-										Name:        "role",
-										Description: "role",
-										Required:    true,
+										Name:                     "role",
+										Description:              "Role to assign",
+										DescriptionLocalizations: i18n.TranslateTextMap("components.level.role.set.command.options.role.description"),
+										Required:                 true,
 									},
 								},
 							},
 							{
-								Name:        "remove",
-								Description: "remove level role",
+								Name:                     "remove",
+								Description:              "Remove a reward role for a level",
+								DescriptionLocalizations: i18n.TranslateTextMap("components.level.role.remove.command.description"),
 								Options: []discord.ApplicationCommandOption{
 									discord.ApplicationCommandOptionInt{
-										Name:        "level",
-										Description: "level number",
-										Required:    true,
-										MinValue:    new(1),
-										MaxValue:    new(1000),
+										Name:                     "level",
+										Description:              "Target level",
+										DescriptionLocalizations: i18n.TranslateTextMap("components.level.role.remove.command.options.level.description"),
+										Required:                 true,
+										MinValue:                 new(1),
+										MaxValue:                 new(1000),
 									},
 								},
 							},
 							{
-								Name:        "list",
-								Description: "list level roles",
+								Name:                     "list",
+								Description:              "List level reward roles",
+								DescriptionLocalizations: i18n.TranslateTextMap("components.level.role.list.command.description"),
 							},
 						},
 					},
 					discord.ApplicationCommandOptionSubCommand{
-						Name:        "required-point",
-						Description: "required point",
+						Name:                     "required-point",
+						Description:              "Show XP required for a level",
+						DescriptionLocalizations: i18n.TranslateTextMap("components.level.required-point.command.description"),
 						Options: []discord.ApplicationCommandOption{
 							discord.ApplicationCommandOptionInt{
-								Name:        "level",
-								Description: "level number",
-								MinValue:    new(1),
+								Name:                     "level",
+								Description:              "Target level",
+								DescriptionLocalizations: i18n.TranslateTextMap("components.level.required-point.command.options.level.description"),
+								MinValue:                 new(1),
 							},
 						},
 					},

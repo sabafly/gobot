@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -27,6 +28,7 @@ import (
 	"github.com/sabafly/gobot/database"
 	"github.com/sabafly/gobot/database/models"
 	"github.com/sabafly/gobot/internal/i18n"
+	"github.com/sabafly/gobot/internal/permissions"
 )
 
 func createSQLiteTable(db *gorm.DB, model any) error {
@@ -84,7 +86,7 @@ func setupTestComponent(t *testing.T) (*components.Components, *gorm.DB) {
 		t.Fatalf("failed to open sqlite DB: %v", err)
 	}
 
-	for _, model := range []any{&models.Guild{}, &models.BumpSchedule{}} {
+	for _, model := range []any{&models.User{}, &models.Guild{}, &models.Member{}, &models.BumpSchedule{}} {
 		if err := createSQLiteTable(gdb, model); err != nil {
 			t.Fatalf("failed to create table for %T: %v", model, err)
 		}
@@ -806,218 +808,365 @@ func TestBumpHandler_ConcurrentSameMessage(t *testing.T) {
 	}
 }
 
-func newTestSlashCommandEvent(t *testing.T, client *bot.Client, guildID snowflake.ID, subcommand string, localeOpt *string) (*events.ApplicationCommandInteractionCreate, *string, *discord.MessageFlags) {
+func newTestComponentEvent(
+	t *testing.T,
+	client *bot.Client,
+	guildID snowflake.ID,
+	userLocale string,
+	dataMap map[string]any,
+) (*events.ComponentInteractionCreate, *discord.InteractionResponseType, *discord.InteractionResponseData) {
 	t.Helper()
-	var subOpts []map[string]any
-	if localeOpt != nil {
-		subOpts = append(subOpts, map[string]any{
-			"name":  "locale",
-			"type":  discord.ApplicationCommandOptionTypeString,
-			"value": *localeOpt,
-		})
-	}
-	payload, err := json.Marshal(map[string]any{
-		"type":           discord.InteractionTypeApplicationCommand,
+	m := map[string]any{
+		"type":           discord.InteractionTypeComponent,
 		"id":             snowflake.New(time.Now()).String(),
 		"application_id": "999000",
-		"token":          "test-setting-token",
+		"token":          "comp-token",
 		"guild_id":       guildID.String(),
-		"guild_locale":   "en-US",
-		"locale":         "ja",
+		"locale":         userLocale,
 		"channel":        map[string]any{"id": "555001", "type": 0},
 		"member":         map[string]any{"user": map[string]any{"id": "123456", "username": "tester"}},
-		"data": map[string]any{
-			"id":   "111",
-			"name": "setting",
-			"type": discord.ApplicationCommandTypeSlash,
-			"options": []map[string]any{
-				{
-					"name":    subcommand,
-					"type":    discord.ApplicationCommandOptionTypeSubCommand,
-					"options": subOpts,
-				},
-			},
-		},
-	})
+		"message":        map[string]any{"id": "777001", "channel_id": "555001", "content": ""},
+		"data":           dataMap,
+	}
+	raw, err := json.Marshal(m)
 	if err != nil {
-		t.Fatalf("marshal interaction failed: %v", err)
+		t.Fatalf("marshal component interaction: %v", err)
 	}
-	var aci discord.ApplicationCommandInteraction
-	if err := json.Unmarshal(payload, &aci); err != nil {
-		t.Fatalf("unmarshal ApplicationCommandInteraction failed: %v", err)
+	var ci discord.ComponentInteraction
+	if err := json.Unmarshal(raw, &ci); err != nil {
+		t.Fatalf("unmarshal component interaction: %v", err)
 	}
-	var capturedBody string
-	var capturedFlags discord.MessageFlags
-	ev := &events.ApplicationCommandInteractionCreate{
-		GenericEvent:                  events.NewGenericEvent(client, 0, 0),
-		ApplicationCommandInteraction: aci,
-		Respond: func(_ discord.InteractionResponseType, data discord.InteractionResponseData, _ ...rest.RequestOpt) error {
-			if mc, ok := data.(discord.MessageCreate); ok {
-				capturedBody = mc.Content
-				capturedFlags = mc.Flags
-			} else if raw, mErr := json.Marshal(data); mErr == nil {
-				capturedBody = string(raw)
-			}
+	var rt discord.InteractionResponseType
+	var rd discord.InteractionResponseData
+	ev := &events.ComponentInteractionCreate{
+		GenericEvent:         events.NewGenericEvent(client, 0, 0),
+		ComponentInteraction: ci,
+		Respond: func(respType discord.InteractionResponseType, data discord.InteractionResponseData, _ ...rest.RequestOpt) error {
+			rt = respType
+			rd = data
 			return nil
 		},
 	}
-	return ev, &capturedBody, &capturedFlags
+	return ev, &rt, &rd
 }
 
-func TestSettingLocaleCommand_And_SettingsView(t *testing.T) {
+func dispatchInteraction(
+	t *testing.T,
+	c *components.Components,
+	client *bot.Client,
+	payload map[string]any,
+) (discord.InteractionResponseType, discord.InteractionResponseData) {
+	t.Helper()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal interaction: %v", err)
+	}
+	interaction, err := discord.UnmarshalInteraction(raw)
+	if err != nil {
+		t.Fatalf("unmarshal interaction: %v", err)
+	}
+	var rt discord.InteractionResponseType
+	var rd discord.InteractionResponseData
+	e := &events.InteractionCreate{
+		GenericEvent: events.NewGenericEvent(client, 0, 0),
+		Interaction:  interaction,
+		Respond: func(respType discord.InteractionResponseType, data discord.InteractionResponseData, _ ...rest.RequestOpt) error {
+			rt = respType
+			rd = data
+			return nil
+		},
+	}
+	c.OnEvent()(e)
+	return rt, rd
+}
+
+func TestSettingsCommand_ConsolidatedAndInteractiveUI(t *testing.T) {
 	if err := i18n.LoadLocales(filepath.Join("..", "..", "..", "locales")); err != nil {
 		t.Fatalf("LoadLocales failed: %v", err)
 	}
 
 	c, gdb := setupTestComponent(t)
 	cmd := Command(c)
+	c.AddCommand(cmd)
+	cmd.RegisterRoutes(c.Router())
 
-	// 1. Validate /setting locale option & choices.
-	var settingCmd discord.SlashCommandCreate
-	foundSetting := false
-	for _, cc := range cmd.Create() {
-		if sc, ok := cc.(discord.SlashCommandCreate); ok && sc.Name == "setting" {
-			settingCmd = sc
-			foundSetting = true
-			break
-		}
+	// 1. Only /settings is registered; legacy /setting command group must be gone.
+	creates := cmd.Create()
+	if len(creates) != 1 {
+		t.Fatalf("expected exactly 1 top-level command (/settings), got %d", len(creates))
 	}
-	if !foundSetting {
-		t.Fatal("expected /setting command definition")
-	}
-	var localeOptChoices []discord.ApplicationCommandOptionChoiceString
-	foundLocaleSub := false
-	for _, opt := range settingCmd.Options {
-		if sub, ok := opt.(discord.ApplicationCommandOptionSubCommand); ok && sub.Name == "locale" {
-			foundLocaleSub = true
-			if len(sub.Options) != 1 {
-				t.Fatalf("expected 1 option under /setting locale, got %d", len(sub.Options))
-			}
-			strOpt, ok := sub.Options[0].(discord.ApplicationCommandOptionString)
-			if !ok {
-				t.Fatalf("expected string option under /setting locale, got %T", sub.Options[0])
-			}
-			if strOpt.Required {
-				t.Fatal("expected /setting locale option to be optional")
-			}
-			localeOptChoices = strOpt.Choices
-		}
-	}
-	if !foundLocaleSub {
-		t.Fatal("expected /setting locale subcommand")
-	}
-	var choiceVals []string
-	for _, ch := range localeOptChoices {
-		choiceVals = append(choiceVals, ch.Value)
-	}
-	if len(choiceVals) < 3 || choiceVals[0] != localeChoiceAuto || !slices.Contains(choiceVals, "ja") || !slices.Contains(choiceVals, "en-US") {
-		t.Fatalf("unexpected /setting locale choices: %v", choiceVals)
+	sc, ok := creates[0].(discord.SlashCommandCreate)
+	if !ok || sc.Name != "settings" {
+		t.Fatalf("expected /settings slash command, got %#v", creates[0])
 	}
 
-	// 2. Handler & view tests on a non-community guild (PreferredLocale: en-US).
 	guildID := snowflake.ID(91001)
-	if err := gdb.Create(&models.Guild{ID: guildID, Name: "NonCommunity", BumpEnabled: true}).Error; err != nil {
+	adminUserID := snowflake.ID(123456)
+	localeOnlyUserID := snowflake.ID(123457)
+	noPermUserID := snowflake.ID(123458)
+
+	if err := gdb.Create(&models.Guild{
+		ID:                     guildID,
+		Name:                   "InteractiveGuild",
+		BumpEnabled:            true,
+		UpEnabled:              true,
+		BumpMessageTitle:       "Bump!",
+		BumpMessage:            "Thanks",
+		BumpRemindMessageTitle: "Remind",
+		BumpRemindMessage:      "Time to bump",
+	}).Error; err != nil {
 		t.Fatalf("create guild failed: %v", err)
 	}
+	var localePerm permissions.Permission
+	localePerm.Set("setting.locale", true)
+	if err := gdb.Create(&models.Member{
+		GuildID:    guildID,
+		UserID:     localeOnlyUserID,
+		Permission: localePerm,
+	}).Error; err != nil {
+		t.Fatalf("create locale-only member failed: %v", err)
+	}
+
 	client := &bot.Client{
 		Caches: cache.New(cache.WithCaches(cache.FlagsAll)),
 	}
 	client.Caches.AddGuild(discord.CacheGuild{
 		ID:              guildID,
-		Name:            "NonCommunity",
+		Name:            "InteractiveGuild",
 		PreferredLocale: "en-US",
 	})
 
-	type hookCall struct {
-		gid snowflake.ID
-		loc discord.Locale
-	}
-	var hooks []hookCall
-	c.RegisterGuildLocaleChangeHook(func(_ context.Context, _ *bot.Client, gid snowflake.ID, loc discord.Locale) {
-		hooks = append(hooks, hookCall{gid: gid, loc: loc})
+	// 2. /settings routed through c.Router() for ManageGuild user renders ephemeral Components V2 screen.
+	rtOpen, rdOpen := dispatchInteraction(t, c, client, map[string]any{
+		"type":           discord.InteractionTypeApplicationCommand,
+		"id":             snowflake.New(time.Now()).String(),
+		"application_id": "999000",
+		"token":          "open-token",
+		"guild_id":       guildID.String(),
+		"locale":         "ja",
+		"channel":        map[string]any{"id": "555001", "type": 0},
+		"member": map[string]any{
+			"user":        map[string]any{"id": adminUserID.String(), "username": "admin"},
+			"permissions": strconv.FormatInt(int64(discord.PermissionManageGuild), 10),
+		},
+		"data": map[string]any{
+			"id":   "111",
+			"name": "settings",
+			"type": discord.ApplicationCommandTypeSlash,
+		},
 	})
+	if rtOpen != discord.InteractionResponseTypeCreateMessage {
+		t.Fatalf("expected CreateMessage on /settings, got %v", rtOpen)
+	}
+	rawScreen, _ := json.Marshal(rdOpen)
+	sStr := string(rawScreen)
+	for _, want := range []string{customIDTabGeneral, customIDTabBump, customIDTabUp, customIDLocaleSelect, customIDLevelingDisable, "English (US) (en-US)"} {
+		if !strings.Contains(sStr, want) {
+			t.Fatalf("expected general settings screen to contain %q, got %s", want, sStr)
+		}
+	}
 
+	// 2b. Member with only setting.locale (without setting.view or ManageGuild) can open /settings.
+	rtLocaleUser, rdLocaleUser := dispatchInteraction(t, c, client, map[string]any{
+		"type":           discord.InteractionTypeApplicationCommand,
+		"id":             snowflake.New(time.Now()).String(),
+		"application_id": "999000",
+		"token":          "locale-user-token",
+		"guild_id":       guildID.String(),
+		"locale":         "ja",
+		"channel":        map[string]any{"id": "555001", "type": 0},
+		"member": map[string]any{
+			"user":        map[string]any{"id": localeOnlyUserID.String(), "username": "locale_user"},
+			"permissions": "0",
+		},
+		"data": map[string]any{
+			"id":   "111",
+			"name": "settings",
+			"type": discord.ApplicationCommandTypeSlash,
+		},
+	})
+	if rtLocaleUser != discord.InteractionResponseTypeCreateMessage {
+		t.Fatalf("expected locale-only user to open /settings, got %v", rtLocaleUser)
+	}
+	rawLocaleScreen, _ := json.Marshal(rdLocaleUser)
+	if !strings.Contains(string(rawLocaleScreen), customIDLocaleSelect) {
+		t.Fatalf("expected locale-only user to see locale select, got %s", string(rawLocaleScreen))
+	}
+
+	// 2c. Member without any setting permission is denied.
+	rtDenied, rdDenied := dispatchInteraction(t, c, client, map[string]any{
+		"type":           discord.InteractionTypeApplicationCommand,
+		"id":             snowflake.New(time.Now()).String(),
+		"application_id": "999000",
+		"token":          "denied-token",
+		"guild_id":       guildID.String(),
+		"locale":         "ja",
+		"channel":        map[string]any{"id": "555001", "type": 0},
+		"member": map[string]any{
+			"user":        map[string]any{"id": noPermUserID.String(), "username": "noperm"},
+			"permissions": "0",
+		},
+		"data": map[string]any{
+			"id":   "111",
+			"name": "settings",
+			"type": discord.ApplicationCommandTypeSlash,
+		},
+	})
+	rawDenied, _ := json.Marshal(rdDenied)
+	if rtDenied != discord.InteractionResponseTypeCreateMessage || !strings.Contains(string(rawDenied), "setting.view") {
+		t.Fatalf("expected permission denial message for unauthorized user, got rt=%v body=%s", rtDenied, string(rawDenied))
+	}
+
+	// 3. Switch to Bump tab via production router (c.Router() / ID normalization) and verify Bump tab content.
+	rtTab, rdTab := dispatchInteraction(t, c, client, map[string]any{
+		"type":           discord.InteractionTypeComponent,
+		"id":             snowflake.New(time.Now()).String(),
+		"application_id": "999000",
+		"token":          "tab-token",
+		"guild_id":       guildID.String(),
+		"locale":         "ja",
+		"channel":        map[string]any{"id": "555001", "type": 0},
+		"member": map[string]any{
+			"user":        map[string]any{"id": adminUserID.String(), "username": "admin"},
+			"permissions": strconv.FormatInt(int64(discord.PermissionManageGuild), 10),
+		},
+		"message": map[string]any{"id": "777001", "channel_id": "555001", "content": ""},
+		"data": map[string]any{
+			"component_type": discord.ComponentTypeButton,
+			"custom_id":      customIDTabBump,
+		},
+	})
+	if rtTab != discord.InteractionResponseTypeUpdateMessage {
+		t.Fatalf("expected UpdateMessage on tab switch, got %v", rtTab)
+	}
+	rawBumpTab, _ := json.Marshal(rdTab)
+	if !strings.Contains(string(rawBumpTab), customIDBumpDisable) || !strings.Contains(string(rawBumpTab), customIDBumpMentionSelect) {
+		t.Fatalf("expected Bump tab components after routed tab switch, got %s", string(rawBumpTab))
+	}
+
+	// 4. Explicit disable button is idempotent even if clicked twice from stale screens.
+	for range 2 {
+		_, _ = dispatchInteraction(t, c, client, map[string]any{
+			"type":           discord.InteractionTypeComponent,
+			"id":             snowflake.New(time.Now()).String(),
+			"application_id": "999000",
+			"token":          "bump-disable-token",
+			"guild_id":       guildID.String(),
+			"locale":         "ja",
+			"channel":        map[string]any{"id": "555001", "type": 0},
+			"member": map[string]any{
+				"user":        map[string]any{"id": adminUserID.String(), "username": "admin"},
+				"permissions": strconv.FormatInt(int64(discord.PermissionManageGuild), 10),
+			},
+			"message": map[string]any{"id": "777001", "channel_id": "555001", "content": ""},
+			"data": map[string]any{
+				"component_type": discord.ComponentTypeButton,
+				"custom_id":      customIDBumpDisable,
+			},
+		})
+	}
 	var g models.Guild
-	if err := gdb.First(&g, "id = ?", guildID).Error; err != nil {
-		t.Fatalf("reload guild failed: %v", err)
-	}
-	evView, _, _ := newTestSlashCommandEvent(t, client, guildID, "locale", nil)
-	autoView := formatGuildLocaleView(c, evView, &g)
-	if !strings.Contains(autoView, "English (US) (en-US)") {
-		t.Fatalf("expected auto view to show Discord PreferredLocale en-US, got %q", autoView)
+	_ = gdb.First(&g, "id = ?", guildID)
+	if g.BumpEnabled {
+		t.Fatal("expected BumpEnabled to remain false after duplicate disable clicks")
 	}
 
-	// Set override to ja.
-	jaVal := "ja"
-	evSet, bodySet, _ := newTestSlashCommandEvent(t, client, guildID, "locale", &jaVal)
-	if err := handleSettingLocale(c, evSet); err != nil {
-		t.Fatalf("handleSettingLocale(ja) failed: %v", err)
+	// 5. Select & clear Bump mention role.
+	roleID := snowflake.ID(888001)
+	evRole, _, _ := newTestComponentEvent(t, client, guildID, "ja", map[string]any{
+		"component_type": discord.ComponentTypeRoleSelectMenu,
+		"custom_id":      customIDBumpMentionSelect,
+		"values":         []string{roleID.String()},
+	})
+	if err := handleBumpMentionSelect(c, evRole); err != nil {
+		t.Fatalf("handleBumpMentionSelect failed: %v", err)
 	}
-	if !strings.Contains(*bodySet, "日本語 (ja)") {
-		t.Fatalf("expected confirmation mentioning 日本語 (ja), got %q", *bodySet)
-	}
-	if got := c.GuildLocaleOverride(c.Ctx(), guildID); got != discord.LocaleJapanese {
-		t.Fatalf("expected persisted override ja, got %q", got)
-	}
-	if len(hooks) != 1 || hooks[0] != (hookCall{gid: guildID, loc: discord.LocaleJapanese}) {
-		t.Fatalf("unexpected hook calls after set ja: %+v", hooks)
-	}
-	if err := gdb.First(&g, "id = ?", guildID).Error; err != nil {
-		t.Fatalf("reload guild failed: %v", err)
-	}
-	overrideView := formatGuildLocaleView(c, evView, &g)
-	if !strings.Contains(overrideView, "日本語 (ja)") {
-		t.Fatalf("expected overridden view to show 日本語 (ja), got %q", overrideView)
+	_ = gdb.First(&g, "id = ?", guildID)
+	if g.BumpMention == nil || *g.BumpMention != roleID {
+		t.Fatalf("expected BumpMention=%d, got %v", roleID, g.BumpMention)
 	}
 
-	// Reset via "auto".
-	autoVal := localeChoiceAuto
-	evAuto, bodyAuto, _ := newTestSlashCommandEvent(t, client, guildID, "locale", &autoVal)
-	if err := handleSettingLocale(c, evAuto); err != nil {
-		t.Fatalf("handleSettingLocale(auto) failed: %v", err)
+	evClear, _, _ := newTestComponentEvent(t, client, guildID, "ja", map[string]any{
+		"component_type": discord.ComponentTypeButton,
+		"custom_id":      customIDBumpMentionClear,
+	})
+	if err := handleBumpMentionClear(c, evClear); err != nil {
+		t.Fatalf("handleBumpMentionClear failed: %v", err)
 	}
-	if !strings.Contains(*bodyAuto, "English (US) (en-US)") {
-		t.Fatalf("expected reset response mentioning English (US) (en-US), got %q", *bodyAuto)
-	}
-	if got := c.GuildLocaleOverride(c.Ctx(), guildID); got != "" {
-		t.Fatalf("expected cleared override after auto, got %q", got)
-	}
-	if len(hooks) != 2 || hooks[1] != (hookCall{gid: guildID, loc: discord.LocaleEnglishUS}) {
-		t.Fatalf("unexpected hook calls after reset: %+v", hooks)
+	_ = gdb.First(&g, "id = ?", guildID)
+	if g.BumpMention != nil {
+		t.Fatalf("expected BumpMention cleared to nil, got %v", *g.BumpMention)
 	}
 
-	// Set to en-US, then reset via omitted option.
-	enVal := "en-US"
-	evEn, _, _ := newTestSlashCommandEvent(t, client, guildID, "locale", &enVal)
-	if err := handleSettingLocale(c, evEn); err != nil {
-		t.Fatalf("handleSettingLocale(en-US) failed: %v", err)
+	// 6. Disable leveling & UP via explicit disable handlers.
+	evLvl, _, _ := newTestComponentEvent(t, client, guildID, "ja", map[string]any{
+		"component_type": discord.ComponentTypeButton,
+		"custom_id":      customIDLevelingDisable,
+	})
+	if err := handleLevelingSet(false)(c, evLvl); err != nil {
+		t.Fatalf("handleLevelingSet(false) failed: %v", err)
 	}
-	if got := c.GuildLocaleOverride(c.Ctx(), guildID); got != discord.LocaleEnglishUS {
-		t.Fatalf("expected override en-US, got %q", got)
-	}
-	evOmit, _, _ := newTestSlashCommandEvent(t, client, guildID, "locale", nil)
-	if err := handleSettingLocale(c, evOmit); err != nil {
-		t.Fatalf("handleSettingLocale(omitted) failed: %v", err)
-	}
-	if got := c.GuildLocaleOverride(c.Ctx(), guildID); got != "" {
-		t.Fatalf("expected cleared override when omitted, got %q", got)
+	_ = gdb.First(&g, "id = ?", guildID)
+	if !g.LevelingDisabled {
+		t.Fatal("expected LevelingDisabled set to true")
 	}
 
-	// Invalid locale must fail ephemerally without modifying override.
-	badVal := "xx-INVALID"
-	evBad, bodyBad, flagsBad := newTestSlashCommandEvent(t, client, guildID, "locale", &badVal)
-	if err := handleSettingLocale(c, evBad); err != nil {
-		t.Fatalf("handleSettingLocale(invalid) returned error: %v", err)
+	evUp, _, _ := newTestComponentEvent(t, client, guildID, "ja", map[string]any{
+		"component_type": discord.ComponentTypeButton,
+		"custom_id":      customIDUpDisable,
+	})
+	if err := handleUpSet(false)(c, evUp); err != nil {
+		t.Fatalf("handleUpSet(false) failed: %v", err)
 	}
-	if !flagsBad.Has(discord.MessageFlagEphemeral) {
-		t.Fatalf("expected ephemeral flag on invalid locale response, got %v", *flagsBad)
+	_ = gdb.First(&g, "id = ?", guildID)
+	if g.UpEnabled {
+		t.Fatal("expected UpEnabled set to false")
 	}
-	if *bodyBad != i18n.TranslateText(discord.LocaleJapanese, "components.setting.locale.invalid") {
-		t.Fatalf("unexpected invalid locale message: %q", *bodyBad)
+
+	// 7. Open Bump message modal & verify modal submit rejects unauthorized user.
+	evOpenModal, rtModal, _ := newTestComponentEvent(t, client, guildID, "ja", map[string]any{
+		"component_type": discord.ComponentTypeButton,
+		"custom_id":      customIDBumpMessageOpen,
+	})
+	if err := handleOpenNoticeMessageModal(false)(c, evOpenModal); err != nil {
+		t.Fatalf("handleOpenNoticeMessageModal failed: %v", err)
+	}
+	if *rtModal != discord.InteractionResponseTypeModal {
+		t.Fatalf("expected Modal response type, got %v", *rtModal)
+	}
+
+	rtModalDenied, _ := dispatchInteraction(t, c, client, map[string]any{
+		"type":           discord.InteractionTypeModalSubmit,
+		"id":             snowflake.New(time.Now()).String(),
+		"application_id": "999000",
+		"token":          "modal-denied-token",
+		"guild_id":       guildID.String(),
+		"locale":         "ja",
+		"channel":        map[string]any{"id": "555001", "type": 0},
+		"member": map[string]any{
+			"user":        map[string]any{"id": noPermUserID.String(), "username": "noperm"},
+			"permissions": "0",
+		},
+		"data": map[string]any{
+			"custom_id": customIDBumpMessageModal,
+			"components": []map[string]any{
+				{"type": 1, "components": []map[string]any{{"type": 4, "custom_id": "message_title", "value": "Hacked"}}},
+				{"type": 1, "components": []map[string]any{{"type": 4, "custom_id": "message", "value": "Hacked"}}},
+				{"type": 1, "components": []map[string]any{{"type": 4, "custom_id": "remind.message_title", "value": "Hacked"}}},
+				{"type": 1, "components": []map[string]any{{"type": 4, "custom_id": "remind.message", "value": "Hacked"}}},
+			},
+		},
+	})
+	if rtModalDenied != discord.InteractionResponseTypeCreateMessage {
+		t.Fatalf("expected ephemeral CreateMessage denial on unauthorized modal submit, got %v", rtModalDenied)
+	}
+	_ = gdb.First(&g, "id = ?", guildID)
+	if g.BumpMessageTitle != "Bump!" {
+		t.Fatalf("expected BumpMessageTitle unchanged after denied modal submit, got %q", g.BumpMessageTitle)
 	}
 }
 
-func TestSettingLocaleCommand_DefaultFallbackAndDeferFlow(t *testing.T) {
+func TestSettingsLocaleSelect_DefaultFallbackAndDeferFlow(t *testing.T) {
 	if err := i18n.LoadLocales(filepath.Join("..", "..", "..", "locales")); err != nil {
 		t.Fatalf("LoadLocales failed: %v", err)
 	}
@@ -1031,19 +1180,41 @@ func TestSettingLocaleCommand_DefaultFallbackAndDeferFlow(t *testing.T) {
 	var mu sync.Mutex
 	var eventsLog []string
 	var patchedBody string
+	var followupBody string
+	var failPatch bool
 
 	httpClient := &http.Client{
 		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			if req.Method == http.MethodPatch && strings.Contains(req.URL.Path, "/messages/@original") {
 				raw, _ := io.ReadAll(req.Body)
 				mu.Lock()
+				shouldFail := failPatch
 				eventsLog = append(eventsLog, "patch_original")
 				patchedBody = string(raw)
 				mu.Unlock()
+				if shouldFail {
+					return &http.Response{
+						StatusCode: http.StatusInternalServerError,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(`{"message":"patch failed"}`)),
+					}, nil
+				}
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Header:     http.Header{"Content-Type": []string{"application/json"}},
 					Body:       io.NopCloser(strings.NewReader(`{"id":"777001","channel_id":"555001","content":"ok"}`)),
+				}, nil
+			}
+			if req.Method == http.MethodPost && strings.Contains(req.URL.Path, "/webhooks/") {
+				raw, _ := io.ReadAll(req.Body)
+				mu.Lock()
+				eventsLog = append(eventsLog, "followup")
+				followupBody = string(raw)
+				mu.Unlock()
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"id":"777002","channel_id":"555001","content":"followup"}`)),
 				}, nil
 			}
 			return &http.Response{
@@ -1059,132 +1230,94 @@ func TestSettingLocaleCommand_DefaultFallbackAndDeferFlow(t *testing.T) {
 		Rest:          rest.New(rest.NewClient("Bot test-token", rest.WithHTTPClient(httpClient))),
 	}
 
-	buildCustomEvent := func(guildLocale *string, userLocale string, localeOpt *string) (*events.ApplicationCommandInteractionCreate, *discord.InteractionResponseType, *string, *discord.MessageFlags) {
-		var subOpts []map[string]any
-		if localeOpt != nil {
-			subOpts = append(subOpts, map[string]any{
-				"name":  "locale",
-				"type":  discord.ApplicationCommandOptionTypeString,
-				"value": *localeOpt,
-			})
-		}
-		m := map[string]any{
-			"type":           discord.InteractionTypeApplicationCommand,
-			"id":             snowflake.New(time.Now()).String(),
-			"application_id": "999000",
-			"token":          "defer-token",
-			"guild_id":       guildID.String(),
-			"locale":         userLocale,
-			"channel":        map[string]any{"id": "555001", "type": 0},
-			"member":         map[string]any{"user": map[string]any{"id": "123456", "username": "tester"}},
-			"data": map[string]any{
-				"id":   "111",
-				"name": "setting",
-				"type": discord.ApplicationCommandTypeSlash,
-				"options": []map[string]any{
-					{
-						"name":    "locale",
-						"type":    discord.ApplicationCommandOptionTypeSubCommand,
-						"options": subOpts,
-					},
-				},
-			},
-		}
-		if guildLocale != nil {
-			m["guild_locale"] = *guildLocale
-		}
-		raw, err := json.Marshal(m)
-		if err != nil {
-			t.Fatalf("marshal failed: %v", err)
-		}
-		var aci discord.ApplicationCommandInteraction
-		if err := json.Unmarshal(raw, &aci); err != nil {
-			t.Fatalf("unmarshal failed: %v", err)
-		}
-		var respType discord.InteractionResponseType
-		var capturedBody string
-		var capturedFlags discord.MessageFlags
-		ev := &events.ApplicationCommandInteractionCreate{
-			GenericEvent:                  events.NewGenericEvent(client, 0, 0),
-			ApplicationCommandInteraction: aci,
-			Respond: func(rt discord.InteractionResponseType, data discord.InteractionResponseData, _ ...rest.RequestOpt) error {
-				respType = rt
-				if rt == discord.InteractionResponseTypeDeferredCreateMessage {
-					mu.Lock()
-					eventsLog = append(eventsLog, "defer")
-					mu.Unlock()
-					return nil
-				}
-				if mc, ok := data.(discord.MessageCreate); ok {
-					capturedBody = mc.Content
-					capturedFlags = mc.Flags
-				}
-				mu.Lock()
-				eventsLog = append(eventsLog, "create_message")
-				mu.Unlock()
-				return nil
-			},
-		}
-		return ev, &respType, &capturedBody, &capturedFlags
-	}
-
 	c.RegisterGuildLocaleChangeHook(func(_ context.Context, _ *bot.Client, _ snowflake.ID, _ discord.Locale) {
 		mu.Lock()
 		eventsLog = append(eventsLog, "hook")
 		mu.Unlock()
 	})
 
-	// 1. No override, no cached PreferredLocale, no guild_locale, user locale = en-US -> falls back to i18n.DefaultLocale() ("ja"), NOT en-US.
+	// 1. Default fallback to i18n.DefaultLocale() ("ja").
 	var g models.Guild
 	if err := gdb.First(&g, "id = ?", guildID).Error; err != nil {
 		t.Fatalf("load guild failed: %v", err)
 	}
-	evView, _, _, _ := buildCustomEvent(nil, "en-US", nil)
-	autoView := formatGuildLocaleView(c, evView, &g)
+	autoView := formatGuildLocaleView(c, client, discord.LocaleEnglishUS, nil, &g)
 	if !strings.Contains(autoView, i18n.LocaleDisplayName(i18n.DefaultLocale())) {
-		t.Fatalf("expected auto view fallback to %q (not en-US user locale), got %q", i18n.LocaleDisplayName(i18n.DefaultLocale()), autoView)
+		t.Fatalf("expected auto view fallback to %q, got %q", i18n.LocaleDisplayName(i18n.DefaultLocale()), autoView)
 	}
 
-	// 2. /setting locale en-US with REST client must DeferCreateMessage BEFORE hook/DB completion and finish via UpdateInteractionResponse.
-	enVal := "en-US"
-	evSet, rtSet, _, _ := buildCustomEvent(nil, "en-US", &enVal)
-	if err := handleSettingLocale(c, evSet); err != nil {
-		t.Fatalf("handleSettingLocale failed: %v", err)
+	// 2. Selecting en-US with REST client defers update -> runs hook -> patches original response,
+	//    persists LocaleOverride == "en-US", and marks en-US option as default:true.
+	evSel, _, _ := newTestComponentEvent(t, client, guildID, "en-US", map[string]any{
+		"component_type": discord.ComponentTypeStringSelectMenu,
+		"custom_id":      customIDLocaleSelect,
+		"values":         []string{"en-US"},
+	})
+	origRespond := evSel.Respond
+	evSel.Respond = func(rt discord.InteractionResponseType, data discord.InteractionResponseData, opts ...rest.RequestOpt) error {
+		mu.Lock()
+		if rt == discord.InteractionResponseTypeDeferredUpdateMessage {
+			eventsLog = append(eventsLog, "defer_update")
+		} else {
+			eventsLog = append(eventsLog, "other_respond")
+		}
+		mu.Unlock()
+		return origRespond(rt, data, opts...)
 	}
-	if *rtSet != discord.InteractionResponseTypeDeferredCreateMessage {
-		t.Fatalf("expected DeferCreateMessage response type, got %v", *rtSet)
+	if err := handleLocaleSelect(c, evSel); err != nil {
+		t.Fatalf("handleLocaleSelect(en-US) failed: %v", err)
 	}
 	mu.Lock()
 	gotLog := slices.Clone(eventsLog)
 	gotPatch := patchedBody
 	mu.Unlock()
-	if !slices.Equal(gotLog, []string{"defer", "hook", "patch_original"}) {
-		t.Fatalf("expected defer -> hook -> patch_original order, got %v", gotLog)
+	if !slices.Equal(gotLog, []string{"defer_update", "hook", "patch_original"}) {
+		t.Fatalf("expected defer_update -> hook -> patch_original order, got %v", gotLog)
 	}
-	if !strings.Contains(gotPatch, "English (US) (en-US)") {
-		t.Fatalf("expected updated response mentioning en-US, got %q", gotPatch)
+	_ = gdb.First(&g, "id = ?", guildID)
+	if g.LocaleOverride != discord.LocaleEnglishUS {
+		t.Fatalf("expected LocaleOverride persisted as %q, got %q", discord.LocaleEnglishUS, g.LocaleOverride)
+	}
+	if !strings.Contains(gotPatch, `"value":"en-US","default":true`) {
+		t.Fatalf("expected patched response to mark en-US as default:true, got %q", gotPatch)
 	}
 
-	// 3. Invalid locale must reply immediately as ephemeral CreateMessage WITHOUT calling DeferCreateMessage.
+	// 3. Patch failure after defer sends ephemeral followup without returning error to overwrite screen.
 	mu.Lock()
 	eventsLog = nil
+	failPatch = true
 	mu.Unlock()
-	badVal := "bad-loc"
-	evBad, rtBad, bodyBad, flagsBad := buildCustomEvent(nil, "ja", &badVal)
-	if err := handleSettingLocale(c, evBad); err != nil {
-		t.Fatalf("handleSettingLocale(invalid) failed: %v", err)
-	}
-	if *rtBad != discord.InteractionResponseTypeCreateMessage || !flagsBad.Has(discord.MessageFlagEphemeral) {
-		t.Fatalf("expected immediate ephemeral CreateMessage for invalid locale, got rt=%v flags=%v", *rtBad, *flagsBad)
-	}
-	if *bodyBad == "" {
-		t.Fatal("expected non-empty invalid locale message")
+	evSelFail, _, _ := newTestComponentEvent(t, client, guildID, "en-US", map[string]any{
+		"component_type": discord.ComponentTypeStringSelectMenu,
+		"custom_id":      customIDLocaleSelect,
+		"values":         []string{"ja"},
+	})
+	if err := handleLocaleSelect(c, evSelFail); err != nil {
+		t.Fatalf("expected nil error on post-defer patch failure (handled via followup), got %v", err)
 	}
 	mu.Lock()
-	badEvents := slices.Clone(eventsLog)
+	gotFailLog := slices.Clone(eventsLog)
+	gotFollowup := followupBody
 	mu.Unlock()
-	if !slices.Equal(badEvents, []string{"create_message"}) {
-		t.Fatalf("expected no defer/patch on invalid locale, got %v", badEvents)
+	if !slices.Equal(gotFailLog, []string{"hook", "patch_original", "followup"}) {
+		t.Fatalf("expected hook -> patch_original -> followup on patch failure, got %v", gotFailLog)
+	}
+	if !strings.Contains(gotFollowup, "updating the settings screen failed") {
+		t.Fatalf("expected refresh_failed followup message, got %q", gotFollowup)
+	}
+
+	// 4. Invalid locale responds immediately as ephemeral CreateMessage without defer.
+	evBad, rtBad, rdBad := newTestComponentEvent(t, client, guildID, "ja", map[string]any{
+		"component_type": discord.ComponentTypeStringSelectMenu,
+		"custom_id":      customIDLocaleSelect,
+		"values":         []string{"bad-loc"},
+	})
+	if err := handleLocaleSelect(c, evBad); err != nil {
+		t.Fatalf("handleLocaleSelect(invalid) failed: %v", err)
+	}
+	mc, ok := (*rdBad).(discord.MessageCreate)
+	if *rtBad != discord.InteractionResponseTypeCreateMessage || !ok || !mc.Flags.Has(discord.MessageFlagEphemeral) {
+		t.Fatalf("expected immediate ephemeral CreateMessage for invalid locale, got rt=%v data=%T", *rtBad, *rdBad)
 	}
 }
 

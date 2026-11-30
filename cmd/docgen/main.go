@@ -89,17 +89,18 @@ func main() {
 	localesDir := flag.String("locales", "locales", "directory containing gobot locale YAML files")
 	flag.Parse()
 
-	if err := generate(*localesDir, *outDir, commands.PublicDefinitions()); err != nil {
+	if err := generate(*localesDir, *outDir, commands.PublicDefinitions); err != nil {
 		fmt.Fprintf(os.Stderr, "docgen failed: %v\n", err)
 		os.Exit(1)
 	}
 	fmt.Printf("Generated command reference markdown into %s\n", *outDir)
 }
 
-func generate(localesDir, outDir string, defs []components.CommandDefinition) error {
+func generate(localesDir, outDir string, loadDefs func() []components.CommandDefinition) error {
 	if err := i18n.LoadLocales(localesDir); err != nil {
 		return fmt.Errorf("load locales: %w", err)
 	}
+	defs := loadDefs()
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir %s: %w", outDir, err)
 	}
