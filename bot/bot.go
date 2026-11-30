@@ -570,7 +570,7 @@ func initBBSFederation(
 			Enabled:        true,
 			PublicURL:      fedCfg.Server.PublicURL,
 			BasePath:       fedCfg.Server.BasePath,
-			TrustedProxies: fedCfg.Server.TrustedProxies,
+			TrustedProxies: fedCfg.TrustedProxies,
 			BufferSize:     fedCfg.Server.EventBufferSize,
 			AccessTTL:      time.Duration(fedCfg.Server.AccessTokenTTLMinutes) * time.Minute,
 			RefreshTTL:     time.Duration(fedCfg.Server.RefreshTokenTTLDays) * 24 * time.Hour,
@@ -599,7 +599,7 @@ func initBBSFederation(
 			Enabled:        true,
 			PublicURL:      fedCfg.Client.PublicURL,
 			BasePath:       fedCfg.Client.BasePath,
-			TrustedProxies: fedCfg.Client.TrustedProxies,
+			TrustedProxies: fedCfg.TrustedProxies,
 		}
 		cbSrv, err := federation.NewCallbackServer(federation.CallbackServerDeps{
 			Config: cliCfg,
