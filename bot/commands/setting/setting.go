@@ -31,7 +31,6 @@ import (
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/snowflake/v2"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 
 	"github.com/sabafly/gobot/bot/components"
 	"github.com/sabafly/gobot/bot/components/generic"
@@ -217,7 +216,7 @@ func buildCommand() *generic.Command {
 					}
 					var schedules []models.BumpSchedule
 					now := time.Now()
-					if err := c.GormDB().Omit(clause.Associations).Where("remind_at <= ?", now).Find(&schedules).Error; err != nil {
+					if err := c.GormDB().Where("remind_at <= ?", now).Find(&schedules).Error; err != nil {
 						return errors.NewError(err)
 					}
 

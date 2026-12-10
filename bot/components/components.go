@@ -29,7 +29,6 @@ import (
 	"github.com/disgoorg/disgo/handler"
 	"github.com/disgoorg/snowflake/v2"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 
 	"github.com/sabafly/gobot/database"
 	"github.com/sabafly/gobot/internal/smap"
@@ -98,6 +97,5 @@ func (c *Components) GormDB() *gorm.DB {
 	if c.gormDb == nil || c.gormDb.DB == nil {
 		return nil
 	}
-	return c.gormDb.DB.WithContext(c.ctx).
-		Preload(clause.Associations)
+	return c.gormDb.DB.WithContext(c.ctx)
 }
