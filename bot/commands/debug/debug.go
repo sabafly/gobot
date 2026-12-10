@@ -22,6 +22,7 @@ package debug
 
 import (
 	"log/slog"
+	"slices"
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
@@ -34,6 +35,25 @@ import (
 	"github.com/sabafly/gobot/internal/errors"
 	"github.com/sabafly/gobot/internal/i18n"
 )
+
+func isDebugUser(c *components.Components, userID snowflake.ID) bool {
+	if c == nil {
+		return false
+	}
+	return slices.Contains(c.Config().Debug.DebugUsers, userID)
+}
+
+func debugUserHandler(fn generic.EventHandler[*events.ApplicationCommandInteractionCreate]) generic.PermissionCommandHandler {
+	return generic.CommandHandler(func(c *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
+		if !isDebugUser(c, event.User().ID) {
+			if err := generic.NoPermissionMessage(event, []generic.Permission{generic.PermissionString("debug")}); err != nil {
+				return errors.NewError(err)
+			}
+			return nil
+		}
+		return fn(c, event)
+	})
+}
 
 // Definition returns the static command specification without requiring runtime dependencies.
 func Definition() components.CommandDefinition {
@@ -104,7 +124,7 @@ func buildCommand() *generic.Command {
 			},
 		},
 		CommandHandlers: map[string]generic.PermissionCommandHandler{
-			"/debug/translate/get": generic.CommandHandler(func(c *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
+			"/debug/translate/get": debugUserHandler(func(c *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
 				key := event.SlashCommandInteractionData().String("key")
 				locale := discord.Locale(event.SlashCommandInteractionData().String("locale"))
 				if err := event.CreateMessage(
@@ -116,7 +136,7 @@ func buildCommand() *generic.Command {
 				}
 				return nil
 			}),
-			"/debug/translate/reload": generic.CommandHandler(func(c *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
+			"/debug/translate/reload": debugUserHandler(func(c *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
 				if err := i18n.LoadLocales(c.Config().LocaleDir); err != nil {
 					slog.Error("ロケールファイルを読み込めません", "err", err)
 					return errors.NewError(err)
@@ -130,8 +150,19 @@ func buildCommand() *generic.Command {
 				}
 				return nil
 			}),
-			"/debug/guild/leave": generic.CommandHandler(func(c *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
-				guildID := snowflake.MustParse(event.SlashCommandInteractionData().String("guild"))
+			"/debug/guild/leave": debugUserHandler(func(c *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
+				guildID, err := snowflake.Parse(event.SlashCommandInteractionData().String("guild"))
+				if err != nil || guildID == 0 {
+					if err := event.CreateMessage(
+						discordutil.NewMessageBuilder().
+							SetContent("Invalid guild ID").
+							SetFlags(discord.MessageFlagEphemeral).
+							BuildCreate(),
+					); err != nil {
+						return errors.NewError(err)
+					}
+					return nil
+				}
 				if err := event.Client().Rest.LeaveGuild(guildID); err != nil {
 					return errors.NewError(err)
 				}
