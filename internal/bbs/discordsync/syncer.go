@@ -758,7 +758,7 @@ func (s *Syncer) publishPostInternal(
 				recordMirror(m.GuildID, tID, mID)
 			})
 		}
-		s.notifyWatchers(s.backgroundCtx(), client, board, thread, post, mirroredByGuild)
+		go s.notifyWatchers(s.backgroundCtx(), client, board, thread, post, mirroredByGuild)
 		if thread.Status == bbs.ThreadStatusArchived {
 			s.SyncArchive(s.backgroundCtx(), client, board, thread, hitMaxRes)
 		}
