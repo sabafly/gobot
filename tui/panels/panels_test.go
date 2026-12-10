@@ -1215,7 +1215,7 @@ func TestLogsPanel_DeactivatedStopsStreamAndClearsLoading(t *testing.T) {
 	if len(retryMsgs) != 1 {
 		t.Fatalf("expected 1 reload msg after reactivation, got %d", len(retryMsgs))
 	}
-	p, _ = p.Update(retryMsgs[0], ctx)
+	_, _ = p.Update(retryMsgs[0], ctx)
 	if !lp.streaming {
 		t.Fatal("expected LogsPanel to resume streaming after reactivation")
 	}
