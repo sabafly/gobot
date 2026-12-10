@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/disgoorg/disgo/bot"
@@ -615,6 +616,65 @@ func buildCommand() *generic.Command {
 	}
 }
 
+const rankingMemberFetchConcurrency = 5
+
+func resolveRankingMembers(client *bot.Client, guildID snowflake.ID, userIDs []snowflake.ID) []*discord.Member {
+	members := make([]*discord.Member, len(userIDs))
+	if client == nil || len(userIDs) == 0 {
+		return members
+	}
+
+	type miss struct {
+		idx    int
+		userID snowflake.ID
+	}
+
+	var misses []miss
+	for i, uid := range userIDs {
+		if client.Caches != nil {
+			if m, ok := client.Caches.Member(guildID, uid); ok {
+				member := m
+				members[i] = &member
+				continue
+			}
+		}
+		misses = append(misses, miss{idx: i, userID: uid})
+	}
+
+	if len(misses) == 0 || client.Rest == nil {
+		return members
+	}
+
+	sem := make(chan struct{}, rankingMemberFetchConcurrency)
+	var wg sync.WaitGroup
+	for _, m := range misses {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(idx int, uid snowflake.ID) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			user, err := client.Rest.GetMember(guildID, uid)
+			if err != nil {
+				slog.Error("failed to get user for ranking", "user_id", uid, "error", err)
+				return
+			}
+			if user != nil {
+				members[idx] = user
+				if client.Caches != nil {
+					if user.GuildID == 0 {
+						user.GuildID = guildID
+					}
+					client.Caches.AddMember(*user)
+				}
+			}
+		}(m.idx, m.userID)
+	}
+	wg.Wait()
+
+	return members
+}
+
 func inGuildRanking(c *components.Components, locale discord.Locale, client *bot.Client, guildID snowflake.ID, limit int, skip int, userID *snowflake.ID) (string, error) {
 	var guild *models.Guild
 	if err := c.GormDB().Where("id = ?", guildID).First(&guild).Error; err != nil {
@@ -638,14 +698,17 @@ func inGuildRanking(c *components.Components, locale discord.Locale, client *bot
 	} else if len(rankQuery) == 0 {
 		return i18n.TranslateText(locale, "command.currency.ranking.no_result"), nil
 	}
+
+	userIDs := make([]snowflake.ID, len(rankQuery))
+	for i, point := range rankQuery {
+		userIDs[i] = point.UserID
+	}
+	members := resolveRankingMembers(client, guildID, userIDs)
+
 	cName := GetCurrencyName(c, guildID)
 	var result strings.Builder
-	for _, point := range rankQuery {
-		user, err := client.Rest.GetMember(guildID, point.UserID)
-		if err != nil {
-			slog.Error("failed to get user for ranking", "user_id", point.UserID, "error", err)
-			user = nil
-		}
+	for i, point := range rankQuery {
+		user := members[i]
 		name := fmt.Sprintf("<@%d>", point.UserID)
 		if user != nil {
 			name = fmt.Sprintf("**%s**", user.EffectiveName())
