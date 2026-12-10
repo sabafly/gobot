@@ -714,10 +714,20 @@ func (s *Syncer) publishPostInternal(
 		return 0, 0, err
 	}
 
-	var srcGuildID, srcThreadID, srcMsgID snowflake.ID
+	var srcThreadID, srcMsgID snowflake.ID
 	var srcErr error
 	var sourceMatched bool
 	var otherMounts []bbs.BoardMount
+	var mirrorMu sync.Mutex
+	mirroredByGuild := make(map[snowflake.ID]mirroredPostRef, len(mounts))
+	recordMirror := func(guildID, threadID, msgID snowflake.ID) {
+		if guildID == 0 || threadID == 0 || msgID == 0 {
+			return
+		}
+		mirrorMu.Lock()
+		mirroredByGuild[guildID] = mirroredPostRef{threadID: threadID, msgID: msgID}
+		mirrorMu.Unlock()
+	}
 	for _, m := range mounts {
 		if sourceMountID != nil && m.ID == *sourceMountID {
 			sourceMatched = true
@@ -725,7 +735,8 @@ func (s *Syncer) publishPostInternal(
 			if err != nil {
 				srcErr = err
 			} else {
-				srcGuildID, srcThreadID, srcMsgID = m.GuildID, tID, mID
+				srcThreadID, srcMsgID = tID, mID
+				recordMirror(m.GuildID, tID, mID)
 			}
 		} else {
 			otherMounts = append(otherMounts, m)
@@ -735,27 +746,27 @@ func (s *Syncer) publishPostInternal(
 		srcErr = ErrSourceMountInactive
 	}
 
-	go s.notifyWatchers(s.backgroundCtx(), client, board, thread, post, srcGuildID, srcThreadID, srcMsgID)
-
-	if len(otherMounts) > 0 || thread.Status == bbs.ThreadStatusArchived {
-		hitMaxRes := post.ResNumber >= thread.Rules.Normalize().MaxRes
-		fanoutFn := func() {
-			if len(otherMounts) > 0 {
-				s.fanout(otherMounts, func(m bbs.BoardMount) {
-					if _, _, err := s.mirrorPostToMount(s.backgroundCtx(), client, m, board, thread, post, backwardRefs, locale); err != nil {
-						slog.Warn("bbs fanout post mirror failed", "mount_id", m.ID, "guild_id", m.GuildID, "err", err)
-					}
-				})
-			}
-			if thread.Status == bbs.ThreadStatusArchived {
-				s.SyncArchive(s.backgroundCtx(), client, board, thread, hitMaxRes)
-			}
+	hitMaxRes := post.ResNumber >= thread.Rules.Normalize().MaxRes
+	postSyncFn := func() {
+		if len(otherMounts) > 0 {
+			s.fanout(otherMounts, func(m bbs.BoardMount) {
+				tID, mID, err := s.mirrorPostToMount(s.backgroundCtx(), client, m, board, thread, post, backwardRefs, locale)
+				if err != nil {
+					slog.Warn("bbs fanout post mirror failed", "mount_id", m.ID, "guild_id", m.GuildID, "err", err)
+					return
+				}
+				recordMirror(m.GuildID, tID, mID)
+			})
 		}
-		if sourceMountID != nil {
-			go fanoutFn()
-		} else {
-			fanoutFn()
+		go s.notifyWatchers(s.backgroundCtx(), client, board, thread, post, mirroredByGuild)
+		if thread.Status == bbs.ThreadStatusArchived {
+			s.SyncArchive(s.backgroundCtx(), client, board, thread, hitMaxRes)
 		}
+	}
+	if sourceMountID != nil {
+		go postSyncFn()
+	} else {
+		postSyncFn()
 	}
 
 	if srcErr != nil {
@@ -1424,15 +1435,18 @@ func (s *Syncer) repositionBoardTextGuide(ctx context.Context, client *bot.Clien
 	}
 }
 
+type mirroredPostRef struct {
+	threadID snowflake.ID
+	msgID    snowflake.ID
+}
+
 func (s *Syncer) notifyWatchers(
 	ctx context.Context,
 	client *bot.Client,
 	board bbs.Board,
 	thread bbs.Thread,
 	post bbs.Post,
-	srcGuildID snowflake.ID,
-	srcThreadID snowflake.ID,
-	srcMsgID snowflake.ID,
+	mirroredByGuild map[snowflake.ID]mirroredPostRef,
 ) {
 	if client == nil {
 		return
@@ -1446,11 +1460,6 @@ func (s *Syncer) notifyWatchers(
 		authorUserID = audit.AuthorUserID
 	} else if err != nil && !errors.Is(err, bbs.ErrNotFound) {
 		return
-	}
-
-	var jumpURL string
-	if srcGuildID != 0 && srcThreadID != 0 && srcMsgID != 0 {
-		jumpURL = discord.MessageURL(srcGuildID, srcThreadID, srcMsgID)
 	}
 
 	// Access GORM DB from native store via database helper if available, or check user DM via DB if attached.
@@ -1490,8 +1499,10 @@ func (s *Syncer) notifyWatchers(
 			"thread": bbs.ClearFormat(thread.Title),
 			"res":    post.ResNumber,
 		})
-		if jumpURL != "" {
-			bodyText += "\n" + jumpURL
+		if w.GuildID != 0 {
+			if ref, ok := mirroredByGuild[w.GuildID]; ok && ref.threadID != 0 && ref.msgID != 0 {
+				bodyText += "\n" + discord.MessageURL(w.GuildID, ref.threadID, ref.msgID)
+			}
 		}
 		unwatchBtn := TruncateRunes(i18n.TranslateText(watchLocale, "components.bbs.watch.dm.unwatch_btn"), MaxButtonLabelRunes)
 		dmMsg := discord.NewMessageCreateV2(

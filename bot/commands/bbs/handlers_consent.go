@@ -212,9 +212,14 @@ func (s *System) handleConsentModal(e *handler.ModalEvent) error {
 			thread, tErr := s.Service.GetThread(e.Ctx, act.TargetID)
 			var wErr error
 			if tErr == nil {
+				var watchGuildID snowflake.ID
+				if e.GuildID() != nil {
+					watchGuildID = *e.GuildID()
+				}
 				wErr = s.Service.Store.SaveThreadWatch(e.Ctx, &bbscore.ThreadWatch{
 					ThreadID:  act.TargetID,
 					UserID:    e.User().ID,
+					GuildID:   watchGuildID,
 					Locale:    string(loc),
 					CreatedAt: time.Now(),
 				})
