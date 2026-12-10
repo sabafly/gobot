@@ -852,9 +852,14 @@ func (s *System) handleWatchToggle(e *handler.ComponentEvent) error {
 		return nil
 	}
 
+	var watchGuildID snowflake.ID
+	if e.GuildID() != nil {
+		watchGuildID = *e.GuildID()
+	}
 	if err := s.Service.Store.SaveThreadWatch(e.Ctx, &bbscore.ThreadWatch{
 		ThreadID:  threadID,
 		UserID:    e.User().ID,
+		GuildID:   watchGuildID,
 		Locale:    string(loc),
 		CreatedAt: time.Now(),
 	}); err != nil {

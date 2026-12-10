@@ -1316,6 +1316,8 @@ func TestConsentModalFlow_And_UnconsentedReaderAccess(t *testing.T) {
 	}
 	if w, wErr := store.GetThreadWatch(ctx, th.ID, uWatch); wErr != nil || w == nil {
 		t.Fatalf("expected uWatch thread watch saved automatically, got %+v err=%v", w, wErr)
+	} else if w.GuildID != guildID {
+		t.Fatalf("expected uWatch thread watch GuildID=%d, got %d", guildID, w.GuildID)
 	}
 
 	// 3b. NewThread / NewPost / ReplyPost / ReportThread / ReportPostButton -> ConsentModal -> continue button ephemeral response.

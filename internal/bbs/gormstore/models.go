@@ -251,6 +251,7 @@ type BBSThreadWatch struct {
 	ID        uuid.UUID    `gorm:"type:varchar(36);primaryKey"`
 	ThreadID  uuid.UUID    `gorm:"type:varchar(36);not null;uniqueIndex:idx_bbs_watch_thread_user"`
 	UserID    snowflake.ID `gorm:"not null;uniqueIndex:idx_bbs_watch_thread_user"`
+	GuildID   snowflake.ID `gorm:"not null;default:0"`
 	Locale    string       `gorm:"type:varchar(16);not null;default:'ja'"`
 	CreatedAt time.Time    `gorm:"not null"`
 }

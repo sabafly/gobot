@@ -829,3 +829,238 @@ func TestSyncer_ScheduleRefreshGuildBoardGuides_DebouncesAndRerunsLatest(t *test
 		t.Fatalf("expected canceled context not to run refresh, got count=%d", got)
 	}
 }
+
+func TestSyncer_NotifyWatchersNoCrossGuildLinkLeak(t *testing.T) {
+	if err := i18n.LoadLocales("../../../locales"); err != nil {
+		t.Fatalf("load locales failed: %v", err)
+	}
+	ctx := context.Background()
+	store, svc := newSyncerTestEnv(t)
+
+	guildA := snowflake.ID(710001)
+	guildB := snowflake.ID(720002)
+	authorID := snowflake.ID(800001)
+	for _, gid := range []snowflake.ID{guildA, guildB} {
+		if _, err := svc.SetupGuild(ctx, bbs.GuildSetupInput{GuildID: gid, Enabled: true, ActorUserID: 1}); err != nil {
+			t.Fatalf("SetupGuild failed: %v", err)
+		}
+	}
+	if _, err := svc.AcceptPolicy(ctx, authorID); err != nil {
+		t.Fatalf("AcceptPolicy author failed: %v", err)
+	}
+	cat, err := svc.CreateCategory(ctx, bbs.CreateCategoryInput{Scope: bbs.ScopeGlobal, Name: "総合"})
+	if err != nil {
+		t.Fatalf("CreateCategory failed: %v", err)
+	}
+	board, err := svc.CreateBoard(ctx, bbs.CreateBoardInput{
+		CategoryID: cat.ID,
+		Scope:      bbs.ScopeGlobal,
+		Name:       "グローバル監視板",
+		Rules:      bbs.BoardRules{MaxRes: 100}.Normalize(),
+	})
+	if err != nil {
+		t.Fatalf("CreateBoard failed: %v", err)
+	}
+	_, thread, _, err := svc.CreateThread(ctx, bbs.CreateThreadInput{
+		BoardID: board.ID,
+		GuildID: guildA,
+		UserID:  authorID,
+		Title:   "クロスマウントスレ",
+		RawBody: "1レス目",
+	})
+	if err != nil {
+		t.Fatalf("CreateThread failed: %v", err)
+	}
+	chanA := snowflake.ID(710011)
+	chanB := snowflake.ID(720012)
+	threadChA := snowflake.ID(710021)
+	threadChB := snowflake.ID(720022)
+	msgA := snowflake.ID(710099)
+	msgB := snowflake.ID(720099)
+
+	mountA := &bbs.BoardMount{
+		ID:          uuid.New(),
+		BoardID:     board.ID,
+		ProviderKey: bbs.DefaultProviderKey,
+		GuildID:     guildA,
+		ChannelID:   chanA,
+		Locale:      "ja",
+		Active:      true,
+	}
+	mountB := &bbs.BoardMount{
+		ID:          uuid.New(),
+		BoardID:     board.ID,
+		ProviderKey: bbs.DefaultProviderKey,
+		GuildID:     guildB,
+		ChannelID:   chanB,
+		Locale:      "ja",
+		Active:      true,
+	}
+	for _, m := range []*bbs.BoardMount{mountA, mountB} {
+		if err := store.CreateBoardMount(ctx, m); err != nil {
+			t.Fatalf("CreateBoardMount failed: %v", err)
+		}
+	}
+
+	tmA := &bbs.ThreadMirror{
+		ID:              uuid.New(),
+		ThreadID:        thread.ID,
+		BoardMountID:    mountA.ID,
+		GuildID:         guildA,
+		DiscordThreadID: threadChA,
+		SyncedUpToRes:   1,
+	}
+	pmA1 := &bbs.PostMirror{
+		ID:               uuid.New(),
+		PostID:           uuid.New(),
+		ThreadID:         thread.ID,
+		ResNumber:        1,
+		ThreadMirrorID:   tmA.ID,
+		GuildID:          guildA,
+		DiscordMessageID: snowflake.ID(710031),
+	}
+	if err := store.CreateThreadAndPostMirror(ctx, tmA, pmA1); err != nil {
+		t.Fatalf("CreateThreadAndPostMirror A failed: %v", err)
+	}
+	tmB := &bbs.ThreadMirror{
+		ID:              uuid.New(),
+		ThreadID:        thread.ID,
+		BoardMountID:    mountB.ID,
+		GuildID:         guildB,
+		DiscordThreadID: threadChB,
+		SyncedUpToRes:   1,
+	}
+	pmB1 := &bbs.PostMirror{
+		ID:               uuid.New(),
+		PostID:           pmA1.PostID,
+		ThreadID:         thread.ID,
+		ResNumber:        1,
+		ThreadMirrorID:   tmB.ID,
+		GuildID:          guildB,
+		DiscordMessageID: snowflake.ID(720031),
+	}
+	if err := store.CreateThreadAndPostMirror(ctx, tmB, pmB1); err != nil {
+		t.Fatalf("CreateThreadAndPostMirror B failed: %v", err)
+	}
+
+	watcherA := snowflake.ID(810001)
+	watcherB := snowflake.ID(820002)
+	watcherLegacy := snowflake.ID(830003)
+	dmChanA := snowflake.ID(910001)
+	dmChanB := snowflake.ID(920002)
+	dmChanLegacy := snowflake.ID(930003)
+
+	watches := []bbs.ThreadWatch{
+		{ID: uuid.New(), ThreadID: thread.ID, UserID: watcherA, GuildID: guildA, Locale: "ja"},
+		{ID: uuid.New(), ThreadID: thread.ID, UserID: watcherB, GuildID: guildB, Locale: "ja"},
+		{ID: uuid.New(), ThreadID: thread.ID, UserID: watcherLegacy, GuildID: 0, Locale: "ja"},
+	}
+	for i := range watches {
+		if err := store.SaveThreadWatch(ctx, &watches[i]); err != nil {
+			t.Fatalf("SaveThreadWatch failed: %v", err)
+		}
+		if _, err := svc.AcceptPolicy(ctx, watches[i].UserID); err != nil {
+			t.Fatalf("AcceptPolicy failed: %v", err)
+		}
+	}
+
+	var mu sync.Mutex
+	dmPayloads := make(map[snowflake.ID]string)
+	doneCh := make(chan struct{}, 3)
+
+	client := newMockRestClient(t, func(req *http.Request) (*http.Response, error) {
+		p := strings.TrimPrefix(req.URL.Path, "/api/v10")
+		bodyBytes, _ := io.ReadAll(req.Body)
+		bodyStr := string(bodyBytes)
+		switch {
+		case req.Method == http.MethodPost && p == "/users/@me/channels":
+			var payload struct {
+				RecipientID snowflake.ID `json:"recipient_id"`
+			}
+			_ = json.Unmarshal(bodyBytes, &payload)
+			var chID snowflake.ID
+			switch payload.RecipientID {
+			case watcherA:
+				chID = dmChanA
+			case watcherB:
+				chID = dmChanB
+			case watcherLegacy:
+				chID = dmChanLegacy
+			}
+			return jsonResponse(http.StatusOK, map[string]any{"id": chID.String(), "type": 1}), nil
+		case req.Method == http.MethodPost && p == fmt.Sprintf("/channels/%d/messages", threadChA):
+			return jsonResponse(http.StatusOK, map[string]any{"id": msgA.String()}), nil
+		case req.Method == http.MethodPost && p == fmt.Sprintf("/channels/%d/messages", threadChB):
+			return jsonResponse(http.StatusOK, map[string]any{"id": msgB.String()}), nil
+		case req.Method == http.MethodPost && (p == fmt.Sprintf("/channels/%d/messages", dmChanA) ||
+			p == fmt.Sprintf("/channels/%d/messages", dmChanB) ||
+			p == fmt.Sprintf("/channels/%d/messages", dmChanLegacy)):
+			var chID snowflake.ID
+			switch p {
+			case fmt.Sprintf("/channels/%d/messages", dmChanA):
+				chID = dmChanA
+			case fmt.Sprintf("/channels/%d/messages", dmChanB):
+				chID = dmChanB
+			case fmt.Sprintf("/channels/%d/messages", dmChanLegacy):
+				chID = dmChanLegacy
+			}
+			mu.Lock()
+			dmPayloads[chID] = bodyStr
+			mu.Unlock()
+			doneCh <- struct{}{}
+			return jsonResponse(http.StatusOK, map[string]any{"id": "999111"}), nil
+		case req.Method == http.MethodGet && strings.HasPrefix(p, "/channels/"):
+			return jsonResponse(http.StatusOK, map[string]any{"id": strings.TrimPrefix(p, "/channels/"), "type": 11, "thread_metadata": map[string]any{"archived": false}}), nil
+		}
+		return jsonResponse(http.StatusOK, map[string]any{"id": "999001"}), nil
+	})
+
+	syncer := discordsync.NewSyncer(svc)
+	syncer.Debouncer = discordsync.NewControlPanelDebouncerWithTimer(time.Hour, func(_ time.Duration, _ func()) discordsync.DebounceTimer {
+		return &fakeTimer{}
+	})
+
+	post := bbs.Post{
+		ID:        uuid.New(),
+		ThreadID:  thread.ID,
+		ResNumber: 2,
+		Name:      "名無しさん",
+		Body:      "Guild Aからの投稿",
+		CreatedAt: time.Now(),
+	}
+	if _, _, err := syncer.PublishPost(ctx, client, mountA.ID, *board, *thread, post, nil, discord.LocaleJapanese); err != nil {
+		t.Fatalf("PublishPost failed: %v", err)
+	}
+
+	for i := 0; i < 3; i++ {
+		select {
+		case <-doneCh:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for DM notification %d/3", i+1)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	urlA := discord.MessageURL(guildA, threadChA, msgA)
+	urlB := discord.MessageURL(guildB, threadChB, msgB)
+
+	if !strings.Contains(dmPayloads[dmChanA], urlA) {
+		t.Errorf("watcherA DM should contain Guild A URL %q, got: %s", urlA, dmPayloads[dmChanA])
+	}
+	if strings.Contains(dmPayloads[dmChanA], guildB.String()) {
+		t.Errorf("watcherA DM leaked Guild B ID %s: %s", guildB, dmPayloads[dmChanA])
+	}
+
+	if !strings.Contains(dmPayloads[dmChanB], urlB) {
+		t.Errorf("watcherB DM should contain Guild B URL %q, got: %s", urlB, dmPayloads[dmChanB])
+	}
+	if strings.Contains(dmPayloads[dmChanB], guildA.String()) {
+		t.Errorf("watcherB DM leaked poster's Guild A ID %s: %s", guildA, dmPayloads[dmChanB])
+	}
+
+	if strings.Contains(dmPayloads[dmChanLegacy], "discord.com/channels/") {
+		t.Errorf("legacy watcher (GuildID=0) DM must not include any guild link, got: %s", dmPayloads[dmChanLegacy])
+	}
+}
