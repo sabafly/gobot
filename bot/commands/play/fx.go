@@ -19,6 +19,7 @@ import (
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/sabafly/gobot/bot/commands/currency"
 	"github.com/sabafly/gobot/bot/components"
@@ -280,6 +281,25 @@ func hasMarginCall(c *components.Components, userID snowflake.ID, guildID snowfl
 	return false, nil
 }
 
+var (
+	errFXMaxPositions   = errors.New("fx max positions reached")
+	errFXMinRatioMargin = errors.New("fx margin below minimum ratio")
+)
+
+func getPointsTxForUpdate(tx *gorm.DB, userID snowflake.ID, guildID snowflake.ID) (int64, error) {
+	var userPoint models.Currency
+	err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("user_id = ? AND guild_id = ?", userID, guildID).
+		First(&userPoint).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	return userPoint.Points, nil
+}
+
 // redirectRefundToMarginCalls distributes the refund of a closed healthy position to other warned positions of the user.
 // Returns the remaining refund that should be returned to the user's wallet.
 func redirectRefundToMarginCalls(tx *gorm.DB, userID snowflake.ID, guildID snowflake.ID, closedPosID uuid.UUID, refund int64, ticker *TickerResponse) (int64, error) {
@@ -288,7 +308,9 @@ func redirectRefundToMarginCalls(tx *gorm.DB, userID snowflake.ID, guildID snowf
 	}
 
 	var otherPositions []models.FXPosition
-	if err := tx.Where("user_id = ? AND guild_id = ? AND id != ?", userID, guildID, closedPosID).Find(&otherPositions).Error; err != nil {
+	if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Where("user_id = ? AND guild_id = ? AND id != ?", userID, guildID, closedPosID).
+		Find(&otherPositions).Error; err != nil {
 		return refund, err
 	}
 
@@ -317,12 +339,20 @@ func redirectRefundToMarginCalls(tx *gorm.DB, userID snowflake.ID, guildID snowf
 			needed := int64(math.Ceil(float64(otherInitMargin)*otherOpt.MarginCallRatio/100.0)) - other.Margin - int64(otherPnl)
 			if needed > 0 && actualRefund > 0 {
 				addAmount := min(actualRefund, needed)
-				other.Margin += addAmount
-				other.MarginCallNotified = false
-				if err := tx.Save(other).Error; err != nil {
-					return actualRefund, err
+				res := tx.Model(&models.FXPosition{}).
+					Where("id = ?", other.ID).
+					Updates(map[string]any{
+						"margin":               gorm.Expr("margin + ?", addAmount),
+						"margin_call_notified": false,
+					})
+				if res.Error != nil {
+					return actualRefund, res.Error
 				}
-				actualRefund -= addAmount
+				if res.RowsAffected == 1 {
+					other.Margin += addAmount
+					other.MarginCallNotified = false
+					actualRefund -= addAmount
+				}
 			}
 		}
 	}
@@ -333,9 +363,6 @@ func redirectRefundToMarginCalls(tx *gorm.DB, userID snowflake.ID, guildID snowf
 func liquidatePosition(c *components.Components, client *bot.Client, pos *models.FXPosition, ticker *TickerResponse, currentPrice float64, pnl float64) error {
 	pnlInt := int64(pnl)
 	var deficit int64
-	if pos.Margin+pnlInt < 0 {
-		deficit = -(pos.Margin + pnlInt)
-	}
 
 	type closedInfo struct {
 		symbol    string
@@ -346,22 +373,43 @@ func liquidatePosition(c *components.Components, client *bot.Client, pos *models
 		valuation int64
 	}
 	var closedPositions []closedInfo
+	var liquidatedMargin int64
 
 	err := c.GormDB().Transaction(func(tx *gorm.DB) error {
-		if err := tx.Delete(pos).Error; err != nil {
+		closedPositions = nil
+		deficit = 0
+
+		var dbPos models.FXPosition
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ?", pos.ID).
+			First(&dbPos).Error; err != nil {
 			return err
+		}
+		liquidatedMargin = dbPos.Margin
+		if dbPos.Margin+pnlInt < 0 {
+			deficit = -(dbPos.Margin + pnlInt)
+		}
+
+		res := tx.Where("id = ?", dbPos.ID).Delete(&models.FXPosition{})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return gorm.ErrRecordNotFound
 		}
 
 		if deficit == 0 {
-			remaining := pos.Margin + pnlInt
+			remaining := dbPos.Margin + pnlInt
 			if remaining > 0 {
-				if err := currency.AddPointTx(tx, pos.UserID, pos.GuildID, remaining); err != nil {
+				if err := currency.AddPointTx(tx, dbPos.UserID, dbPos.GuildID, remaining); err != nil {
 					return err
 				}
 			}
 		} else {
 			var otherPositions []models.FXPosition
-			if err := tx.Where("user_id = ? AND guild_id = ? AND id != ?", pos.UserID, pos.GuildID, pos.ID).Find(&otherPositions).Error; err != nil {
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+				Where("user_id = ? AND guild_id = ? AND id != ?", dbPos.UserID, dbPos.GuildID, dbPos.ID).
+				Find(&otherPositions).Error; err != nil {
 				return err
 			}
 
@@ -385,8 +433,12 @@ func liquidatePosition(c *components.Components, client *bot.Client, pos *models
 				otherPnl := getPnL(&other, otherPrice)
 				otherVal := other.Margin + int64(otherPnl)
 
-				if err := tx.Delete(&other).Error; err != nil {
-					return err
+				otherRes := tx.Where("id = ?", other.ID).Delete(&models.FXPosition{})
+				if otherRes.Error != nil {
+					return otherRes.Error
+				}
+				if otherRes.RowsAffected != 1 {
+					continue
 				}
 
 				closedPositions = append(closedPositions, closedInfo{
@@ -401,7 +453,7 @@ func liquidatePosition(c *components.Components, client *bot.Client, pos *models
 				if otherVal > 0 {
 					if otherVal >= deficit {
 						remaining := otherVal - deficit
-						if err := currency.AddPointTx(tx, pos.UserID, pos.GuildID, remaining); err != nil {
+						if err := currency.AddPointTx(tx, dbPos.UserID, dbPos.GuildID, remaining); err != nil {
 							return err
 						}
 						deficit = 0
@@ -413,11 +465,13 @@ func liquidatePosition(c *components.Components, client *bot.Client, pos *models
 
 			if deficit > 0 {
 				var userPoint models.Currency
-				if err := tx.Where("user_id = ? AND guild_id = ?", pos.UserID, pos.GuildID).First(&userPoint).Error; err == nil {
+				if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+					Where("user_id = ? AND guild_id = ?", dbPos.UserID, dbPos.GuildID).
+					First(&userPoint).Error; err == nil {
 					points := userPoint.Points
 					deduct := min(points, deficit)
 					if deduct > 0 {
-						if err := currency.AddPointTx(tx, pos.UserID, pos.GuildID, -deduct); err != nil {
+						if err := currency.DeductPointTx(tx, dbPos.UserID, dbPos.GuildID, deduct); err != nil {
 							return err
 						}
 						deficit -= deduct
@@ -431,6 +485,7 @@ func liquidatePosition(c *components.Components, client *bot.Client, pos *models
 	if err != nil {
 		return err
 	}
+	pos.Margin = liquidatedMargin
 
 	if client != nil && client.Rest != nil {
 		var dbUser models.User
@@ -822,7 +877,7 @@ func FXPrecondition(event *events.ComponentInteractionCreate) (*FXSession, error
 	if err != nil {
 		return nil, errors.NewError(err)
 	}
-	session, ok := fx_sessions.Get(id)
+	sessionPtr, ok := fx_sessions.Get(id)
 	if !ok {
 		builder := discordutil.NewMessageBuilder().
 			SetIsComponentsV2(true).
@@ -835,6 +890,8 @@ func FXPrecondition(event *events.ComponentInteractionCreate) (*FXSession, error
 		_ = discordutil.RespondMessage(event, builder)
 		return nil, nil
 	}
+	sessionCopy := *sessionPtr
+	session := &sessionCopy
 	if session.UserID != event.User().ID {
 		builder := discordutil.NewMessageBuilder().
 			SetIsComponentsV2(true).
@@ -1128,7 +1185,7 @@ func FXAddMarginModalHandler(c *components.Components, event *events.ModalSubmit
 	if err != nil {
 		return errors.NewError(err)
 	}
-	session, ok := fx_sessions.Get(id)
+	sessionPtr, ok := fx_sessions.Get(id)
 	if !ok {
 		builder := discordutil.NewMessageBuilder().
 			SetIsComponentsV2(true).
@@ -1141,6 +1198,8 @@ func FXAddMarginModalHandler(c *components.Components, event *events.ModalSubmit
 		_ = discordutil.RespondMessage(event, builder)
 		return nil
 	}
+	sessionCopy := *sessionPtr
+	session := &sessionCopy
 	if session.UserID != event.User().ID {
 		builder := discordutil.NewMessageBuilder().
 			SetIsComponentsV2(true).
@@ -1169,27 +1228,6 @@ func FXAddMarginModalHandler(c *components.Components, event *events.ModalSubmit
 		return nil
 	}
 
-	points, _, err := currency.GetPoint(c, event.User().ID, *event.GuildID())
-	if err != nil {
-		return errors.NewError(err)
-	}
-
-	if points < amount {
-		builder := discordutil.NewMessageBuilder().
-			SetIsComponentsV2(true).
-			SetComponents(
-				discord.NewContainer(
-					discord.NewTextDisplay(i18n.TranslateText(event.Locale(), "components.play.fx.err_insufficient_points", withCurrency(c, *event.GuildID(), map[string]any{
-						"margin": amount,
-						"points": points,
-					}))),
-				).WithAccentColor(0xE74C3C),
-			).
-			AddFlags(discord.MessageFlagEphemeral)
-		_ = discordutil.RespondMessage(event, builder)
-		return nil
-	}
-
 	if session.ActivePositionID == nil {
 		builder := discordutil.NewMessageBuilder().
 			SetIsComponentsV2(true).
@@ -1203,9 +1241,24 @@ func FXAddMarginModalHandler(c *components.Components, event *events.ModalSubmit
 		return nil
 	}
 
-	pos, err := getFXPositionByID(c, *session.ActivePositionID)
-	if err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+	txErr := c.GormDB().Transaction(func(tx *gorm.DB) error {
+		res := tx.Model(&models.FXPosition{}).
+			Where("id = ? AND user_id = ? AND guild_id = ?", *session.ActivePositionID, event.User().ID, *event.GuildID()).
+			Updates(map[string]any{
+				"margin":               gorm.Expr("margin + ?", amount),
+				"margin_call_notified": false,
+			})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return gorm.ErrRecordNotFound
+		}
+
+		return currency.DeductPointTx(tx, event.User().ID, *event.GuildID(), amount)
+	})
+	if txErr != nil {
+		if errors.Is(txErr, gorm.ErrRecordNotFound) {
 			builder := discordutil.NewMessageBuilder().
 				SetIsComponentsV2(true).
 				SetComponents(
@@ -1217,20 +1270,23 @@ func FXAddMarginModalHandler(c *components.Components, event *events.ModalSubmit
 			_ = discordutil.RespondMessage(event, builder)
 			return nil
 		}
-		return errors.NewError(err)
-	}
-
-	if err := currency.AddPoint(c, event.User().ID, *event.GuildID(), -amount); err != nil {
-		return errors.NewError(err)
-	}
-
-	pos.Margin += amount
-	pos.MarginCallNotified = false
-	if err := c.GormDB().Save(pos).Error; err != nil {
-		if refundErr := currency.AddPoint(c, event.User().ID, *event.GuildID(), amount); refundErr != nil {
-			slog.Error("CRITICAL: failed to refund points to user after margin addition failed", "user_id", event.User().ID, "guild_id", *event.GuildID(), "session_id", session.ID, "refund", amount, "error", refundErr)
+		if errors.Is(txErr, currency.ErrInsufficientPoints) {
+			points, _, _ := currency.GetPoint(c, event.User().ID, *event.GuildID())
+			builder := discordutil.NewMessageBuilder().
+				SetIsComponentsV2(true).
+				SetComponents(
+					discord.NewContainer(
+						discord.NewTextDisplay(i18n.TranslateText(event.Locale(), "components.play.fx.err_insufficient_points", withCurrency(c, *event.GuildID(), map[string]any{
+							"margin": amount,
+							"points": points,
+						}))),
+					).WithAccentColor(0xE74C3C),
+				).
+				AddFlags(discord.MessageFlagEphemeral)
+			_ = discordutil.RespondMessage(event, builder)
+			return nil
 		}
-		return errors.NewError(err)
+		return errors.NewError(txErr)
 	}
 
 	ticker, err := fetchTickerData()
@@ -1238,7 +1294,7 @@ func FXAddMarginModalHandler(c *components.Components, event *events.ModalSubmit
 		return errors.NewError(err)
 	}
 
-	points, _, _ = currency.GetPoint(c, event.User().ID, *event.GuildID())
+	points, _, _ := currency.GetPoint(c, event.User().ID, *event.GuildID())
 	positions, err := getFXPositions(c, event.User().ID, *event.GuildID())
 	if err != nil {
 		return errors.NewError(err)
@@ -1345,48 +1401,6 @@ func FXBuyHandler(c *components.Components, event *events.ComponentInteractionCr
 		return nil
 	}
 
-	points, _, err := currency.GetPoint(c, event.User().ID, *event.GuildID())
-	if err != nil {
-		return errors.NewError(err)
-	}
-
-	opt := fxLeverages[session.SelectedLeverage]
-	minMargin := max(int64(float64(points)*opt.MinRatio), 1)
-
-	if session.SelectedMargin < minMargin {
-		builder := discordutil.NewMessageBuilder().
-			SetIsComponentsV2(true).
-			SetComponents(
-				discord.NewContainer(
-					discord.NewTextDisplay(i18n.TranslateText(event.Locale(), "components.play.fx.err_min_ratio_margin", withCurrency(c, *event.GuildID(), map[string]any{
-						"leverage": opt.Leverage,
-						"points":   points,
-						"ratio":    opt.MinRatio * 100.0,
-						"min":      minMargin,
-					}))),
-				).WithAccentColor(0xE74C3C),
-			).
-			AddFlags(discord.MessageFlagEphemeral)
-		_ = discordutil.RespondMessage(event, builder)
-		return nil
-	}
-
-	if points < session.SelectedMargin {
-		builder := discordutil.NewMessageBuilder().
-			SetIsComponentsV2(true).
-			SetComponents(
-				discord.NewContainer(
-					discord.NewTextDisplay(i18n.TranslateText(event.Locale(), "components.play.fx.err_insufficient_points", withCurrency(c, *event.GuildID(), map[string]any{
-						"margin": session.SelectedMargin,
-						"points": points,
-					}))),
-				).WithAccentColor(0xE74C3C),
-			).
-			AddFlags(discord.MessageFlagEphemeral)
-		_ = discordutil.RespondMessage(event, builder)
-		return nil
-	}
-
 	ticker, err := fetchTickerData()
 	if err != nil {
 		return errors.NewError(err)
@@ -1402,10 +1416,7 @@ func FXBuyHandler(c *components.Components, event *events.ComponentInteractionCr
 		return errors.NewError(err)
 	}
 
-	if err := currency.AddPoint(c, event.User().ID, *event.GuildID(), -session.SelectedMargin); err != nil {
-		return errors.NewError(err)
-	}
-
+	opt := fxLeverages[session.SelectedLeverage]
 	order := &models.FXOrder{
 		UserID:            event.User().ID,
 		GuildID:           *event.GuildID(),
@@ -1420,17 +1431,86 @@ func FXBuyHandler(c *components.Components, event *events.ComponentInteractionCr
 		ExecuteAt:         time.Now().Add(time.Duration(1+rand.IntN(3)) * time.Second),
 	}
 
-	if err := c.GormDB().Create(order).Error; err != nil {
-		if refundErr := currency.AddPoint(c, event.User().ID, *event.GuildID(), session.SelectedMargin); refundErr != nil {
-			slog.Error("CRITICAL: failed to refund points to user after order creation failed", "user_id", event.User().ID, "guild_id", *event.GuildID(), "session_id", session.ID, "refund", session.SelectedMargin, "error", refundErr)
+	var currentPoints, minMargin int64
+	txErr := c.GormDB().Transaction(func(tx *gorm.DB) error {
+		var posCount int64
+		if err := tx.Model(&models.FXPosition{}).
+			Where("user_id = ? AND guild_id = ?", event.User().ID, *event.GuildID()).
+			Count(&posCount).Error; err != nil {
+			return err
 		}
-		return errors.NewError(err)
+		if posCount >= 10 {
+			return errFXMaxPositions
+		}
+
+		var err error
+		currentPoints, err = getPointsTxForUpdate(tx, event.User().ID, *event.GuildID())
+		if err != nil {
+			return err
+		}
+		minMargin = max(int64(float64(currentPoints)*opt.MinRatio), 1)
+		if session.SelectedMargin < minMargin {
+			return errFXMinRatioMargin
+		}
+
+		if err := currency.DeductPointTx(tx, event.User().ID, *event.GuildID(), session.SelectedMargin); err != nil {
+			return err
+		}
+
+		return tx.Create(order).Error
+	})
+	if txErr != nil {
+		if errors.Is(txErr, errFXMaxPositions) {
+			builder := discordutil.NewMessageBuilder().
+				SetIsComponentsV2(true).
+				SetComponents(
+					discord.NewContainer(
+						discord.NewTextDisplay(i18n.TranslateText(event.Locale(), "components.play.fx.err_max_positions")),
+					).WithAccentColor(0xE74C3C),
+				).
+				AddFlags(discord.MessageFlagEphemeral)
+			_ = discordutil.RespondMessage(event, builder)
+			return nil
+		}
+		if errors.Is(txErr, errFXMinRatioMargin) {
+			builder := discordutil.NewMessageBuilder().
+				SetIsComponentsV2(true).
+				SetComponents(
+					discord.NewContainer(
+						discord.NewTextDisplay(i18n.TranslateText(event.Locale(), "components.play.fx.err_min_ratio_margin", withCurrency(c, *event.GuildID(), map[string]any{
+							"leverage": opt.Leverage,
+							"points":   currentPoints,
+							"ratio":    opt.MinRatio * 100.0,
+							"min":      minMargin,
+						}))),
+					).WithAccentColor(0xE74C3C),
+				).
+				AddFlags(discord.MessageFlagEphemeral)
+			_ = discordutil.RespondMessage(event, builder)
+			return nil
+		}
+		if errors.Is(txErr, currency.ErrInsufficientPoints) {
+			builder := discordutil.NewMessageBuilder().
+				SetIsComponentsV2(true).
+				SetComponents(
+					discord.NewContainer(
+						discord.NewTextDisplay(i18n.TranslateText(event.Locale(), "components.play.fx.err_insufficient_points", withCurrency(c, *event.GuildID(), map[string]any{
+							"margin": session.SelectedMargin,
+							"points": currentPoints,
+						}))),
+					).WithAccentColor(0xE74C3C),
+				).
+				AddFlags(discord.MessageFlagEphemeral)
+			_ = discordutil.RespondMessage(event, builder)
+			return nil
+		}
+		return errors.NewError(txErr)
 	}
 
 	session.ActivePositionID = &order.ID
 	fx_sessions.Set(session.ID, session)
 
-	points, _, _ = currency.GetPoint(c, event.User().ID, *event.GuildID())
+	points, _, _ := currency.GetPoint(c, event.User().ID, *event.GuildID())
 	positions, _ = getFXPositions(c, event.User().ID, *event.GuildID())
 
 	if err := discordutil.UpdateMessage(event, discordutil.NewMessageBuilder().
@@ -1487,48 +1567,6 @@ func FXSellHandler(c *components.Components, event *events.ComponentInteractionC
 		return nil
 	}
 
-	points, _, err := currency.GetPoint(c, event.User().ID, *event.GuildID())
-	if err != nil {
-		return errors.NewError(err)
-	}
-
-	opt := fxLeverages[session.SelectedLeverage]
-	minMargin := max(int64(float64(points)*opt.MinRatio), 1)
-
-	if session.SelectedMargin < minMargin {
-		builder := discordutil.NewMessageBuilder().
-			SetIsComponentsV2(true).
-			SetComponents(
-				discord.NewContainer(
-					discord.NewTextDisplay(i18n.TranslateText(event.Locale(), "components.play.fx.err_min_ratio_margin", withCurrency(c, *event.GuildID(), map[string]any{
-						"leverage": opt.Leverage,
-						"points":   points,
-						"ratio":    opt.MinRatio * 100.0,
-						"min":      minMargin,
-					}))),
-				).WithAccentColor(0xE74C3C),
-			).
-			AddFlags(discord.MessageFlagEphemeral)
-		_ = discordutil.RespondMessage(event, builder)
-		return nil
-	}
-
-	if points < session.SelectedMargin {
-		builder := discordutil.NewMessageBuilder().
-			SetIsComponentsV2(true).
-			SetComponents(
-				discord.NewContainer(
-					discord.NewTextDisplay(i18n.TranslateText(event.Locale(), "components.play.fx.err_insufficient_points", withCurrency(c, *event.GuildID(), map[string]any{
-						"margin": session.SelectedMargin,
-						"points": points,
-					}))),
-				).WithAccentColor(0xE74C3C),
-			).
-			AddFlags(discord.MessageFlagEphemeral)
-		_ = discordutil.RespondMessage(event, builder)
-		return nil
-	}
-
 	ticker, err := fetchTickerData()
 	if err != nil {
 		return errors.NewError(err)
@@ -1544,10 +1582,7 @@ func FXSellHandler(c *components.Components, event *events.ComponentInteractionC
 		return errors.NewError(err)
 	}
 
-	if err := currency.AddPoint(c, event.User().ID, *event.GuildID(), -session.SelectedMargin); err != nil {
-		return errors.NewError(err)
-	}
-
+	opt := fxLeverages[session.SelectedLeverage]
 	order := &models.FXOrder{
 		UserID:            event.User().ID,
 		GuildID:           *event.GuildID(),
@@ -1562,17 +1597,86 @@ func FXSellHandler(c *components.Components, event *events.ComponentInteractionC
 		ExecuteAt:         time.Now().Add(time.Duration(1+rand.IntN(3)) * time.Second),
 	}
 
-	if err := c.GormDB().Create(order).Error; err != nil {
-		if refundErr := currency.AddPoint(c, event.User().ID, *event.GuildID(), session.SelectedMargin); refundErr != nil {
-			slog.Error("CRITICAL: failed to refund points to user after order creation failed", "user_id", event.User().ID, "guild_id", *event.GuildID(), "session_id", session.ID, "refund", session.SelectedMargin, "error", refundErr)
+	var currentPoints, minMargin int64
+	txErr := c.GormDB().Transaction(func(tx *gorm.DB) error {
+		var posCount int64
+		if err := tx.Model(&models.FXPosition{}).
+			Where("user_id = ? AND guild_id = ?", event.User().ID, *event.GuildID()).
+			Count(&posCount).Error; err != nil {
+			return err
 		}
-		return errors.NewError(err)
+		if posCount >= 10 {
+			return errFXMaxPositions
+		}
+
+		var err error
+		currentPoints, err = getPointsTxForUpdate(tx, event.User().ID, *event.GuildID())
+		if err != nil {
+			return err
+		}
+		minMargin = max(int64(float64(currentPoints)*opt.MinRatio), 1)
+		if session.SelectedMargin < minMargin {
+			return errFXMinRatioMargin
+		}
+
+		if err := currency.DeductPointTx(tx, event.User().ID, *event.GuildID(), session.SelectedMargin); err != nil {
+			return err
+		}
+
+		return tx.Create(order).Error
+	})
+	if txErr != nil {
+		if errors.Is(txErr, errFXMaxPositions) {
+			builder := discordutil.NewMessageBuilder().
+				SetIsComponentsV2(true).
+				SetComponents(
+					discord.NewContainer(
+						discord.NewTextDisplay(i18n.TranslateText(event.Locale(), "components.play.fx.err_max_positions")),
+					).WithAccentColor(0xE74C3C),
+				).
+				AddFlags(discord.MessageFlagEphemeral)
+			_ = discordutil.RespondMessage(event, builder)
+			return nil
+		}
+		if errors.Is(txErr, errFXMinRatioMargin) {
+			builder := discordutil.NewMessageBuilder().
+				SetIsComponentsV2(true).
+				SetComponents(
+					discord.NewContainer(
+						discord.NewTextDisplay(i18n.TranslateText(event.Locale(), "components.play.fx.err_min_ratio_margin", withCurrency(c, *event.GuildID(), map[string]any{
+							"leverage": opt.Leverage,
+							"points":   currentPoints,
+							"ratio":    opt.MinRatio * 100.0,
+							"min":      minMargin,
+						}))),
+					).WithAccentColor(0xE74C3C),
+				).
+				AddFlags(discord.MessageFlagEphemeral)
+			_ = discordutil.RespondMessage(event, builder)
+			return nil
+		}
+		if errors.Is(txErr, currency.ErrInsufficientPoints) {
+			builder := discordutil.NewMessageBuilder().
+				SetIsComponentsV2(true).
+				SetComponents(
+					discord.NewContainer(
+						discord.NewTextDisplay(i18n.TranslateText(event.Locale(), "components.play.fx.err_insufficient_points", withCurrency(c, *event.GuildID(), map[string]any{
+							"margin": session.SelectedMargin,
+							"points": currentPoints,
+						}))),
+					).WithAccentColor(0xE74C3C),
+				).
+				AddFlags(discord.MessageFlagEphemeral)
+			_ = discordutil.RespondMessage(event, builder)
+			return nil
+		}
+		return errors.NewError(txErr)
 	}
 
 	session.ActivePositionID = &order.ID
 	fx_sessions.Set(session.ID, session)
 
-	points, _, _ = currency.GetPoint(c, event.User().ID, *event.GuildID())
+	points, _, _ := currency.GetPoint(c, event.User().ID, *event.GuildID())
 	positions, _ = getFXPositions(c, event.User().ID, *event.GuildID())
 
 	if err := discordutil.UpdateMessage(event, discordutil.NewMessageBuilder().
@@ -1691,7 +1795,7 @@ func FXOrderModalHandler(c *components.Components, event *events.ModalSubmitInte
 	if err != nil {
 		return errors.NewError(err)
 	}
-	session, ok := fx_sessions.Get(id)
+	sessionPtr, ok := fx_sessions.Get(id)
 	if !ok {
 		builder := discordutil.NewMessageBuilder().
 			SetIsComponentsV2(true).
@@ -1704,6 +1808,8 @@ func FXOrderModalHandler(c *components.Components, event *events.ModalSubmitInte
 		_ = discordutil.RespondMessage(event, builder)
 		return nil
 	}
+	sessionCopy := *sessionPtr
+	session := &sessionCopy
 	if session.UserID != event.User().ID {
 		builder := discordutil.NewMessageBuilder().
 			SetIsComponentsV2(true).
@@ -1743,52 +1849,7 @@ func FXOrderModalHandler(c *components.Components, event *events.ModalSubmitInte
 		return nil
 	}
 
-	points, _, err := currency.GetPoint(c, event.User().ID, *event.GuildID())
-	if err != nil {
-		return errors.NewError(err)
-	}
-
 	opt := fxLeverages[session.SelectedLeverage]
-	minMargin := max(int64(float64(points)*opt.MinRatio), 1)
-
-	if session.SelectedMargin < minMargin {
-		builder := discordutil.NewMessageBuilder().
-			SetIsComponentsV2(true).
-			SetComponents(
-				discord.NewContainer(
-					discord.NewTextDisplay(i18n.TranslateText(event.Locale(), "components.play.fx.err_min_ratio_margin", withCurrency(c, *event.GuildID(), map[string]any{
-						"leverage": opt.Leverage,
-						"points":   points,
-						"ratio":    opt.MinRatio * 100.0,
-						"min":      minMargin,
-					}))),
-				).WithAccentColor(0xE74C3C),
-			).
-			AddFlags(discord.MessageFlagEphemeral)
-		_ = discordutil.RespondMessage(event, builder)
-		return nil
-	}
-
-	if points < session.SelectedMargin {
-		builder := discordutil.NewMessageBuilder().
-			SetIsComponentsV2(true).
-			SetComponents(
-				discord.NewContainer(
-					discord.NewTextDisplay(i18n.TranslateText(event.Locale(), "components.play.fx.err_insufficient_points", withCurrency(c, *event.GuildID(), map[string]any{
-						"margin": session.SelectedMargin,
-						"points": points,
-					}))),
-				).WithAccentColor(0xE74C3C),
-			).
-			AddFlags(discord.MessageFlagEphemeral)
-		_ = discordutil.RespondMessage(event, builder)
-		return nil
-	}
-
-	if err := currency.AddPoint(c, event.User().ID, *event.GuildID(), -session.SelectedMargin); err != nil {
-		return errors.NewError(err)
-	}
-
 	order := &models.FXOrder{
 		UserID:      event.User().ID,
 		GuildID:     *event.GuildID(),
@@ -1800,17 +1861,64 @@ func FXOrderModalHandler(c *components.Components, event *events.ModalSubmitInte
 		Leverage:    opt.Leverage,
 	}
 
-	if err := c.GormDB().Create(order).Error; err != nil {
-		if refundErr := currency.AddPoint(c, event.User().ID, *event.GuildID(), session.SelectedMargin); refundErr != nil {
-			slog.Error("CRITICAL: failed to refund points after order creation failed", "user_id", event.User().ID, "error", refundErr)
+	var currentPoints, minMargin int64
+	txErr := c.GormDB().Transaction(func(tx *gorm.DB) error {
+		var err error
+		currentPoints, err = getPointsTxForUpdate(tx, event.User().ID, *event.GuildID())
+		if err != nil {
+			return err
 		}
-		return errors.NewError(err)
+		minMargin = max(int64(float64(currentPoints)*opt.MinRatio), 1)
+		if session.SelectedMargin < minMargin {
+			return errFXMinRatioMargin
+		}
+
+		if err := currency.DeductPointTx(tx, event.User().ID, *event.GuildID(), session.SelectedMargin); err != nil {
+			return err
+		}
+
+		return tx.Create(order).Error
+	})
+	if txErr != nil {
+		if errors.Is(txErr, errFXMinRatioMargin) {
+			builder := discordutil.NewMessageBuilder().
+				SetIsComponentsV2(true).
+				SetComponents(
+					discord.NewContainer(
+						discord.NewTextDisplay(i18n.TranslateText(event.Locale(), "components.play.fx.err_min_ratio_margin", withCurrency(c, *event.GuildID(), map[string]any{
+							"leverage": opt.Leverage,
+							"points":   currentPoints,
+							"ratio":    opt.MinRatio * 100.0,
+							"min":      minMargin,
+						}))),
+					).WithAccentColor(0xE74C3C),
+				).
+				AddFlags(discord.MessageFlagEphemeral)
+			_ = discordutil.RespondMessage(event, builder)
+			return nil
+		}
+		if errors.Is(txErr, currency.ErrInsufficientPoints) {
+			builder := discordutil.NewMessageBuilder().
+				SetIsComponentsV2(true).
+				SetComponents(
+					discord.NewContainer(
+						discord.NewTextDisplay(i18n.TranslateText(event.Locale(), "components.play.fx.err_insufficient_points", withCurrency(c, *event.GuildID(), map[string]any{
+							"margin": session.SelectedMargin,
+							"points": currentPoints,
+						}))),
+					).WithAccentColor(0xE74C3C),
+				).
+				AddFlags(discord.MessageFlagEphemeral)
+			_ = discordutil.RespondMessage(event, builder)
+			return nil
+		}
+		return errors.NewError(txErr)
 	}
 
 	session.ActivePositionID = &order.ID
 	fx_sessions.Set(session.ID, session)
 
-	points, _, _ = currency.GetPoint(c, event.User().ID, *event.GuildID())
+	points, _, _ := currency.GetPoint(c, event.User().ID, *event.GuildID())
 	positions, _ := getFXPositions(c, event.User().ID, *event.GuildID())
 	ticker, err := fetchTickerData()
 	if err != nil {
@@ -1842,11 +1950,17 @@ func FXCancelOrderHandler(c *components.Components, event *events.ComponentInter
 
 	var order models.FXOrder
 	err := c.GormDB().Transaction(func(tx *gorm.DB) error {
-		if err := tx.Where("id = ?", *session.ActivePositionID).First(&order).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ?", *session.ActivePositionID).
+			First(&order).Error; err != nil {
 			return err
 		}
-		if err := tx.Delete(&order).Error; err != nil {
-			return err
+		res := tx.Where("id = ?", order.ID).Delete(&models.FXOrder{})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return gorm.ErrRecordNotFound
 		}
 		if order.PositionID == nil && order.OrderType != "MARKET_CLOSE" {
 			if err := currency.AddPointTx(tx, order.UserID, order.GuildID, order.Margin); err != nil {
@@ -2520,21 +2634,28 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 				actualRefund := val
 				err := c.GormDB().Transaction(func(tx *gorm.DB) error {
 					var dbPos models.FXPosition
-					if err := tx.Where("id = ?", posCopy.ID).First(&dbPos).Error; err != nil {
+					if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+						Where("id = ?", posCopy.ID).
+						First(&dbPos).Error; err != nil {
 						return err
 					}
-					if err := tx.Delete(&dbPos).Error; err != nil {
-						return err
+					res := tx.Where("id = ?", dbPos.ID).Delete(&models.FXPosition{})
+					if res.Error != nil {
+						return res.Error
 					}
+					if res.RowsAffected != 1 {
+						return gorm.ErrRecordNotFound
+					}
+					actualRefund = dbPos.Margin + int64(pnlTrigger)
 					if actualRefund > 0 && !posIsWarned {
 						var errRedirect error
-						actualRefund, errRedirect = redirectRefundToMarginCalls(tx, posCopy.UserID, posCopy.GuildID, posCopy.ID, actualRefund, ticker)
+						actualRefund, errRedirect = redirectRefundToMarginCalls(tx, dbPos.UserID, dbPos.GuildID, dbPos.ID, actualRefund, ticker)
 						if errRedirect != nil {
 							return errRedirect
 						}
 					}
 					if actualRefund > 0 {
-						if err := currency.AddPointTx(tx, posCopy.UserID, posCopy.GuildID, actualRefund); err != nil {
+						if err := currency.AddPointTx(tx, dbPos.UserID, dbPos.GuildID, actualRefund); err != nil {
 							return err
 						}
 					}
@@ -2726,10 +2847,19 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 					if slippageLimitExceeded {
 						err := c.GormDB().Transaction(func(tx *gorm.DB) error {
 							var dbOrd models.FXOrder
-							if err := tx.Where("id = ?", ordCopy.ID).First(&dbOrd).Error; err != nil {
+							if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+								Where("id = ?", ordCopy.ID).
+								First(&dbOrd).Error; err != nil {
 								return err
 							}
-							return tx.Delete(&dbOrd).Error
+							res := tx.Where("id = ?", dbOrd.ID).Delete(&models.FXOrder{})
+							if res.Error != nil {
+								return res.Error
+							}
+							if res.RowsAffected != 1 {
+								return gorm.ErrRecordNotFound
+							}
+							return nil
 						})
 
 						if err == nil {
@@ -2783,24 +2913,39 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 
 						txErr := c.GormDB().Transaction(func(tx *gorm.DB) error {
 							var dbOrd models.FXOrder
-							if err := tx.Where("id = ?", ordCopy.ID).First(&dbOrd).Error; err != nil {
+							if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+								Where("id = ?", ordCopy.ID).
+								First(&dbOrd).Error; err != nil {
 								return err
 							}
-							if err := tx.Delete(&dbOrd).Error; err != nil {
-								return err
+							ordRes := tx.Where("id = ?", dbOrd.ID).Delete(&models.FXOrder{})
+							if ordRes.Error != nil {
+								return ordRes.Error
+							}
+							if ordRes.RowsAffected != 1 {
+								return gorm.ErrRecordNotFound
 							}
 
 							if ordCopy.PositionID == nil {
 								return fmt.Errorf("position_id is nil for MARKET_CLOSE order")
 							}
 
-							if err := tx.Where("id = ?", *ordCopy.PositionID).First(&closedPos).Error; err != nil {
-								// Position no longer exists (liquidated or already closed)
-								return nil
+							if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+								Where("id = ?", *ordCopy.PositionID).
+								First(&closedPos).Error; err != nil {
+								if errors.Is(err, gorm.ErrRecordNotFound) {
+									// Position no longer exists (liquidated or already closed)
+									return nil
+								}
+								return err
 							}
 
-							if err := tx.Delete(&closedPos).Error; err != nil {
-								return err
+							posRes := tx.Where("id = ?", closedPos.ID).Delete(&models.FXPosition{})
+							if posRes.Error != nil {
+								return posRes.Error
+							}
+							if posRes.RowsAffected != 1 {
+								return gorm.ErrRecordNotFound
 							}
 
 							pnl := getPnL(&closedPos, executionPrice)
@@ -2834,7 +2979,9 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 
 							if deficit > 0 {
 								var otherPositions []models.FXPosition
-								if err := tx.Where("user_id = ? AND guild_id = ? AND id != ?", closedPos.UserID, closedPos.GuildID, closedPos.ID).Find(&otherPositions).Error; err != nil {
+								if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+									Where("user_id = ? AND guild_id = ? AND id != ?", closedPos.UserID, closedPos.GuildID, closedPos.ID).
+									Find(&otherPositions).Error; err != nil {
 									return err
 								}
 
@@ -2858,8 +3005,12 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 									otherPnl := getPnL(&other, otherPrice)
 									otherVal := other.Margin + int64(otherPnl)
 
-									if err := tx.Delete(&other).Error; err != nil {
-										return err
+									otherRes := tx.Where("id = ?", other.ID).Delete(&models.FXPosition{})
+									if otherRes.Error != nil {
+										return otherRes.Error
+									}
+									if otherRes.RowsAffected != 1 {
+										continue
 									}
 
 									if otherVal > 0 {
@@ -2878,14 +3029,15 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 
 							if deficit > 0 {
 								var userPoint models.Currency
-								if err := tx.Where("user_id = ? AND guild_id = ?", closedPos.UserID, closedPos.GuildID).First(&userPoint).Error; err == nil {
+								if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+									Where("user_id = ? AND guild_id = ?", closedPos.UserID, closedPos.GuildID).
+									First(&userPoint).Error; err == nil {
 									points := userPoint.Points
 									deduct := min(points, deficit)
 									if deduct > 0 {
-										if err := currency.AddPointTx(tx, closedPos.UserID, closedPos.GuildID, -deduct); err != nil {
+										if err := currency.DeductPointTx(tx, closedPos.UserID, closedPos.GuildID, deduct); err != nil {
 											return err
 										}
-										// deficit -= deduct // ineffective
 									}
 								}
 							}
@@ -2946,13 +3098,19 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 				} else if slippageLimitExceeded {
 					err := c.GormDB().Transaction(func(tx *gorm.DB) error {
 						var dbOrd models.FXOrder
-						if err := tx.Where("id = ?", ordCopy.ID).First(&dbOrd).Error; err != nil {
+						if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+							Where("id = ?", ordCopy.ID).
+							First(&dbOrd).Error; err != nil {
 							return err
 						}
-						if err := tx.Delete(&dbOrd).Error; err != nil {
-							return err
+						res := tx.Where("id = ?", dbOrd.ID).Delete(&models.FXOrder{})
+						if res.Error != nil {
+							return res.Error
 						}
-						if err := currency.AddPointTx(tx, ordCopy.UserID, ordCopy.GuildID, ordCopy.Margin); err != nil {
+						if res.RowsAffected != 1 {
+							return gorm.ErrRecordNotFound
+						}
+						if err := currency.AddPointTx(tx, dbOrd.UserID, dbOrd.GuildID, dbOrd.Margin); err != nil {
 							return err
 						}
 						return nil
@@ -3005,23 +3163,29 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 				} else {
 					err := c.GormDB().Transaction(func(tx *gorm.DB) error {
 						var dbOrd models.FXOrder
-						if err := tx.Where("id = ?", ordCopy.ID).First(&dbOrd).Error; err != nil {
+						if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+							Where("id = ?", ordCopy.ID).
+							First(&dbOrd).Error; err != nil {
 							return err
 						}
-						if err := tx.Delete(&dbOrd).Error; err != nil {
-							return err
+						res := tx.Where("id = ?", dbOrd.ID).Delete(&models.FXOrder{})
+						if res.Error != nil {
+							return res.Error
+						}
+						if res.RowsAffected != 1 {
+							return gorm.ErrRecordNotFound
 						}
 
 						pos := &models.FXPosition{
-							ID:            ordCopy.ID,
-							UserID:        ordCopy.UserID,
-							GuildID:       ordCopy.GuildID,
-							Symbol:        ordCopy.Symbol,
-							Direction:     ordCopy.Direction,
+							ID:            dbOrd.ID,
+							UserID:        dbOrd.UserID,
+							GuildID:       dbOrd.GuildID,
+							Symbol:        dbOrd.Symbol,
+							Direction:     dbOrd.Direction,
 							EntryPrice:    executionPrice,
-							Margin:        ordCopy.Margin,
-							InitialMargin: ordCopy.Margin,
-							Leverage:      ordCopy.Leverage,
+							Margin:        dbOrd.Margin,
+							InitialMargin: dbOrd.Margin,
+							Leverage:      dbOrd.Leverage,
 						}
 						if err := tx.Create(pos).Error; err != nil {
 							return err

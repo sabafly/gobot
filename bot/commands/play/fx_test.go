@@ -2,13 +2,19 @@ package play
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"math"
 	"time"
 
+	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/events"
+	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/google/uuid"
 	"gorm.io/driver/sqlite"
@@ -260,8 +266,13 @@ func createSQLiteTable(db *gorm.DB, model any) error {
 			continue
 		}
 		colType := "TEXT"
-		if field.DataType == "time" {
+		switch field.GORMDataType {
+		case "time":
 			colType = "DATETIME"
+		case "int", "uint":
+			colType = "INTEGER"
+		case "float":
+			colType = "REAL"
 		}
 		if field.PrimaryKey {
 			pks = append(pks, fmt.Sprintf("`%s`", field.DBName))
@@ -1130,5 +1141,321 @@ func TestFX_MarketCloseOrders(t *testing.T) {
 	gdb.Model(&models.FXPosition{}).Count(&count)
 	if count != 1 {
 		t.Errorf("expected position to remain open due to slippage cancellation, count was %d", count)
+	}
+}
+
+func makeFXModalEvent(t *testing.T, guildID snowflake.ID, userID snowflake.ID, customID string, fields map[string]string) *events.ModalSubmitInteractionCreate {
+	t.Helper()
+	payload, err := json.Marshal(map[string]any{
+		"type":           discord.InteractionTypeModalSubmit,
+		"id":             snowflake.New(time.Now()).String(),
+		"application_id": "999000",
+		"token":          "test-modal-token",
+		"guild_id":       guildID.String(),
+		"locale":         "ja",
+		"channel":        map[string]any{"id": "555001", "type": 0},
+		"member":         map[string]any{"user": map[string]any{"id": userID.String(), "username": "tester"}},
+		"message":        map[string]any{"id": "777001", "channel_id": "555001", "content": ""},
+		"data": map[string]any{
+			"custom_id": customID,
+		},
+	})
+	if err != nil {
+		t.Fatalf("failed to marshal modal interaction: %v", err)
+	}
+	var mi discord.ModalSubmitInteraction
+	if err := json.Unmarshal(payload, &mi); err != nil {
+		t.Fatalf("failed to unmarshal modal interaction: %v", err)
+	}
+	comps := make([]discord.LayoutComponent, 0, len(fields))
+	for k, v := range fields {
+		comps = append(comps, discord.NewLabel(k, discord.TextInputComponent{
+			CustomID: k,
+			Style:    discord.TextInputStyleShort,
+			Value:    v,
+		}))
+	}
+	mi.Data.Components = comps
+	return &events.ModalSubmitInteractionCreate{
+		GenericEvent:           events.NewGenericEvent(nil, 0, 0),
+		ModalSubmitInteraction: mi,
+		Respond: func(_ discord.InteractionResponseType, _ discord.InteractionResponseData, _ ...rest.RequestOpt) error {
+			return nil
+		},
+	}
+}
+
+func TestFX_ConcurrentLiquidatePositionRefundsOnce(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "fx_liquidate.db")
+	gdb, err := gorm.Open(sqlite.Open(dbPath+"?_journal_mode=WAL&_busy_timeout=5000"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed to open sqlite DB: %v", err)
+	}
+
+	for _, model := range []any{&models.User{}, &models.Guild{}, &models.Currency{}, &models.FXPosition{}, &models.CurrencySeason{}, &models.CurrencySeasonUser{}} {
+		if err := createSQLiteTable(gdb, model); err != nil {
+			t.Fatalf("failed to create table for %T: %v", model, err)
+		}
+	}
+
+	dbWrapper := &database.DB{DB: gdb}
+	c := components.New(context.Background(), components.Config{}, dbWrapper)
+
+	userID := snowflake.ID(12345)
+	guildID := snowflake.ID(67890)
+	_ = gdb.Create(&models.User{ID: userID})
+	_ = gdb.Create(&models.Guild{ID: guildID})
+	_ = gdb.Create(&models.Currency{UserID: userID, GuildID: guildID, Points: 0})
+
+	pos := &models.FXPosition{
+		ID:            uuid.New(),
+		UserID:        userID,
+		GuildID:       guildID,
+		Symbol:        "USD_JPY",
+		Direction:     models.FXPositionDirectionBuy,
+		EntryPrice:    150.0,
+		Margin:        500,
+		InitialMargin: 500,
+		Leverage:      10,
+	}
+	if err := gdb.Create(pos).Error; err != nil {
+		t.Fatalf("failed to create position: %v", err)
+	}
+
+	ticker := &TickerResponse{
+		Status: 0,
+		Data: []TickerData{
+			{Symbol: "USD_JPY", Ask: "145.0", Bid: "145.0", Status: "OPEN"},
+		},
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	for i := 0; i < 2; i++ {
+		posCopy := *pos
+		go func(p models.FXPosition) {
+			defer wg.Done()
+			<-start
+			_ = liquidatePosition(c, nil, &p, ticker, 145.0, -450)
+		}(posCopy)
+	}
+	close(start)
+	wg.Wait()
+
+	var cur models.Currency
+	if err := gdb.Where("user_id = ? AND guild_id = ?", userID, guildID).First(&cur).Error; err != nil {
+		t.Fatalf("failed to query currency: %v", err)
+	}
+	if cur.Points != 50 {
+		t.Errorf("expected currency points to be 50 (single refund), got %d", cur.Points)
+	}
+}
+
+func TestFX_ConcurrentCancelOrderRefundsOnce(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "fx_cancel_order.db")
+	gdb, err := gorm.Open(sqlite.Open(dbPath+"?_journal_mode=WAL&_busy_timeout=5000"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed to open sqlite DB: %v", err)
+	}
+
+	for _, model := range []any{&models.User{}, &models.Guild{}, &models.Currency{}, &models.CurrencyConfig{}, &models.FXPosition{}, &models.FXOrder{}, &models.CurrencySeason{}, &models.CurrencySeasonUser{}} {
+		if err := createSQLiteTable(gdb, model); err != nil {
+			t.Fatalf("failed to create table for %T: %v", model, err)
+		}
+	}
+
+	dbWrapper := &database.DB{DB: gdb}
+	c := components.New(context.Background(), components.Config{}, dbWrapper)
+
+	userID := snowflake.ID(12345)
+	guildID := snowflake.ID(67890)
+	_ = gdb.Create(&models.User{ID: userID})
+	_ = gdb.Create(&models.Guild{ID: guildID})
+	_ = gdb.Create(&models.Currency{UserID: userID, GuildID: guildID, Points: 0})
+
+	orderID := uuid.New()
+	if err := gdb.Create(&models.FXOrder{
+		ID:          orderID,
+		UserID:      userID,
+		GuildID:     guildID,
+		Symbol:      "USD_JPY",
+		Direction:   models.FXPositionDirectionBuy,
+		OrderType:   "LIMIT",
+		TargetPrice: 140.0,
+		Margin:      300,
+		Leverage:    10,
+	}).Error; err != nil {
+		t.Fatalf("failed to create order: %v", err)
+	}
+
+	tickerCacheMu.Lock()
+	tickerCache = &TickerResponse{
+		Status: 0,
+		Data:   []TickerData{{Symbol: "USD_JPY", Ask: "150.0", Bid: "150.0", Status: "OPEN"}},
+	}
+	lastFetchTime = time.Now().Add(time.Hour)
+	tickerCacheMu.Unlock()
+
+	sessionID := uuid.New()
+	fx_sessions.Set(sessionID, &FXSession{
+		ID:               sessionID,
+		UserID:           userID,
+		GuildID:          guildID,
+		SelectedSymbol:   "USD_JPY",
+		SelectedMargin:   300,
+		SelectedLeverage: 0,
+		ActivePositionID: &orderID,
+	})
+	defer fx_sessions.Delete(sessionID)
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(4)
+	for i := 0; i < 4; i++ {
+		ev := makeVerifyButtonEvent(t, guildID, userID, "play:fx_cancel_order:"+sessionID.String())
+		go func(e *events.ComponentInteractionCreate) {
+			defer wg.Done()
+			<-start
+			_ = FXCancelOrderHandler(c, e)
+		}(ev)
+	}
+	close(start)
+	wg.Wait()
+
+	var cur models.Currency
+	if err := gdb.Where("user_id = ? AND guild_id = ?", userID, guildID).First(&cur).Error; err != nil {
+		t.Fatalf("failed to query currency: %v", err)
+	}
+	if cur.Points != 300 {
+		t.Errorf("expected currency points to be 300 (single refund), got %d", cur.Points)
+	}
+}
+
+func TestFX_AddMarginDoesNotResurrectLiquidatedPosition(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "fx_add_margin.db")
+	gdb, err := gorm.Open(sqlite.Open(dbPath+"?_journal_mode=WAL&_busy_timeout=5000"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed to open sqlite DB: %v", err)
+	}
+
+	for _, model := range []any{&models.User{}, &models.Guild{}, &models.Currency{}, &models.CurrencyConfig{}, &models.FXPosition{}, &models.CurrencySeason{}, &models.CurrencySeasonUser{}} {
+		if err := createSQLiteTable(gdb, model); err != nil {
+			t.Fatalf("failed to create table for %T: %v", model, err)
+		}
+	}
+
+	dbWrapper := &database.DB{DB: gdb}
+	c := components.New(context.Background(), components.Config{}, dbWrapper)
+
+	userID := snowflake.ID(12345)
+	guildID := snowflake.ID(67890)
+	_ = gdb.Create(&models.User{ID: userID})
+	_ = gdb.Create(&models.Guild{ID: guildID})
+	_ = gdb.Create(&models.Currency{UserID: userID, GuildID: guildID, Points: 1000})
+
+	// Position ID that was already liquidated (does not exist in DB)
+	deletedPosID := uuid.New()
+	sessionID := uuid.New()
+	fx_sessions.Set(sessionID, &FXSession{
+		ID:               sessionID,
+		UserID:           userID,
+		GuildID:          guildID,
+		SelectedSymbol:   "USD_JPY",
+		SelectedMargin:   100,
+		SelectedLeverage: 0,
+		ActivePositionID: &deletedPosID,
+	})
+	defer fx_sessions.Delete(sessionID)
+
+	ev := makeFXModalEvent(t, guildID, userID, "play:fx_add_margin_modal:"+sessionID.String(), map[string]string{
+		"amount": "200",
+	})
+	if err := FXAddMarginModalHandler(c, ev); err != nil {
+		t.Fatalf("FXAddMarginModalHandler returned error: %v", err)
+	}
+
+	var posCount int64
+	gdb.Model(&models.FXPosition{}).Where("id = ?", deletedPosID).Count(&posCount)
+	if posCount != 0 {
+		t.Errorf("expected liquidated position not to be resurrected, count=%d", posCount)
+	}
+
+	var cur models.Currency
+	if err := gdb.Where("user_id = ? AND guild_id = ?", userID, guildID).First(&cur).Error; err != nil {
+		t.Fatalf("failed to query currency: %v", err)
+	}
+	if cur.Points != 1000 {
+		t.Errorf("expected points to remain 1000, got %d", cur.Points)
+	}
+}
+
+func TestFX_ConcurrentOrderModalDebitNoOverdraft(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "fx_order_debit.db")
+	gdb, err := gorm.Open(sqlite.Open(dbPath+"?_journal_mode=WAL&_busy_timeout=5000"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed to open sqlite DB: %v", err)
+	}
+
+	for _, model := range []any{&models.User{}, &models.Guild{}, &models.Currency{}, &models.CurrencyConfig{}, &models.FXPosition{}, &models.FXOrder{}, &models.CurrencySeason{}, &models.CurrencySeasonUser{}} {
+		if err := createSQLiteTable(gdb, model); err != nil {
+			t.Fatalf("failed to create table for %T: %v", model, err)
+		}
+	}
+
+	dbWrapper := &database.DB{DB: gdb}
+	c := components.New(context.Background(), components.Config{}, dbWrapper)
+
+	userID := snowflake.ID(12345)
+	guildID := snowflake.ID(67890)
+	_ = gdb.Create(&models.User{ID: userID})
+	_ = gdb.Create(&models.Guild{ID: guildID})
+	_ = gdb.Create(&models.Currency{UserID: userID, GuildID: guildID, Points: 500})
+
+	tickerCacheMu.Lock()
+	tickerCache = &TickerResponse{
+		Status: 0,
+		Data:   []TickerData{{Symbol: "USD_JPY", Ask: "150.0", Bid: "150.0", Status: "OPEN"}},
+	}
+	lastFetchTime = time.Now().Add(time.Hour)
+	tickerCacheMu.Unlock()
+
+	sessionID := uuid.New()
+	fx_sessions.Set(sessionID, &FXSession{
+		ID:               sessionID,
+		UserID:           userID,
+		GuildID:          guildID,
+		SelectedSymbol:   "USD_JPY",
+		SelectedMargin:   300,
+		SelectedLeverage: 0,
+	})
+	defer fx_sessions.Delete(sessionID)
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(4)
+	for i := 0; i < 4; i++ {
+		ev := makeVerifyButtonEvent(t, guildID, userID, "play:fx_buy:"+sessionID.String())
+		go func(e *events.ComponentInteractionCreate) {
+			defer wg.Done()
+			<-start
+			_ = FXBuyHandler(c, e)
+		}(ev)
+	}
+	close(start)
+	wg.Wait()
+
+	var orderCount int64
+	gdb.Model(&models.FXOrder{}).Where("user_id = ? AND guild_id = ?", userID, guildID).Count(&orderCount)
+	if orderCount != 1 {
+		t.Errorf("expected exactly 1 order to be created, got %d", orderCount)
+	}
+
+	var cur models.Currency
+	if err := gdb.Where("user_id = ? AND guild_id = ?", userID, guildID).First(&cur).Error; err != nil {
+		t.Fatalf("failed to query currency: %v", err)
+	}
+	if cur.Points != 200 {
+		t.Errorf("expected remaining points to be 200, got %d", cur.Points)
 	}
 }

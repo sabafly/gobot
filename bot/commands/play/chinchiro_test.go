@@ -2,8 +2,15 @@ package play
 
 import (
 	"context"
+	"encoding/json"
+	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/events"
+	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/google/uuid"
 	"gorm.io/driver/sqlite"
@@ -325,5 +332,168 @@ func TestChinchiro_HostRotation(t *testing.T) {
 		if p.UserID == hostID && p.IsHost {
 			t.Errorf("expected hostID to be child, got isHost: %t", p.IsHost)
 		}
+	}
+}
+
+func makeVerifyButtonEvent(t *testing.T, guildID snowflake.ID, userID snowflake.ID, customID string) *events.ComponentInteractionCreate {
+	t.Helper()
+	payload, err := json.Marshal(map[string]any{
+		"type":           discord.InteractionTypeComponent,
+		"id":             snowflake.New(time.Now()).String(),
+		"application_id": "999000",
+		"token":          "test-token",
+		"guild_id":       guildID.String(),
+		"locale":         "ja",
+		"channel":        map[string]any{"id": "555001", "type": 0},
+		"member":         map[string]any{"user": map[string]any{"id": userID.String(), "username": "tester"}},
+		"message":        map[string]any{"id": "777001", "channel_id": "555001", "content": ""},
+		"data": map[string]any{
+			"component_type": discord.ComponentTypeButton,
+			"custom_id":      customID,
+		},
+	})
+	if err != nil {
+		t.Fatalf("failed to marshal button interaction: %v", err)
+	}
+	var ci discord.ComponentInteraction
+	if err := json.Unmarshal(payload, &ci); err != nil {
+		t.Fatalf("failed to unmarshal button interaction: %v", err)
+	}
+	return &events.ComponentInteractionCreate{
+		GenericEvent:         events.NewGenericEvent(nil, 0, 0),
+		ComponentInteraction: ci,
+		Respond: func(_ discord.InteractionResponseType, _ discord.InteractionResponseData, _ ...rest.RequestOpt) error {
+			return nil
+		},
+	}
+}
+
+func TestChinchiro_ConcurrentCancelRefundsOnce(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "chinchiro_cancel.db")
+	gdb, err := gorm.Open(sqlite.Open(dbPath+"?_journal_mode=WAL&_busy_timeout=5000"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed to open sqlite DB: %v", err)
+	}
+
+	for _, model := range []any{&models.User{}, &models.Guild{}, &models.Currency{}, &models.CurrencyConfig{}, &models.ChinchiroSession{}, &models.ChinchiroPlayer{}, &models.CurrencySeason{}, &models.CurrencySeasonUser{}} {
+		if err := createSQLiteTable(gdb, model); err != nil {
+			t.Fatalf("failed to create table for %T: %v", model, err)
+		}
+	}
+
+	dbWrapper := &database.DB{DB: gdb}
+	c := components.New(context.Background(), components.Config{}, dbWrapper)
+
+	guildID := snowflake.ID(9999)
+	hostID := snowflake.ID(1111)
+	kidID := snowflake.ID(2222)
+	bet := int64(500)
+
+	_ = gdb.Create(&models.Guild{ID: guildID})
+	_ = gdb.Create(&models.User{ID: hostID})
+	_ = gdb.Create(&models.User{ID: kidID})
+	_ = gdb.Create(&models.Currency{UserID: hostID, GuildID: guildID, Points: 5000})
+	_ = gdb.Create(&models.Currency{UserID: kidID, GuildID: guildID, Points: 0})
+
+	sessionID := uuid.New()
+	if err := gdb.Create(&models.ChinchiroSession{
+		ID:         sessionID,
+		GuildID:    guildID,
+		HostUserID: hostID,
+		Bet:        bet,
+		State:      models.ChinchiroStateLobby,
+	}).Error; err != nil {
+		t.Fatalf("failed to create session: %v", err)
+	}
+	_ = gdb.Create(&models.ChinchiroPlayer{SessionID: sessionID, UserID: hostID, IsHost: true})
+	_ = gdb.Create(&models.ChinchiroPlayer{SessionID: sessionID, UserID: kidID, IsHost: false})
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(4)
+	for i := 0; i < 4; i++ {
+		ev := makeVerifyButtonEvent(t, guildID, hostID, "play:chinchiro_cancel:"+sessionID.String())
+		go func(e *events.ComponentInteractionCreate) {
+			defer wg.Done()
+			<-start
+			_ = ChinchiroCancelHandler(c, e)
+		}(ev)
+	}
+	close(start)
+	wg.Wait()
+
+	var cur models.Currency
+	if err := gdb.Where("user_id = ? AND guild_id = ?", kidID, guildID).First(&cur).Error; err != nil {
+		t.Fatalf("failed to fetch kid currency: %v", err)
+	}
+	if cur.Points != bet {
+		t.Errorf("expected kid points to be %d (single refund), got %d", bet, cur.Points)
+	}
+
+	var count int64
+	gdb.Model(&models.ChinchiroSession{}).Where("id = ?", sessionID).Count(&count)
+	if count != 0 {
+		t.Errorf("expected session to be deleted, count=%d", count)
+	}
+}
+
+func TestChinchiro_ConcurrentStartDeductsOnce(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "chinchiro_start.db")
+	gdb, err := gorm.Open(sqlite.Open(dbPath+"?_journal_mode=WAL&_busy_timeout=5000"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed to open sqlite DB: %v", err)
+	}
+
+	for _, model := range []any{&models.User{}, &models.Guild{}, &models.Currency{}, &models.CurrencyConfig{}, &models.ChinchiroSession{}, &models.ChinchiroPlayer{}, &models.CurrencySeason{}, &models.CurrencySeasonUser{}} {
+		if err := createSQLiteTable(gdb, model); err != nil {
+			t.Fatalf("failed to create table for %T: %v", model, err)
+		}
+	}
+
+	dbWrapper := &database.DB{DB: gdb}
+	c := components.New(context.Background(), components.Config{}, dbWrapper)
+
+	guildID := snowflake.ID(9999)
+	hostID := snowflake.ID(1111)
+	kidID := snowflake.ID(2222)
+	bet := int64(100) // maxLiability = 100 * 5 * 1 = 500
+
+	_ = gdb.Create(&models.Guild{ID: guildID})
+	_ = gdb.Create(&models.User{ID: hostID})
+	_ = gdb.Create(&models.User{ID: kidID})
+	_ = gdb.Create(&models.Currency{UserID: hostID, GuildID: guildID, Points: 1000})
+	_ = gdb.Create(&models.Currency{UserID: kidID, GuildID: guildID, Points: 0})
+
+	sessionID := uuid.New()
+	_ = gdb.Create(&models.ChinchiroSession{
+		ID:         sessionID,
+		GuildID:    guildID,
+		HostUserID: hostID,
+		Bet:        bet,
+		State:      models.ChinchiroStateLobby,
+	})
+	_ = gdb.Create(&models.ChinchiroPlayer{SessionID: sessionID, UserID: hostID, IsHost: true})
+	_ = gdb.Create(&models.ChinchiroPlayer{SessionID: sessionID, UserID: kidID, IsHost: false})
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(4)
+	for i := 0; i < 4; i++ {
+		ev := makeVerifyButtonEvent(t, guildID, hostID, "play:chinchiro_start:"+sessionID.String())
+		go func(e *events.ComponentInteractionCreate) {
+			defer wg.Done()
+			<-start
+			_ = ChinchiroStartHandler(c, e)
+		}(ev)
+	}
+	close(start)
+	wg.Wait()
+
+	var hostCur models.Currency
+	if err := gdb.Where("user_id = ? AND guild_id = ?", hostID, guildID).First(&hostCur).Error; err != nil {
+		t.Fatalf("failed to fetch host currency: %v", err)
+	}
+	if hostCur.Points != 500 {
+		t.Errorf("expected host points to be 500 (single liability debit of 500), got %d", hostCur.Points)
 	}
 }
