@@ -73,6 +73,53 @@ type logReconnectTickMsg struct {
 	Gen uint64
 }
 
+type ringBuffer[T any] struct {
+	buf   []T
+	head  int
+	count int
+	cap   int
+}
+
+func newRingBuffer[T any](capacity int) ringBuffer[T] {
+	return ringBuffer[T]{cap: capacity}
+}
+
+func (r *ringBuffer[T]) len() int {
+	return r.count
+}
+
+func (r *ringBuffer[T]) at(i int) *T {
+	return &r.buf[(r.head+i)%len(r.buf)]
+}
+
+func (r *ringBuffer[T]) push(item T) (T, bool) {
+	var zero T
+	if r.cap <= 0 {
+		return zero, false
+	}
+	if len(r.buf) < r.cap {
+		r.buf = append(r.buf, item)
+		r.count = len(r.buf)
+		return zero, false
+	}
+	evicted := r.buf[r.head]
+	r.buf[r.head] = item
+	r.head = (r.head + 1) % r.cap
+	return evicted, true
+}
+
+func (r *ringBuffer[T]) clear() {
+	clear(r.buf)
+	r.buf = r.buf[:0]
+	r.head = 0
+	r.count = 0
+}
+
+type cachedLogEntry struct {
+	formatted string
+	wrapped   []string
+}
+
 // LogsPanel renders buffered and live SSE slog streams with filtering and auto-follow scrolling.
 type LogsPanel struct {
 	theme        ui.Theme
@@ -86,14 +133,16 @@ type LogsPanel struct {
 	reconnecting bool
 	streamErr    string
 
-	levelIdx         int
-	captureMode      string
-	captureEffective string
-	captureUpdating  bool
-	appliedQuery     string
-	lastSeq          uint64
-	entries          []admin.LogEntry
-	pausedBuf        []admin.LogEntry
+	levelIdx          int
+	captureMode       string
+	captureEffective  string
+	captureUpdating   bool
+	appliedQuery      string
+	lastSeq           uint64
+	entries           ringBuffer[cachedLogEntry]
+	pausedBuf         ringBuffer[admin.LogEntry]
+	totalWrappedLines int
+	wrapWidth         int
 
 	streamGen    uint64
 	streamCancel context.CancelFunc
@@ -113,6 +162,9 @@ func NewLogsPanel(theme ui.Theme) *LogsPanel {
 		vp:          vp,
 		searchInput: si,
 		follow:      true,
+		entries:     newRingBuffer[cachedLogEntry](maxLogsRetained),
+		pausedBuf:   newRingBuffer[admin.LogEntry](maxLogsRetained),
+		wrapWidth:   max(vp.Width(), 1),
 	}
 }
 
@@ -165,6 +217,12 @@ func (p *LogsPanel) Update(msg tea.Msg, ctx ui.PanelContext) (ui.Panel, tea.Cmd)
 		if m.ID == p.ID() && !p.streaming && !p.loading {
 			return p, p.reloadAndStream(ctx)
 		}
+	case ui.PanelDeactivatedMsg:
+		if m.ID == p.ID() {
+			p.loading = false
+			p.stopStream()
+			return p, nil
+		}
 	case logsInitialLoadedMsg:
 		if m.Gen != p.streamGen {
 			return p, nil
@@ -176,16 +234,23 @@ func (p *LogsPanel) Update(msg tea.Msg, ctx ui.PanelContext) (ui.Panel, tea.Cmd)
 				return p, func() tea.Msg { return ui.UnauthorizedMsg{Err: m.Err} }
 			}
 			p.streamErr = m.Err.Error()
-			p.rebuildContent()
+			p.syncViewportContent()
 			return p, nil
 		}
-		p.entries = nil
-		p.pausedBuf = nil
+		p.entries.clear()
+		p.totalWrappedLines = 0
+		p.pausedBuf.clear()
 		p.lastSeq = 0
-		for _, e := range m.Resp.Entries {
-			p.appendEntry(&p.entries, e)
+		startIdx := 0
+		if len(m.Resp.Entries) > maxLogsRetained {
+			startIdx = len(m.Resp.Entries) - maxLogsRetained
+		}
+		for i, e := range m.Resp.Entries {
 			if e.Seq > p.lastSeq {
 				p.lastSeq = e.Seq
+			}
+			if i >= startIdx {
+				p.appendCachedEntry(e)
 			}
 		}
 		if m.Resp.NextSeq > 1 && m.Resp.NextSeq-1 > p.lastSeq {
@@ -196,7 +261,7 @@ func (p *LogsPanel) Update(msg tea.Msg, ctx ui.PanelContext) (ui.Panel, tea.Cmd)
 			p.captureEffective = m.CaptureLevel.EffectiveLevel
 		}
 		p.streamErr = ""
-		p.rebuildContent()
+		p.syncViewportContent()
 		return p, p.startStreamCmd(ctx.Client, m.Gen)
 
 	case logCaptureLevelUpdatedMsg:
@@ -207,7 +272,7 @@ func (p *LogsPanel) Update(msg tea.Msg, ctx ui.PanelContext) (ui.Panel, tea.Cmd)
 				return p, func() tea.Msg { return ui.UnauthorizedMsg{Err: m.Err} }
 			}
 			p.streamErr = m.Err.Error()
-			p.rebuildContent()
+			p.syncViewportContent()
 			return p, nil
 		}
 		p.captureMode = m.Resp.Mode
@@ -238,10 +303,10 @@ func (p *LogsPanel) Update(msg tea.Msg, ctx ui.PanelContext) (ui.Panel, tea.Cmd)
 					p.lastSeq = entry.Seq
 				}
 				if p.paused {
-					p.appendEntry(&p.pausedBuf, entry)
+					p.pausedBuf.push(entry)
 				} else {
-					p.appendEntry(&p.entries, entry)
-					p.rebuildContent()
+					p.appendCachedEntry(entry)
+					p.syncViewportContent()
 				}
 			}
 		}
@@ -301,12 +366,12 @@ func (p *LogsPanel) Update(msg tea.Msg, ctx ui.PanelContext) (ui.Panel, tea.Cmd)
 			}
 		case "space":
 			p.paused = !p.paused
-			if !p.paused && len(p.pausedBuf) > 0 {
-				for _, e := range p.pausedBuf {
-					p.appendEntry(&p.entries, e)
+			if !p.paused && p.pausedBuf.len() > 0 {
+				for i := range p.pausedBuf.len() {
+					p.appendCachedEntry(*p.pausedBuf.at(i))
 				}
-				p.pausedBuf = nil
-				p.rebuildContent()
+				p.pausedBuf.clear()
+				p.syncViewportContent()
 			}
 			return p, nil
 		case "r":
@@ -351,12 +416,18 @@ func (p *LogsPanel) View(width, height int) string {
 		height = 24
 	}
 	if p.width != width || p.height != height {
+		prevWidth := p.width
 		p.width = width
 		p.height = height
 		p.vp.SetWidth(width)
 		p.vp.SetHeight(max(height-2, 1))
 		ui.SetInputWidth(&p.searchInput, max(width-lipgloss.Width(logsFilterPromptText)-22, 16))
-		p.rebuildContent()
+		newWrapW := max(p.vp.Width(), 1)
+		if prevWidth == 0 || newWrapW != p.wrapWidth {
+			p.syncViewportContent()
+		} else if p.follow {
+			p.vp.GotoBottom()
+		}
 	}
 
 	lvlLabel := logLevelCycle[p.levelIdx]
@@ -369,7 +440,7 @@ func (p *LogsPanel) View(width, height int) string {
 	case p.loading:
 		streamBadge = p.theme.BadgeInfo.Render("LOADING")
 	case p.paused:
-		streamBadge = p.theme.BadgeWarn.Render(fmt.Sprintf("PAUSED (+%d)", len(p.pausedBuf)))
+		streamBadge = p.theme.BadgeWarn.Render(fmt.Sprintf("PAUSED (+%d)", p.pausedBuf.len()))
 	case p.reconnecting:
 		streamBadge = p.theme.BadgeWarn.Render("RECONNECTING")
 	case p.streaming:
@@ -396,7 +467,7 @@ func (p *LogsPanel) View(width, height int) string {
 			streamBadge+"  "+
 			p.theme.BadgeInfo.Render("Level:"+lvlLabel)+
 			capBadge+"  "+
-			p.theme.MutedText.Render(fmt.Sprintf("entries:%d  %s  [l] filter [C] capture [space] pause [G] bottom", len(p.entries), followLabel)),
+			p.theme.MutedText.Render(fmt.Sprintf("entries:%d  %s  [l] filter [C] capture [space] pause [G] bottom", p.entries.len(), followLabel)),
 		width,
 	)
 
@@ -533,35 +604,67 @@ func (p *LogsPanel) waitStreamCmd(gen uint64, ch <-chan logStreamEvent) tea.Cmd 
 	}
 }
 
-func (p *LogsPanel) appendEntry(dst *[]admin.LogEntry, e admin.LogEntry) {
-	*dst = append(*dst, e)
-	if len(*dst) > maxLogsRetained {
-		drop := len(*dst) - maxLogsRetained
-		*dst = slices.Clone((*dst)[drop:])
-	}
+func wrapEntryLines(text string, width int) []string {
+	return strings.Split(ui.WrapViewportText(text, width), "\n")
 }
 
-func (p *LogsPanel) rebuildContent() {
+func (p *LogsPanel) appendCachedEntry(e admin.LogEntry) {
 	wrapW := max(p.vp.Width(), 1)
-	if len(p.entries) == 0 {
+	if p.wrapWidth != wrapW {
+		p.rewrapEntries(wrapW)
+	}
+	formatted := p.formatEntry(e)
+	wrapped := wrapEntryLines(formatted, wrapW)
+	evicted, hadEvicted := p.entries.push(cachedLogEntry{
+		formatted: formatted,
+		wrapped:   wrapped,
+	})
+	if hadEvicted {
+		p.totalWrappedLines -= len(evicted.wrapped)
+	}
+	p.totalWrappedLines += len(wrapped)
+}
+
+func (p *LogsPanel) rewrapEntries(wrapW int) {
+	p.wrapWidth = wrapW
+	total := 0
+	for i := range p.entries.len() {
+		item := p.entries.at(i)
+		item.wrapped = wrapEntryLines(item.formatted, wrapW)
+		total += len(item.wrapped)
+	}
+	p.totalWrappedLines = total
+}
+
+func (p *LogsPanel) syncViewportContent() {
+	wrapW := max(p.vp.Width(), 1)
+	if p.wrapWidth != wrapW {
+		p.rewrapEntries(wrapW)
+	}
+	if p.entries.len() == 0 {
+		var text string
 		if p.streamErr != "" {
-			p.vp.SetContent(ui.WrapViewportText(p.theme.BadgeErr.Render("Failed to load logs: "+ui.SanitizeLogText(p.streamErr)), wrapW))
+			text = p.theme.BadgeErr.Render("Failed to load logs: " + ui.SanitizeLogText(p.streamErr))
 		} else if p.loading {
-			p.vp.SetContent(ui.WrapViewportText(p.theme.MutedText.Render("Loading log buffer..."), wrapW))
+			text = p.theme.MutedText.Render("Loading log buffer...")
 		} else {
-			p.vp.SetContent(ui.WrapViewportText(p.theme.MutedText.Render("No log entries match current filter."), wrapW))
+			text = p.theme.MutedText.Render("No log entries match current filter.")
 		}
+		p.vp.SetContentLines(wrapEntryLines(text, wrapW))
 		return
 	}
 
-	var lines []string
+	var errLines []string
 	if p.streamErr != "" {
-		lines = append(lines, p.theme.BadgeWarn.Render("Stream notice: "+ui.SanitizeLogText(p.streamErr)))
+		errLines = wrapEntryLines(p.theme.BadgeWarn.Render("Stream notice: "+ui.SanitizeLogText(p.streamErr)), wrapW)
 	}
-	for _, e := range p.entries {
-		lines = append(lines, p.formatEntry(e))
+
+	lines := make([]string, 0, len(errLines)+p.totalWrappedLines)
+	lines = append(lines, errLines...)
+	for i := range p.entries.len() {
+		lines = append(lines, p.entries.at(i).wrapped...)
 	}
-	p.vp.SetContent(ui.WrapViewportText(strings.Join(lines, "\n"), wrapW))
+	p.vp.SetContentLines(lines)
 	if p.follow {
 		p.vp.GotoBottom()
 	}
