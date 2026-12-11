@@ -53,7 +53,7 @@ services:
         target: /docker-entrypoint-initdb.d
     restart: unless-stopped
   sql-gui:
-    image: phpmyadmin/phpmyadmin:5.2.2
+    image: phpmyadmin/phpmyadmin:5.2.3
     profiles:
       - debug
     restart: no
