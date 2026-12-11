@@ -35,7 +35,6 @@ import (
 	"github.com/sabafly/gobot/bot/components"
 	"github.com/sabafly/gobot/bot/components/generic"
 	"github.com/sabafly/gobot/database/models"
-	"github.com/sabafly/gobot/internal/builtin"
 	"github.com/sabafly/gobot/internal/discordutil"
 	"github.com/sabafly/gobot/internal/embeds"
 	"github.com/sabafly/gobot/internal/errors"
@@ -236,13 +235,11 @@ func buildCommand() *generic.Command {
 						switch s.Type {
 						case models.BumpTypeBump:
 							if g.BumpEnabled {
-								createNotice(g.BumpRemindMessageTitle, g.BumpRemindMessage, s.ChannelID, client,
-									builtin.Or(g.BumpMention != nil, discord.RoleMention(builtin.NonNil(g.BumpMention)), ""))
+								createNotice(g.BumpRemindMessageTitle, g.BumpRemindMessage, s.ChannelID, client, g.BumpMention)
 							}
 						case models.BumpTypeUp:
 							if g.UpEnabled {
-								createNotice(g.UpRemindMessageTitle, g.UpRemindMessage, s.ChannelID, client,
-									builtin.Or(g.UpMention != nil, discord.RoleMention(builtin.NonNil(g.UpMention)), ""))
+								createNotice(g.UpRemindMessageTitle, g.UpRemindMessage, s.ChannelID, client, g.UpMention)
 							}
 						}
 
@@ -319,7 +316,7 @@ func bumpHandler(c *components.Components, g *models.Guild, event *events.GuildM
 	if event.GenericEvent != nil {
 		client = event.Client()
 	}
-	createNotice(g.BumpMessageTitle, g.BumpMessage, event.ChannelID, client, "")
+	createNotice(g.BumpMessageTitle, g.BumpMessage, event.ChannelID, client, nil)
 	return nil
 }
 
@@ -384,11 +381,11 @@ func upHandler(c *components.Components, g *models.Guild, event *events.GuildMes
 	if event.GenericEvent != nil {
 		client = event.Client()
 	}
-	createNotice(g.UpMessageTitle, g.UpMessage, event.ChannelID, client, "")
+	createNotice(g.UpMessageTitle, g.UpMessage, event.ChannelID, client, nil)
 	return nil
 }
 
-func createNotice(title, message string, channelID snowflake.ID, client *bot.Client, content string) {
+func createNotice(title, message string, channelID snowflake.ID, client *bot.Client, mentionRole *snowflake.ID) {
 	if client == nil || client.Rest == nil {
 		return
 	}
@@ -397,12 +394,14 @@ func createNotice(title, message string, channelID snowflake.ID, client *bot.Cli
 			WithTitle(title).
 			WithDescription(message),
 	)
-	if _, err := client.Rest.CreateMessage(channelID,
-		discordutil.NewMessageBuilder().
-			SetContent(content).
-			SetEmbeds(embed).
-			BuildCreate(),
-	); err != nil {
+	builder := discordutil.NewMessageBuilder().
+		SetEmbeds(embed)
+	if mentionRole != nil {
+		builder.
+			SetContent(discord.RoleMention(*mentionRole)).
+			SetAllowedMentions(&discord.AllowedMentions{Roles: []snowflake.ID{*mentionRole}})
+	}
+	if _, err := client.Rest.CreateMessage(channelID, builder.BuildCreate()); err != nil {
 		slog.Error("通知作成に失敗", slog.Any("err", err))
 		return
 	}

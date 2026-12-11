@@ -943,6 +943,7 @@ func buildCommand() *generic.Command {
 							WithDescription(i18n.TranslateText(u.Locale, useDescKey, map[string]any{"role": discord.RoleMention(role.ID)}))
 						m, err := event.Client().Rest.CreateMessage(event.ChannelID, discordutil.NewMessageBuilder().
 							SetContent(discord.UserMention(event.UserID)).
+							SetAllowedMentions(&discord.AllowedMentions{Users: []snowflake.ID{event.UserID}}).
 							SetEmbeds(embeds.SetEmbedProperties(embed)).
 							SetFlags(discord.MessageFlagEphemeral).
 							BuildCreate())
