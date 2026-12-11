@@ -53,10 +53,12 @@ services:
         target: /docker-entrypoint-initdb.d
     restart: unless-stopped
   sql-gui:
-    image: phpmyadmin/phpmyadmin:latest
+    image: phpmyadmin/phpmyadmin:5.2.2
+    profiles:
+      - debug
     restart: no
     ports:
-      - "8123:80"
+      - "127.0.0.1:8123:80"
     env_file:
       - ./mysql/.env
     environment:
