@@ -117,12 +117,16 @@ func (c *Components) SyncCommands(client *bot.Client) (int, int, error) {
 		return 0, 0, fmt.Errorf("discord client is not initialized")
 	}
 
-	var commands, privateCommands []discord.ApplicationCommandCreate
+	var commands, debugCommands, otherPrivateCommands []discord.ApplicationCommandCreate
 	for name, cmd := range c.commandsRegistry {
 		if len(cmd.Create()) > 0 {
 			slog.Info("コマンドを登録します", "name", name, "count", len(cmd.Create()), "is_private", cmd.IsPrivate())
 			if cmd.IsPrivate() {
-				privateCommands = append(privateCommands, cmd.Create()...)
+				if name == "debug" {
+					debugCommands = append(debugCommands, cmd.Create()...)
+				} else {
+					otherPrivateCommands = append(otherPrivateCommands, cmd.Create()...)
+				}
 			} else {
 				commands = append(commands, cmd.Create()...)
 			}
@@ -138,12 +142,14 @@ func (c *Components) SyncCommands(client *bot.Client) (int, int, error) {
 		return 0, 0, err
 	}
 
+	debugGuildSet := make(map[snowflake.ID]struct{}, len(c.Config().Debug.DebugGuilds))
 	seenGuilds := make(map[snowflake.ID]struct{}, len(c.Config().Debug.DebugGuilds)+len(c.Config().BBS.OperatorGuilds))
 	var privateGuilds []snowflake.ID
 	for _, id := range c.Config().Debug.DebugGuilds {
 		if id == 0 {
 			continue
 		}
+		debugGuildSet[id] = struct{}{}
 		if _, ok := seenGuilds[id]; !ok {
 			seenGuilds[id] = struct{}{}
 			privateGuilds = append(privateGuilds, id)
@@ -159,7 +165,12 @@ func (c *Components) SyncCommands(client *bot.Client) (int, int, error) {
 		}
 	}
 	for _, id := range privateGuilds {
-		if _, err := client.Rest.SetGuildCommands(client.ApplicationID, id, privateCommands); err != nil {
+		guildCommands := make([]discord.ApplicationCommandCreate, 0, len(debugCommands)+len(otherPrivateCommands))
+		if _, isDebugGuild := debugGuildSet[id]; isDebugGuild {
+			guildCommands = append(guildCommands, debugCommands...)
+		}
+		guildCommands = append(guildCommands, otherPrivateCommands...)
+		if _, err := client.Rest.SetGuildCommands(client.ApplicationID, id, guildCommands); err != nil {
 			slog.Error("プライベートコマンドの登録に失敗", "err", err, "guild", id)
 			return 0, 0, err
 		}
