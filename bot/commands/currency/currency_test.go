@@ -2,22 +2,33 @@ package currency
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/disgoorg/disgo/bot"
+	"github.com/disgoorg/disgo/cache"
+	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/google/uuid"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 
 	"github.com/sabafly/gobot/bot/components"
 	"github.com/sabafly/gobot/database"
 	"github.com/sabafly/gobot/database/models"
+	"github.com/sabafly/gobot/internal/i18n"
 )
 
 func createSQLiteTable(db *gorm.DB, model any) error {
@@ -418,4 +429,444 @@ func TestDeductPointTx_AtomicAndConcurrent(t *testing.T) {
 	if cur.Points != 200 {
 		t.Errorf("expected remaining balance 200, got %d", cur.Points)
 	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func jsonHTTPResponse(status int, body string) *http.Response {
+	return &http.Response{
+		StatusCode: status,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+func memberJSON(t testing.TB, userID snowflake.ID, username string) string {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{
+		"user": map[string]any{
+			"id":       userID.String(),
+			"username": username,
+		},
+	})
+	if err != nil {
+		t.Fatalf("failed to marshal member JSON: %v", err)
+	}
+	return string(b)
+}
+
+func parseMemberUserIDFromPath(path string) (snowflake.ID, error) {
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) == 0 {
+		return 0, fmt.Errorf("empty path")
+	}
+	id, err := strconv.ParseUint(parts[len(parts)-1], 10, 64)
+	if err != nil {
+		return 0, err
+	}
+	return snowflake.ID(id), nil
+}
+
+var loadTestLocalesOnce sync.Once
+
+func ensureTestLocalesLoaded(tb testing.TB) {
+	tb.Helper()
+	var loadErr error
+	loadTestLocalesOnce.Do(func() {
+		loadErr = i18n.LoadLocales(filepath.Join("..", "..", "..", "locales"))
+	})
+	if loadErr != nil {
+		tb.Fatalf("failed to load locales: %v", loadErr)
+	}
+}
+
+type noopRateLimiter struct{}
+
+func (noopRateLimiter) MaxRetries() int                                     { return 0 }
+func (noopRateLimiter) Close(context.Context)                               {}
+func (noopRateLimiter) Reset()                                              {}
+func (noopRateLimiter) Wait(context.Context, *rest.CompiledEndpoint) error  { return nil }
+func (noopRateLimiter) Unlock(*rest.CompiledEndpoint, *http.Response) error { return nil }
+
+func setupRankingTestDB(tb testing.TB, guildID snowflake.ID, entries []models.Currency) *components.Components {
+	tb.Helper()
+	ensureTestLocalesLoaded(tb)
+	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		tb.Fatalf("failed to open sqlite DB: %v", err)
+	}
+	for _, ddl := range []string{
+		"CREATE TABLE `guilds` (`id` INTEGER PRIMARY KEY, `name` TEXT)",
+		"CREATE TABLE `currencies` (`user_id` INTEGER, `guild_id` INTEGER, `points` INTEGER, PRIMARY KEY (`user_id`, `guild_id`))",
+		"CREATE TABLE `currency_configs` (`guild_id` INTEGER PRIMARY KEY, `name` TEXT)",
+	} {
+		if err := gdb.Exec(ddl).Error; err != nil {
+			tb.Fatalf("failed to create table: %v", err)
+		}
+	}
+	if err := gdb.Exec("INSERT INTO `guilds` (`id`, `name`) VALUES (?, ?)", guildID, "TestGuild").Error; err != nil {
+		tb.Fatalf("failed to insert guild: %v", err)
+	}
+	for _, e := range entries {
+		if err := gdb.Exec("INSERT INTO `currencies` (`user_id`, `guild_id`, `points`) VALUES (?, ?, ?)", e.UserID, e.GuildID, e.Points).Error; err != nil {
+			tb.Fatalf("failed to insert currency entry: %v", err)
+		}
+	}
+	return components.New(context.Background(), components.Config{}, &database.DB{DB: gdb})
+}
+
+func newRankingMockClient(caches cache.Caches, rt http.RoundTripper) *bot.Client {
+	httpClient := &http.Client{Transport: rt}
+	return &bot.Client{
+		ApplicationID: snowflake.ID(999000),
+		Caches:        caches,
+		Rest:          rest.New(rest.NewClient("Bot test-token", rest.WithHTTPClient(httpClient), rest.WithRateLimiter(noopRateLimiter{}))),
+	}
+}
+
+func TestInGuildRanking_CacheHits(t *testing.T) {
+	guildID := snowflake.ID(1000)
+	u1, u2 := snowflake.ID(101), snowflake.ID(102)
+	c := setupRankingTestDB(t, guildID, []models.Currency{
+		{UserID: u1, GuildID: guildID, Points: 500},
+		{UserID: u2, GuildID: guildID, Points: 200},
+	})
+
+	var restCalls atomic.Int32
+	caches := cache.New(cache.WithCaches(cache.FlagsAll))
+	caches.AddMember(discord.Member{GuildID: guildID, User: discord.User{ID: u1, Username: "Alice"}})
+	caches.AddMember(discord.Member{GuildID: guildID, User: discord.User{ID: u2, Username: "Bob"}})
+
+	client := newRankingMockClient(caches, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		restCalls.Add(1)
+		return jsonHTTPResponse(http.StatusInternalServerError, `{}`), nil
+	}))
+
+	got, err := inGuildRanking(c, discord.LocaleJapanese, client, guildID, 10, 0, &u2)
+	if err != nil {
+		t.Fatalf("inGuildRanking failed: %v", err)
+	}
+	if restCalls.Load() != 0 {
+		t.Fatalf("expected 0 REST calls on full cache hit, got %d", restCalls.Load())
+	}
+
+	lines := strings.Split(strings.TrimSpace(got), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 ranking lines, got %d: %q", len(lines), got)
+	}
+	if !strings.Contains(lines[0], "**Alice**") || !strings.Contains(lines[0], "500") {
+		t.Errorf("unexpected rank 1 line: %q", lines[0])
+	}
+	if !strings.Contains(lines[1], "**Bob**") || !strings.Contains(lines[1], "200") || !strings.Contains(lines[1], "<<あなた>>") {
+		t.Errorf("unexpected rank 2 line: %q", lines[1])
+	}
+}
+
+func TestInGuildRanking_BoundedParallelCacheMisses(t *testing.T) {
+	guildID := snowflake.ID(2000)
+	const total = 12
+	entries := make([]models.Currency, total)
+	for i := range total {
+		entries[i] = models.Currency{
+			UserID:  snowflake.ID(2000 + i + 1),
+			GuildID: guildID,
+			Points:  int64((total - i) * 100),
+		}
+	}
+	c := setupRankingTestDB(t, guildID, entries)
+
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	var restCalls atomic.Int32
+
+	caches := cache.New(cache.WithCaches(cache.FlagsAll))
+	client := newRankingMockClient(caches, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		restCalls.Add(1)
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+		inFlight.Add(-1)
+
+		uid, err := parseMemberUserIDFromPath(req.URL.Path)
+		if err != nil {
+			return jsonHTTPResponse(http.StatusBadRequest, `{}`), nil
+		}
+		return jsonHTTPResponse(http.StatusOK, memberJSON(t, uid, fmt.Sprintf("User%d", uid))), nil
+	}))
+
+	got, err := inGuildRanking(c, discord.LocaleJapanese, client, guildID, total, 0, nil)
+	if err != nil {
+		t.Fatalf("inGuildRanking failed: %v", err)
+	}
+	if restCalls.Load() != total {
+		t.Fatalf("expected %d REST calls, got %d", total, restCalls.Load())
+	}
+	if maxInFlight.Load() > rankingMemberFetchConcurrency {
+		t.Fatalf("expected max concurrency <= %d, got %d", rankingMemberFetchConcurrency, maxInFlight.Load())
+	}
+	if maxInFlight.Load() < 2 {
+		t.Fatalf("expected parallel execution (max concurrency >= 2), got %d", maxInFlight.Load())
+	}
+
+	lines := strings.Split(strings.TrimSpace(got), "\n")
+	if len(lines) != total {
+		t.Fatalf("expected %d lines, got %d", total, len(lines))
+	}
+	for i, e := range entries {
+		wantName := fmt.Sprintf("**User%d**", e.UserID)
+		if !strings.Contains(lines[i], wantName) {
+			t.Errorf("line %d: expected %q in %q", i, wantName, lines[i])
+		}
+	}
+}
+
+func TestInGuildRanking_WriteThroughCache(t *testing.T) {
+	guildID := snowflake.ID(3000)
+	entries := []models.Currency{
+		{UserID: snowflake.ID(301), GuildID: guildID, Points: 300},
+		{UserID: snowflake.ID(302), GuildID: guildID, Points: 200},
+		{UserID: snowflake.ID(303), GuildID: guildID, Points: 100},
+	}
+	c := setupRankingTestDB(t, guildID, entries)
+
+	var restCalls atomic.Int32
+	caches := cache.New(cache.WithCaches(cache.FlagsAll))
+	client := newRankingMockClient(caches, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		restCalls.Add(1)
+		uid, err := parseMemberUserIDFromPath(req.URL.Path)
+		if err != nil {
+			return jsonHTTPResponse(http.StatusBadRequest, `{}`), nil
+		}
+		return jsonHTTPResponse(http.StatusOK, memberJSON(t, uid, fmt.Sprintf("Cached%d", uid))), nil
+	}))
+
+	first, err := inGuildRanking(c, discord.LocaleJapanese, client, guildID, 10, 0, nil)
+	if err != nil {
+		t.Fatalf("first inGuildRanking failed: %v", err)
+	}
+	if restCalls.Load() != 3 {
+		t.Fatalf("expected 3 REST calls on cold cache, got %d", restCalls.Load())
+	}
+
+	second, err := inGuildRanking(c, discord.LocaleJapanese, client, guildID, 10, 0, nil)
+	if err != nil {
+		t.Fatalf("second inGuildRanking failed: %v", err)
+	}
+	if restCalls.Load() != 3 {
+		t.Fatalf("expected 0 additional REST calls on warm cache, total calls=%d", restCalls.Load())
+	}
+	if first != second {
+		t.Fatalf("expected identical output after cache warm-up:\nfirst:\n%s\nsecond:\n%s", first, second)
+	}
+}
+
+func TestInGuildRanking_PartialRestErrors(t *testing.T) {
+	guildID := snowflake.ID(4000)
+	uOK := snowflake.ID(401)
+	uFail := snowflake.ID(402)
+	uCached := snowflake.ID(403)
+	c := setupRankingTestDB(t, guildID, []models.Currency{
+		{UserID: uOK, GuildID: guildID, Points: 900},
+		{UserID: uFail, GuildID: guildID, Points: 600},
+		{UserID: uCached, GuildID: guildID, Points: 300},
+	})
+
+	caches := cache.New(cache.WithCaches(cache.FlagsAll))
+	caches.AddMember(discord.Member{GuildID: guildID, User: discord.User{ID: uCached, Username: "FromCache"}})
+
+	client := newRankingMockClient(caches, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		uid, err := parseMemberUserIDFromPath(req.URL.Path)
+		if err != nil {
+			return jsonHTTPResponse(http.StatusBadRequest, `{}`), nil
+		}
+		if uid == uFail {
+			return jsonHTTPResponse(http.StatusNotFound, `{"message":"Unknown Member","code":10007}`), nil
+		}
+		return jsonHTTPResponse(http.StatusOK, memberJSON(t, uid, "FromRest")), nil
+	}))
+
+	got, err := inGuildRanking(c, discord.LocaleJapanese, client, guildID, 10, 0, nil)
+	if err != nil {
+		t.Fatalf("inGuildRanking failed: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(got), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 lines, got %d: %q", len(lines), got)
+	}
+	if !strings.Contains(lines[0], "**FromRest**") {
+		t.Errorf("expected rank 1 to use REST EffectiveName, got %q", lines[0])
+	}
+	if !strings.Contains(lines[1], fmt.Sprintf("<@%d>", uFail)) {
+		t.Errorf("expected rank 2 to fall back to mention <@%d>, got %q", uFail, lines[1])
+	}
+	if !strings.Contains(lines[2], "**FromCache**") {
+		t.Errorf("expected rank 3 to use cached EffectiveName, got %q", lines[2])
+	}
+}
+
+func TestInGuildRanking_NilCaches(t *testing.T) {
+	guildID := snowflake.ID(5000)
+	u1, u2 := snowflake.ID(501), snowflake.ID(502)
+	c := setupRankingTestDB(t, guildID, []models.Currency{
+		{UserID: u1, GuildID: guildID, Points: 400},
+		{UserID: u2, GuildID: guildID, Points: 100},
+	})
+
+	var restCalls atomic.Int32
+	client := newRankingMockClient(nil, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		restCalls.Add(1)
+		uid, err := parseMemberUserIDFromPath(req.URL.Path)
+		if err != nil {
+			return jsonHTTPResponse(http.StatusBadRequest, `{}`), nil
+		}
+		return jsonHTTPResponse(http.StatusOK, memberJSON(t, uid, fmt.Sprintf("NoCache%d", uid))), nil
+	}))
+
+	got, err := inGuildRanking(c, discord.LocaleJapanese, client, guildID, 10, 0, nil)
+	if err != nil {
+		t.Fatalf("inGuildRanking failed with nil caches: %v", err)
+	}
+	if restCalls.Load() != 2 {
+		t.Fatalf("expected 2 REST calls with nil caches, got %d", restCalls.Load())
+	}
+	lines := strings.Split(strings.TrimSpace(got), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 lines, got %d: %q", len(lines), got)
+	}
+	if !strings.Contains(lines[0], "**NoCache501**") || !strings.Contains(lines[1], "**NoCache502**") {
+		t.Errorf("unexpected output with nil caches: %q", got)
+	}
+}
+
+func TestInGuildRanking_OutOfOrderResponsesPreserveRankOrder(t *testing.T) {
+	guildID := snowflake.ID(6000)
+	entries := []models.Currency{
+		{UserID: snowflake.ID(601), GuildID: guildID, Points: 500},
+		{UserID: snowflake.ID(602), GuildID: guildID, Points: 400},
+		{UserID: snowflake.ID(603), GuildID: guildID, Points: 300},
+		{UserID: snowflake.ID(604), GuildID: guildID, Points: 200},
+		{UserID: snowflake.ID(605), GuildID: guildID, Points: 100},
+	}
+	c := setupRankingTestDB(t, guildID, entries)
+
+	delays := map[snowflake.ID]time.Duration{
+		601: 50 * time.Millisecond,
+		602: 40 * time.Millisecond,
+		603: 30 * time.Millisecond,
+		604: 20 * time.Millisecond,
+		605: 5 * time.Millisecond,
+	}
+
+	caches := cache.New(cache.WithCaches(cache.FlagsAll))
+	client := newRankingMockClient(caches, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		uid, err := parseMemberUserIDFromPath(req.URL.Path)
+		if err != nil {
+			return jsonHTTPResponse(http.StatusBadRequest, `{}`), nil
+		}
+		time.Sleep(delays[uid])
+		return jsonHTTPResponse(http.StatusOK, memberJSON(t, uid, fmt.Sprintf("RankUser%d", uid))), nil
+	}))
+
+	got, err := inGuildRanking(c, discord.LocaleJapanese, client, guildID, 10, 0, nil)
+	if err != nil {
+		t.Fatalf("inGuildRanking failed: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(got), "\n")
+	if len(lines) != len(entries) {
+		t.Fatalf("expected %d lines, got %d: %q", len(entries), len(lines), got)
+	}
+	for i, e := range entries {
+		wantName := fmt.Sprintf("**RankUser%d**", e.UserID)
+		if !strings.Contains(lines[i], wantName) {
+			t.Errorf("row %d out of order: expected %q in %q", i, wantName, lines[i])
+		}
+	}
+}
+
+func BenchmarkInGuildRanking(b *testing.B) {
+	guildID := snowflake.ID(7000)
+	const total = 10
+	const restLatency = 5 * time.Millisecond
+
+	entries := make([]models.Currency, total)
+	userIDs := make([]snowflake.ID, total)
+	for i := range total {
+		uid := snowflake.ID(7000 + i + 1)
+		userIDs[i] = uid
+		entries[i] = models.Currency{
+			UserID:  uid,
+			GuildID: guildID,
+			Points:  int64((total - i) * 100),
+		}
+	}
+	c := setupRankingTestDB(b, guildID, entries)
+
+	newBenchTransport := func(counter *atomic.Int64) http.RoundTripper {
+		return roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			counter.Add(1)
+			time.Sleep(restLatency)
+			uid, err := parseMemberUserIDFromPath(req.URL.Path)
+			if err != nil {
+				return jsonHTTPResponse(http.StatusBadRequest, `{}`), nil
+			}
+			return jsonHTTPResponse(http.StatusOK, memberJSON(b, uid, fmt.Sprintf("BenchUser%d", uid))), nil
+		})
+	}
+
+	b.Run("SequentialBaseline", func(b *testing.B) {
+		var restCalls atomic.Int64
+		client := newRankingMockClient(nil, newBenchTransport(&restCalls))
+		b.ResetTimer()
+		for range b.N {
+			for _, uid := range userIDs {
+				if _, err := client.Rest.GetMember(guildID, uid); err != nil {
+					b.Fatalf("GetMember failed: %v", err)
+				}
+			}
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(restCalls.Load())/float64(b.N), "rest-calls/op")
+	})
+
+	b.Run("CacheFirstParallel_Cold", func(b *testing.B) {
+		var restCalls atomic.Int64
+		rt := newBenchTransport(&restCalls)
+		b.ResetTimer()
+		for range b.N {
+			client := newRankingMockClient(cache.New(cache.WithCaches(cache.FlagsAll)), rt)
+			if _, err := inGuildRanking(c, discord.LocaleJapanese, client, guildID, total, 0, nil); err != nil {
+				b.Fatalf("inGuildRanking failed: %v", err)
+			}
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(restCalls.Load())/float64(b.N), "rest-calls/op")
+	})
+
+	b.Run("CacheFirstParallel_Warm", func(b *testing.B) {
+		var restCalls atomic.Int64
+		client := newRankingMockClient(cache.New(cache.WithCaches(cache.FlagsAll)), newBenchTransport(&restCalls))
+		if _, err := inGuildRanking(c, discord.LocaleJapanese, client, guildID, total, 0, nil); err != nil {
+			b.Fatalf("warm-up inGuildRanking failed: %v", err)
+		}
+		restCalls.Store(0)
+		b.ResetTimer()
+		for range b.N {
+			if _, err := inGuildRanking(c, discord.LocaleJapanese, client, guildID, total, 0, nil); err != nil {
+				b.Fatalf("inGuildRanking failed: %v", err)
+			}
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(restCalls.Load())/float64(b.N), "rest-calls/op")
+	})
 }

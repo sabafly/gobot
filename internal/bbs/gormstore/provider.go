@@ -1044,6 +1044,7 @@ func (p *Provider) GetThreadWatch(ctx context.Context, threadID uuid.UUID, userI
 		ID:        row.ID,
 		ThreadID:  row.ThreadID,
 		UserID:    row.UserID,
+		GuildID:   row.GuildID,
 		Locale:    row.Locale,
 		CreatedAt: row.CreatedAt,
 	}, nil
@@ -1064,6 +1065,7 @@ func (p *Provider) SaveThreadWatch(ctx context.Context, watch *bbs.ThreadWatch) 
 		ID:        watch.ID,
 		ThreadID:  watch.ThreadID,
 		UserID:    watch.UserID,
+		GuildID:   watch.GuildID,
 		Locale:    loc,
 		CreatedAt: watch.CreatedAt,
 	}
@@ -1085,6 +1087,7 @@ func (p *Provider) ListThreadWatches(ctx context.Context, threadID uuid.UUID) ([
 			ID:        r.ID,
 			ThreadID:  r.ThreadID,
 			UserID:    r.UserID,
+			GuildID:   r.GuildID,
 			Locale:    r.Locale,
 			CreatedAt: r.CreatedAt,
 		}

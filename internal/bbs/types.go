@@ -429,6 +429,7 @@ type ThreadWatch struct {
 	ID        uuid.UUID
 	ThreadID  uuid.UUID
 	UserID    snowflake.ID
+	GuildID   snowflake.ID
 	Locale    string
 	CreatedAt time.Time
 }

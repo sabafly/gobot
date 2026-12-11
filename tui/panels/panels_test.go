@@ -868,3 +868,413 @@ func TestLogsPanel_NextSeqCatchup_And_CaptureLevelToggle(t *testing.T) {
 		t.Fatalf("expected Cap:DEBUG header badge after toggle, got:\n%s", view2)
 	}
 }
+
+func TestLogsPanel_RingBufferEvictionAndPausedOverflow(t *testing.T) {
+	lp := NewLogsPanel(ui.DefaultTheme())
+	defer lp.Close()
+	ctx := ui.PanelContext{}
+	_ = lp.View(100, 24)
+
+	now := time.Now()
+	const seedCount = maxLogsRetained - 10
+	seed := make([]admin.LogEntry, seedCount)
+	for i := range seedCount {
+		seed[i] = admin.LogEntry{
+			Seq:     uint64(i + 1),
+			Time:    now.Add(time.Duration(i+1) * time.Millisecond),
+			Level:   "INFO",
+			Message: fmt.Sprintf("live-entry-%04d", i+1),
+		}
+	}
+	_, _ = lp.Update(logsInitialLoadedMsg{
+		Gen:  lp.streamGen,
+		Resp: admin.LogsResponse{Entries: seed, NextSeq: uint64(seedCount + 1)},
+	}, ctx)
+
+	const extra = 50
+	total := maxLogsRetained + extra
+	for i := seedCount + 1; i <= total; i++ {
+		e := admin.LogEntry{
+			Seq:     uint64(i),
+			Time:    now.Add(time.Duration(i) * time.Millisecond),
+			Level:   "INFO",
+			Message: fmt.Sprintf("live-entry-%04d", i),
+		}
+		_, _ = lp.Update(logStreamMsg{Gen: lp.streamGen, Ev: logStreamEvent{Entry: &e}}, ctx)
+	}
+
+	if got := lp.entries.len(); got != maxLogsRetained {
+		t.Fatalf("expected %d retained entries, got %d", maxLogsRetained, got)
+	}
+	if !strings.Contains(lp.entries.at(0).formatted, fmt.Sprintf("live-entry-%04d", extra+1)) {
+		t.Fatalf("expected oldest retained entry to be %d, got %q", extra+1, lp.entries.at(0).formatted)
+	}
+	if !strings.Contains(lp.entries.at(lp.entries.len()-1).formatted, fmt.Sprintf("live-entry-%04d", total)) {
+		t.Fatalf("expected newest retained entry to be %d, got %q", total, lp.entries.at(lp.entries.len()-1).formatted)
+	}
+
+	wrappedCount := 0
+	for i := range lp.entries.len() {
+		for _, line := range lp.entries.at(i).wrapped {
+			if strings.ContainsAny(line, "\r\n") {
+				t.Fatalf("expected no embedded newline in wrapped line: %q", line)
+			}
+			wrappedCount++
+		}
+	}
+	if lp.totalWrappedLines != wrappedCount {
+		t.Fatalf("expected totalWrappedLines=%d, got %d", wrappedCount, lp.totalWrappedLines)
+	}
+
+	view := lp.View(100, 24)
+	if !strings.Contains(view, fmt.Sprintf("entries:%d", maxLogsRetained)) {
+		t.Fatalf("expected header to report entries:%d, got:\n%s", maxLogsRetained, view)
+	}
+	if !strings.Contains(view, fmt.Sprintf("live-entry-%04d", total)) {
+		t.Fatalf("expected newest entry visible at bottom:\n%s", view)
+	}
+
+	// Pause and overflow pausedBuf beyond maxLogsRetained.
+	_, _ = lp.Update(tea.KeyPressMsg{Code: tea.KeySpace, Text: " "}, ctx)
+	if !lp.paused {
+		t.Fatal("expected panel to be paused")
+	}
+	const pausedExtra = 10
+	pausedTotal := maxLogsRetained + pausedExtra
+	for i := 1; i <= pausedTotal; i++ {
+		seq := uint64(total + i)
+		e := admin.LogEntry{
+			Seq:     seq,
+			Time:    now.Add(time.Duration(seq) * time.Millisecond),
+			Level:   "WARN",
+			Message: fmt.Sprintf("paused-entry-%04d", i),
+		}
+		_, _ = lp.Update(logStreamMsg{Gen: lp.streamGen, Ev: logStreamEvent{Entry: &e}}, ctx)
+	}
+	if got := lp.pausedBuf.len(); got != maxLogsRetained {
+		t.Fatalf("expected pausedBuf capped at %d, got %d", maxLogsRetained, got)
+	}
+	pausedView := lp.View(100, 24)
+	if !strings.Contains(pausedView, fmt.Sprintf("PAUSED (+%d)", maxLogsRetained)) {
+		t.Fatalf("expected PAUSED (+%d) badge, got:\n%s", maxLogsRetained, pausedView)
+	}
+	if strings.Contains(pausedView, fmt.Sprintf("paused-entry-%04d", pausedTotal)) {
+		t.Fatalf("expected paused entries not rendered before resume:\n%s", pausedView)
+	}
+
+	// Resume and verify bounded flush order.
+	_, _ = lp.Update(tea.KeyPressMsg{Code: tea.KeySpace, Text: " "}, ctx)
+	if lp.paused || lp.pausedBuf.len() != 0 {
+		t.Fatalf("expected unpaused with empty pausedBuf, got paused=%v len=%d", lp.paused, lp.pausedBuf.len())
+	}
+	if got := lp.entries.len(); got != maxLogsRetained {
+		t.Fatalf("expected %d retained entries after flush, got %d", maxLogsRetained, got)
+	}
+	if !strings.Contains(lp.entries.at(0).formatted, fmt.Sprintf("paused-entry-%04d", pausedExtra+1)) {
+		t.Fatalf("expected oldest flushed entry to be paused-entry-%04d, got %q", pausedExtra+1, lp.entries.at(0).formatted)
+	}
+	resumedView := lp.View(100, 24)
+	if !strings.Contains(resumedView, fmt.Sprintf("paused-entry-%04d", pausedTotal)) {
+		t.Fatalf("expected newest flushed entry visible after resume:\n%s", resumedView)
+	}
+}
+
+func TestLogsPanel_WidthResizeAndHeightOnlyResize(t *testing.T) {
+	lp := NewLogsPanel(ui.DefaultTheme())
+	defer lp.Close()
+	ctx := ui.PanelContext{}
+	_ = lp.View(120, 24)
+
+	now := time.Now()
+	longMsg := strings.Repeat("segment-word-", 10)
+	for i := 1; i <= 25; i++ {
+		e := admin.LogEntry{
+			Seq:     uint64(i),
+			Time:    now.Add(time.Duration(i) * time.Millisecond),
+			Level:   "INFO",
+			Message: fmt.Sprintf("msg-%02d %s", i, longMsg),
+		}
+		_, _ = lp.Update(logStreamMsg{Gen: lp.streamGen, Ev: logStreamEvent{Entry: &e}}, ctx)
+	}
+
+	initialLines := lp.totalWrappedLines
+	firstLinePtr := &lp.entries.at(0).wrapped[0]
+
+	// Height-only resizes must not re-wrap cached entries and must preserve height + follow.
+	for _, h := range []int{16, 30, 20} {
+		rendered := lp.View(120, h)
+		if gotH := lipgloss.Height(rendered); gotH != h {
+			t.Fatalf("height-only resize (120x%d): got height=%d, want %d", h, gotH, h)
+		}
+		if lp.wrapWidth != 120 {
+			t.Fatalf("expected wrapWidth=120, got %d", lp.wrapWidth)
+		}
+		if lp.totalWrappedLines != initialLines {
+			t.Fatalf("expected totalWrappedLines unchanged on height-only resize (%d -> %d)", initialLines, lp.totalWrappedLines)
+		}
+		if &lp.entries.at(0).wrapped[0] != firstLinePtr {
+			t.Fatal("expected height-only resize to skip re-wrapping cached entry slices")
+		}
+		if !lp.vp.AtBottom() {
+			t.Fatalf("expected follow=true to remain at bottom after height-only resize to %d", h)
+		}
+	}
+
+	// Width resize must re-wrap cached entries to fit the narrower viewport.
+	narrowView := lp.View(50, 24)
+	if lp.wrapWidth != 50 {
+		t.Fatalf("expected wrapWidth=50 after width resize, got %d", lp.wrapWidth)
+	}
+	if lp.totalWrappedLines <= initialLines {
+		t.Fatalf("expected more wrapped lines at width 50 than 120 (%d <= %d)", lp.totalWrappedLines, initialLines)
+	}
+	if gotH := lipgloss.Height(narrowView); gotH != 24 {
+		t.Fatalf("width resize (50x24): got height=%d, want 24", gotH)
+	}
+	for idx, line := range strings.Split(narrowView, "\n") {
+		if lw := lipgloss.Width(line); lw > 50 {
+			t.Fatalf("width resize (50x24): line %d width=%d exceeds 50: %q", idx, lw, line)
+		}
+	}
+}
+
+func TestLogsPanel_FollowScrolling(t *testing.T) {
+	lp := NewLogsPanel(ui.DefaultTheme())
+	defer lp.Close()
+	ctx := ui.PanelContext{}
+	_ = lp.View(100, 15)
+
+	now := time.Now()
+	for i := 1; i <= 60; i++ {
+		e := admin.LogEntry{
+			Seq:     uint64(i),
+			Time:    now.Add(time.Duration(i) * time.Millisecond),
+			Level:   "INFO",
+			Message: fmt.Sprintf("scroll-entry-%03d", i),
+		}
+		_, _ = lp.Update(logStreamMsg{Gen: lp.streamGen, Ev: logStreamEvent{Entry: &e}}, ctx)
+	}
+
+	if !lp.follow || !lp.vp.AtBottom() {
+		t.Fatalf("expected follow=true and viewport at bottom initially, follow=%v atBottom=%v", lp.follow, lp.vp.AtBottom())
+	}
+
+	// Scroll up disables follow and prevents incoming stream entries from jumping to bottom.
+	_, _ = lp.Update(tea.KeyPressMsg{Code: 'k', Text: "k"}, ctx)
+	if lp.follow {
+		t.Fatal("expected 'k' scroll up to disable follow")
+	}
+	yOff := lp.vp.YOffset()
+
+	e61 := admin.LogEntry{Seq: 61, Time: now.Add(61 * time.Millisecond), Level: "INFO", Message: "scroll-entry-061"}
+	_, _ = lp.Update(logStreamMsg{Gen: lp.streamGen, Ev: logStreamEvent{Entry: &e61}}, ctx)
+	if lp.follow {
+		t.Fatal("expected follow to stay false after incoming logStreamMsg")
+	}
+	if lp.vp.YOffset() != yOff {
+		t.Fatalf("expected YOffset to stay at %d while follow=false, got %d", yOff, lp.vp.YOffset())
+	}
+
+	// Test g (top), j (down), pgdown, pgup, and G (bottom + re-enable follow).
+	_, _ = lp.Update(tea.KeyPressMsg{Code: 'g', Text: "g"}, ctx)
+	if lp.follow || !lp.vp.AtTop() {
+		t.Fatalf("expected 'g' to jump to top with follow=false, follow=%v atTop=%v", lp.follow, lp.vp.AtTop())
+	}
+	_, _ = lp.Update(tea.KeyPressMsg{Code: 'j', Text: "j"}, ctx)
+	if lp.vp.YOffset() != 1 {
+		t.Fatalf("expected 'j' to scroll down to YOffset=1, got %d", lp.vp.YOffset())
+	}
+	_, _ = lp.Update(tea.KeyPressMsg{Code: tea.KeyPgDown}, ctx)
+	if lp.vp.YOffset() <= 1 {
+		t.Fatalf("expected pgdown to advance YOffset past 1, got %d", lp.vp.YOffset())
+	}
+	_, _ = lp.Update(tea.KeyPressMsg{Code: tea.KeyPgUp}, ctx)
+	if lp.follow {
+		t.Fatal("expected pgup to keep follow=false")
+	}
+	_, _ = lp.Update(tea.KeyPressMsg{Code: 'G', Text: "G"}, ctx)
+	if !lp.follow || !lp.vp.AtBottom() {
+		t.Fatalf("expected 'G' to re-enable follow and jump to bottom, follow=%v atBottom=%v", lp.follow, lp.vp.AtBottom())
+	}
+
+	e62 := admin.LogEntry{Seq: 62, Time: now.Add(62 * time.Millisecond), Level: "INFO", Message: "scroll-entry-062"}
+	_, _ = lp.Update(logStreamMsg{Gen: lp.streamGen, Ev: logStreamEvent{Entry: &e62}}, ctx)
+	if !lp.vp.AtBottom() || !strings.Contains(lp.View(100, 15), "scroll-entry-062") {
+		t.Fatal("expected new entry to auto-follow to bottom when follow=true")
+	}
+}
+
+func TestLogsPanel_DeactivatedStopsStreamAndClearsLoading(t *testing.T) {
+	var streamClosed atomic.Int32
+	var listCalls atomic.Int32
+	streamConnected := make(chan struct{}, 4)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/logs":
+			listCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(admin.LogsResponse{
+				Entries: []admin.LogEntry{
+					{Seq: 1, Time: time.Now(), Level: "INFO", Message: "initial-line"},
+				},
+				NextSeq: 2,
+			})
+		case "/api/v1/logs/stream":
+			flusher, _ := w.(http.Flusher)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprint(w, ": connected\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			select {
+			case streamConnected <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+			streamClosed.Add(1)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := testSuperCtx(srv.URL)
+	lp := NewLogsPanel(ui.DefaultTheme())
+	defer lp.Close()
+	var p ui.Panel = lp
+	_ = p.View(100, 24)
+
+	// Start initial load + SSE stream.
+	initMsgs := collectFastMsgs(t, p.Init(ctx), 250*time.Millisecond)
+	if len(initMsgs) != 1 {
+		t.Fatalf("expected 1 initial msg, got %d", len(initMsgs))
+	}
+	p, _ = p.Update(initMsgs[0], ctx)
+	if !lp.streaming {
+		t.Fatal("expected LogsPanel to be streaming after initial load")
+	}
+	select {
+	case <-streamConnected:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SSE stream to connect")
+	}
+	activeGen := lp.streamGen
+
+	// Deactivating a different panel must not stop LogsPanel's stream.
+	p, _ = p.Update(ui.PanelDeactivatedMsg{ID: "overview"}, ctx)
+	if !lp.streaming || lp.streamGen != activeGen {
+		t.Fatal("expected PanelDeactivatedMsg for another panel to be ignored")
+	}
+
+	// Deactivating LogsPanel cancels the SSE stream and drops stale events.
+	p, _ = p.Update(ui.PanelDeactivatedMsg{ID: lp.ID()}, ctx)
+	if lp.streaming || lp.loading || lp.streamCancel != nil {
+		t.Fatalf("expected stream stopped and loading cleared on deactivation, streaming=%v loading=%v", lp.streaming, lp.loading)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for streamClosed.Load() < 1 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if streamClosed.Load() < 1 {
+		t.Fatal("expected SSE HTTP request context to close after PanelDeactivatedMsg")
+	}
+
+	stale := admin.LogEntry{Seq: 2, Time: time.Now(), Level: "WARN", Message: "stale-after-hide"}
+	p, _ = p.Update(logStreamMsg{Gen: activeGen, Ev: logStreamEvent{Entry: &stale}}, ctx)
+	if lp.entries.len() != 1 {
+		t.Fatalf("expected stale logStreamMsg dropped after deactivation, got %d entries", lp.entries.len())
+	}
+
+	// Re-activating restarts reloadAndStream; deactivating mid-load clears loading so next activation works.
+	var activateCmd tea.Cmd
+	p, activateCmd = p.Update(ui.PanelActivatedMsg{ID: lp.ID()}, ctx)
+	if activateCmd == nil || !lp.loading {
+		t.Fatal("expected PanelActivatedMsg to start reloadAndStream and set loading=true")
+	}
+	loadingGen := lp.streamGen
+
+	p, _ = p.Update(ui.PanelDeactivatedMsg{ID: lp.ID()}, ctx)
+	if lp.loading {
+		t.Fatal("expected PanelDeactivatedMsg during initial load to clear loading")
+	}
+	// Stale initial load response must be ignored.
+	p, _ = p.Update(logsInitialLoadedMsg{Gen: loadingGen}, ctx)
+	if lp.streaming {
+		t.Fatal("expected stale logsInitialLoadedMsg not to restart stream after deactivation")
+	}
+
+	// Activating again must not be blocked by the previous loading state.
+	var retryCmd tea.Cmd
+	p, retryCmd = p.Update(ui.PanelActivatedMsg{ID: lp.ID()}, ctx)
+	if retryCmd == nil || !lp.loading {
+		t.Fatal("expected PanelActivatedMsg after mid-load deactivation to restart reloadAndStream")
+	}
+	retryMsgs := collectFastMsgs(t, retryCmd, 250*time.Millisecond)
+	if len(retryMsgs) != 1 {
+		t.Fatalf("expected 1 reload msg after reactivation, got %d", len(retryMsgs))
+	}
+	_, _ = p.Update(retryMsgs[0], ctx)
+	if !lp.streaming {
+		t.Fatal("expected LogsPanel to resume streaming after reactivation")
+	}
+	if listCalls.Load() < 2 {
+		t.Fatalf("expected at least 2 /api/v1/logs requests, got %d", listCalls.Load())
+	}
+}
+
+func BenchmarkLogsPanel_UpdateLogStreamMsg(b *testing.B) {
+	for _, count := range []int{200, 2000} {
+		b.Run(fmt.Sprintf("entries=%d", count), func(b *testing.B) {
+			lp := NewLogsPanel(ui.DefaultTheme())
+			defer lp.Close()
+			ctx := ui.PanelContext{}
+			_ = lp.View(100, 30)
+
+			now := time.Now()
+			initial := make([]admin.LogEntry, count)
+			for i := range count {
+				initial[i] = admin.LogEntry{
+					Seq:     uint64(i + 1),
+					Time:    now.Add(time.Duration(i) * time.Millisecond),
+					Level:   "INFO",
+					Message: fmt.Sprintf("processed discord gateway event #%d for guild shard", i+1),
+					Source:  "bot/handlers/message.go:128",
+					Attrs: map[string]any{
+						"guild_id":   "123456789012345678",
+						"channel_id": "987654321098765432",
+						"latency_ms": 14,
+					},
+				}
+			}
+			_, _ = lp.Update(logsInitialLoadedMsg{
+				Gen:  lp.streamGen,
+				Resp: admin.LogsResponse{Entries: initial, NextSeq: uint64(count + 1)},
+			}, ctx)
+
+			seq := uint64(count + 1)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				entry := admin.LogEntry{
+					Seq:     seq,
+					Time:    now.Add(time.Duration(seq) * time.Millisecond),
+					Level:   "INFO",
+					Message: "processed discord gateway event for guild shard with attributes",
+					Source:  "bot/handlers/message.go:128",
+					Attrs: map[string]any{
+						"guild_id":   "123456789012345678",
+						"channel_id": "987654321098765432",
+						"latency_ms": 14,
+					},
+				}
+				seq++
+				_, _ = lp.Update(logStreamMsg{
+					Gen: lp.streamGen,
+					Ev:  logStreamEvent{Entry: &entry},
+				}, ctx)
+			}
+		})
+	}
+}
