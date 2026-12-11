@@ -3,6 +3,7 @@ package currency
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -45,8 +46,13 @@ func createSQLiteTable(db *gorm.DB, model any) error {
 		colType := "TEXT"
 		// If data type is time, or GORM tag defines it as datetime/timestamp, use DATETIME in SQLite
 		dbType := strings.ToLower(field.TagSettings["TYPE"])
-		if field.DataType == "time" || dbType == "datetime" || dbType == "timestamp" {
+		switch {
+		case field.GORMDataType == "time" || field.DataType == "time" || dbType == "datetime" || dbType == "timestamp":
 			colType = "DATETIME"
+		case field.GORMDataType == "int" || field.GORMDataType == "uint":
+			colType = "INTEGER"
+		case field.GORMDataType == "float":
+			colType = "REAL"
 		}
 		if field.PrimaryKey {
 			pks = append(pks, fmt.Sprintf("`%s`", field.DBName))
@@ -353,6 +359,75 @@ func TestGetCurrencyName(t *testing.T) {
 	customName := GetCurrencyName(c, guildID)
 	if customName != "ゴールド" {
 		t.Errorf("expected custom currency name to be ゴールド, got %s", customName)
+	}
+}
+
+func TestDeductPointTx_AtomicAndConcurrent(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "currency_concurrent.db")
+	gdb, err := gorm.Open(sqlite.Open(dbPath+"?_journal_mode=WAL&_busy_timeout=5000"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed to open sqlite DB: %v", err)
+	}
+
+	for _, model := range []any{&models.User{}, &models.Guild{}, &models.Currency{}, &models.CurrencySeason{}, &models.CurrencySeasonUser{}} {
+		if err := createSQLiteTable(gdb, model); err != nil {
+			t.Fatalf("failed to create table for %T: %v", model, err)
+		}
+	}
+
+	userID := snowflake.ID(12345)
+	guildID := snowflake.ID(67890)
+	_ = gdb.Create(&models.User{ID: userID})
+	_ = gdb.Create(&models.Guild{ID: guildID})
+	_ = gdb.Create(&models.Currency{UserID: userID, GuildID: guildID, Points: 500})
+
+	// Deducting more than balance returns ErrInsufficientPoints and leaves balance untouched
+	err = gdb.Transaction(func(tx *gorm.DB) error {
+		return DeductPointTx(tx, userID, guildID, 501)
+	})
+	if !errors.Is(err, ErrInsufficientPoints) {
+		t.Fatalf("expected ErrInsufficientPoints, got %v", err)
+	}
+
+	var cur models.Currency
+	if err := gdb.Where("user_id = ? AND guild_id = ?", userID, guildID).First(&cur).Error; err != nil {
+		t.Fatalf("failed to query currency: %v", err)
+	}
+	if cur.Points != 500 {
+		t.Fatalf("expected balance 500 after failed debit, got %d", cur.Points)
+	}
+
+	// Concurrent debits of 300 from a 500 balance: at most 1 succeeds, balance never negative
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	succeeded := 0
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			txErr := gdb.Transaction(func(tx *gorm.DB) error {
+				return DeductPointTx(tx, userID, guildID, 300)
+			})
+			if txErr == nil {
+				mu.Lock()
+				succeeded++
+				mu.Unlock()
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if err := gdb.Where("user_id = ? AND guild_id = ?", userID, guildID).First(&cur).Error; err != nil {
+		t.Fatalf("failed to query currency: %v", err)
+	}
+	if succeeded != 1 {
+		t.Errorf("expected exactly 1 debit to succeed, got %d", succeeded)
+	}
+	if cur.Points != 200 {
+		t.Errorf("expected remaining balance 200, got %d", cur.Points)
 	}
 }
 

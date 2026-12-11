@@ -727,6 +727,42 @@ func inGuildRanking(c *components.Components, locale discord.Locale, client *bot
 	return result.String(), nil
 }
 
+var ErrInsufficientPoints = errors.New("insufficient points")
+
+func updateActiveSeasonPointsTx(tx *gorm.DB, userID snowflake.ID, guildID snowflake.ID, delta int64) error {
+	if delta == 0 {
+		return nil
+	}
+	var activeSeason models.CurrencySeason
+	err := tx.Where("guild_id = ? AND is_active = ?", guildID, true).First(&activeSeason).Error
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		slog.Error("failed to find active season", "error", err, "guild_id", guildID)
+		return errors.NewError(err)
+	}
+	if err == nil {
+		result := tx.Model(&models.CurrencySeasonUser{}).
+			Where("season_id = ? AND user_id = ?", activeSeason.ID, userID).
+			Update("points_earned", gorm.Expr("points_earned + ?", delta))
+		if result.Error != nil {
+			slog.Error("failed to update season user points", "error", result.Error)
+			return errors.NewError(result.Error)
+		}
+		if result.RowsAffected == 0 {
+			seasonUser := models.CurrencySeasonUser{
+				SeasonID:     activeSeason.ID,
+				UserID:       userID,
+				GuildID:      guildID,
+				PointsEarned: delta,
+			}
+			if err := tx.Create(&seasonUser).Error; err != nil {
+				slog.Error("failed to create season user points", "error", err)
+				return errors.NewError(err)
+			}
+		}
+	}
+	return nil
+}
+
 func AddCurrencyTx(tx *gorm.DB, userID snowflake.ID, guildID snowflake.ID, point int64) error {
 	user, err := database.GetOrCreateUser(tx, userID)
 	if err != nil {
@@ -754,42 +790,47 @@ func AddCurrencyTx(tx *gorm.DB, userID snowflake.ID, guildID snowflake.ID, point
 		}
 	}
 
-	if point != 0 {
-		var activeSeason models.CurrencySeason
-		err := tx.Where("guild_id = ? AND is_active = ?", guildID, true).First(&activeSeason).Error
-		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
-			slog.Error("failed to find active season", "error", err, "guild_id", guildID)
-			return errors.NewError(err)
-		}
-		if err == nil {
-			result := tx.Model(&models.CurrencySeasonUser{}).
-				Where("season_id = ? AND user_id = ?", activeSeason.ID, user.ID).
-				Update("points_earned", gorm.Expr("points_earned + ?", point))
-			if result.Error != nil {
-				slog.Error("failed to update season user points", "error", result.Error)
-				return errors.NewError(result.Error)
-			}
-			if result.RowsAffected == 0 {
-				seasonUser := models.CurrencySeasonUser{
-					SeasonID:     activeSeason.ID,
-					UserID:       user.ID,
-					GuildID:      guildID,
-					PointsEarned: point,
-				}
-				if err := tx.Create(&seasonUser).Error; err != nil {
-					slog.Error("failed to create season user points", "error", err)
-					return errors.NewError(err)
-				}
-			}
-		}
-	}
-
-	return nil
+	return updateActiveSeasonPointsTx(tx, user.ID, guildID, point)
 }
 
 // AddPointTx is an alias for AddCurrencyTx for backward compatibility
 func AddPointTx(tx *gorm.DB, userID snowflake.ID, guildID snowflake.ID, point int64) error {
 	return AddCurrencyTx(tx, userID, guildID, point)
+}
+
+// DeductCurrencyTx atomically deducts amount from a user's balance within tx if points >= amount.
+// Returns ErrInsufficientPoints if the user does not have enough points.
+func DeductCurrencyTx(tx *gorm.DB, userID snowflake.ID, guildID snowflake.ID, amount int64) error {
+	if amount < 0 {
+		return errors.NewError(fmt.Errorf("cannot deduct negative amount: %d", amount))
+	}
+	if amount == 0 {
+		return nil
+	}
+
+	user, err := database.GetOrCreateUser(tx, userID)
+	if err != nil {
+		slog.Error("failed to find or create user", "error", err, "user_id", userID)
+		return errors.NewError(err)
+	}
+
+	result := tx.Model(&models.Currency{}).
+		Where("user_id = ? AND guild_id = ? AND points >= ?", user.ID, guildID, amount).
+		Update("points", gorm.Expr("points - ?", amount))
+	if result.Error != nil {
+		slog.Error("failed to deduct user point", "error", result.Error, "user_id", userID, "guild_id", guildID)
+		return errors.NewError(result.Error)
+	}
+	if result.RowsAffected == 0 {
+		return ErrInsufficientPoints
+	}
+
+	return updateActiveSeasonPointsTx(tx, user.ID, guildID, -amount)
+}
+
+// DeductPointTx is an alias for DeductCurrencyTx for backward compatibility
+func DeductPointTx(tx *gorm.DB, userID snowflake.ID, guildID snowflake.ID, amount int64) error {
+	return DeductCurrencyTx(tx, userID, guildID, amount)
 }
 
 func AddCurrency(c *components.Components, userID snowflake.ID, guildID snowflake.ID, point int64) error {

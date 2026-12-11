@@ -14,6 +14,7 @@ import (
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/sabafly/gobot/bot/commands/currency"
 	"github.com/sabafly/gobot/bot/components"
@@ -349,6 +350,13 @@ func ChinchiroMessage(c *components.Components, session *models.ChinchiroSession
 	return layoutCtx.Translate(i18n.TranslateLayout(locale, layoutKey))
 }
 
+var (
+	errChinchiroNotInLobby    = errors.New("chinchiro session not in lobby")
+	errChinchiroAlreadyJoined = errors.New("chinchiro already joined")
+	errChinchiroNotHost       = errors.New("chinchiro not host")
+	errChinchiroNotEnoughKids = errors.New("chinchiro not enough players")
+)
+
 func ChinchiroJoinHandler(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
 	args := strings.Split(event.Data.CustomID(), ":")
 	if len(args) < 3 {
@@ -359,30 +367,57 @@ func ChinchiroJoinHandler(c *components.Components, event *events.ComponentInter
 		return errors.NewError(err)
 	}
 
-	var session models.ChinchiroSession
-	if err := c.GormDB().Preload("Players").Where("id = ?", sessionID).First(&session).Error; err != nil {
-		if err == gorm.ErrRecordNotFound {
+	var sessionBet int64
+	txErr := c.GormDB().Transaction(func(tx *gorm.DB) error {
+		var session models.ChinchiroSession
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Preload("Players").
+			Where("id = ?", sessionID).
+			First(&session).Error; err != nil {
+			return err
+		}
+		sessionBet = session.Bet
+
+		if session.State != models.ChinchiroStateLobby {
+			return errChinchiroNotInLobby
+		}
+
+		// Check if already joined
+		for _, p := range session.Players {
+			if p.UserID == event.User().ID {
+				return errChinchiroAlreadyJoined
+			}
+		}
+
+		// Atomically deduct points before joining player
+		if err := currency.DeductPointTx(tx, event.User().ID, *event.GuildID(), session.Bet); err != nil {
+			return err
+		}
+
+		player := &models.ChinchiroPlayer{
+			SessionID: session.ID,
+			UserID:    event.User().ID,
+			IsHost:    false,
+		}
+		return tx.Create(player).Error
+	})
+	if txErr != nil {
+		if errors.Is(txErr, gorm.ErrRecordNotFound) {
 			return respondSessionNotFound(event)
 		}
-		return errors.NewError(err)
-	}
-
-	if session.State != models.ChinchiroStateLobby {
-		builder := discordutil.NewMessageBuilder().
-			SetIsComponentsV2(true).
-			SetComponents(
-				discord.NewContainer(
-					discord.NewTextDisplay("⚠️ すでにゲームが開始されているか、終了しています。"),
-				).WithAccentColor(0xE74C3C),
-			).
-			AddFlags(discord.MessageFlagEphemeral)
-		_ = discordutil.RespondMessage(event, builder)
-		return nil
-	}
-
-	// Check if already joined
-	for _, p := range session.Players {
-		if p.UserID == event.User().ID {
+		if errors.Is(txErr, errChinchiroNotInLobby) {
+			builder := discordutil.NewMessageBuilder().
+				SetIsComponentsV2(true).
+				SetComponents(
+					discord.NewContainer(
+						discord.NewTextDisplay("⚠️ すでにゲームが開始されているか、終了しています。"),
+					).WithAccentColor(0xE74C3C),
+				).
+				AddFlags(discord.MessageFlagEphemeral)
+			_ = discordutil.RespondMessage(event, builder)
+			return nil
+		}
+		if errors.Is(txErr, errChinchiroAlreadyJoined) {
 			builder := discordutil.NewMessageBuilder().
 				SetIsComponentsV2(true).
 				SetComponents(
@@ -394,46 +429,26 @@ func ChinchiroJoinHandler(c *components.Components, event *events.ComponentInter
 			_ = discordutil.RespondMessage(event, builder)
 			return nil
 		}
-	}
-
-	// Check points
-	points, _, err := currency.GetPoint(c, event.User().ID, *event.GuildID())
-	if err != nil {
-		return errors.NewError(err)
-	}
-	cName := currency.GetCurrencyName(c, *event.GuildID())
-	if points < session.Bet {
-		builder := discordutil.NewMessageBuilder().
-			SetIsComponentsV2(true).
-			SetComponents(
-				discord.NewContainer(
-					discord.NewTextDisplay(fmt.Sprintf("⚠️ **%s不足**: 参加するには %d %s 必要です。（現在: %d %s）", cName, session.Bet, cName, points, cName)),
-				).WithAccentColor(0xE74C3C),
-			).
-			AddFlags(discord.MessageFlagEphemeral)
-		_ = discordutil.RespondMessage(event, builder)
-		return nil
-	}
-
-	// Join player and deduct points
-	txErr := c.GormDB().Transaction(func(tx *gorm.DB) error {
-		player := &models.ChinchiroPlayer{
-			SessionID: session.ID,
-			UserID:    event.User().ID,
-			IsHost:    false,
+		if errors.Is(txErr, currency.ErrInsufficientPoints) {
+			points, _, _ := currency.GetPoint(c, event.User().ID, *event.GuildID())
+			cName := currency.GetCurrencyName(c, *event.GuildID())
+			builder := discordutil.NewMessageBuilder().
+				SetIsComponentsV2(true).
+				SetComponents(
+					discord.NewContainer(
+						discord.NewTextDisplay(fmt.Sprintf("⚠️ **%s不足**: 参加するには %d %s 必要です。（現在: %d %s）", cName, sessionBet, cName, points, cName)),
+					).WithAccentColor(0xE74C3C),
+				).
+				AddFlags(discord.MessageFlagEphemeral)
+			_ = discordutil.RespondMessage(event, builder)
+			return nil
 		}
-		if err := tx.Create(player).Error; err != nil {
-			return err
-		}
-		return currency.AddPointTx(tx, event.User().ID, *event.GuildID(), -session.Bet)
-	})
-	if txErr != nil {
 		return errors.NewError(txErr)
 	}
 
 	// Fetch updated session
 	var dbSession models.ChinchiroSession
-	if err := c.GormDB().Preload("Players").Where("id = ?", session.ID).First(&dbSession).Error; err != nil {
+	if err := c.GormDB().Preload("Players").Where("id = ?", sessionID).First(&dbSession).Error; err != nil {
 		return errors.NewError(err)
 	}
 
@@ -456,78 +471,106 @@ func ChinchiroStartHandler(c *components.Components, event *events.ComponentInte
 		return errors.NewError(err)
 	}
 
-	var session models.ChinchiroSession
-	if err := c.GormDB().Preload("Players").Where("id = ?", sessionID).First(&session).Error; err != nil {
-		if err == gorm.ErrRecordNotFound {
-			return respondSessionNotFound(event)
-		}
-		return errors.NewError(err)
-	}
-
-	if session.HostUserID != event.User().ID {
-		builder := discordutil.NewMessageBuilder().
-			SetIsComponentsV2(true).
-			SetComponents(
-				discord.NewContainer(
-					discord.NewTextDisplay("⚠️ 主催者（親）のみがゲームを開始できます。"),
-				).WithAccentColor(0xE74C3C),
-			).
-			AddFlags(discord.MessageFlagEphemeral)
-		_ = discordutil.RespondMessage(event, builder)
-		return nil
-	}
-
-	if len(session.Players) < 2 {
-		builder := discordutil.NewMessageBuilder().
-			SetIsComponentsV2(true).
-			SetComponents(
-				discord.NewContainer(
-					discord.NewTextDisplay("⚠️ ゲームを開始するには、主催者以外に最低1名以上の参加者が必要です。"),
-				).WithAccentColor(0xE74C3C),
-			).
-			AddFlags(discord.MessageFlagEphemeral)
-		_ = discordutil.RespondMessage(event, builder)
-		return nil
-	}
-
-	// Verify Host has enough points to cover max liability: bet * 5 * num_kids
-	numKids := int64(len(session.Players) - 1)
-	maxLiability := session.Bet * 5 * numKids
-
-	points, _, err := currency.GetPoint(c, session.HostUserID, *event.GuildID())
-	if err != nil {
-		return errors.NewError(err)
-	}
-
-	cName := currency.GetCurrencyName(c, *event.GuildID())
-	if points < maxLiability {
-		builder := discordutil.NewMessageBuilder().
-			SetIsComponentsV2(true).
-			SetComponents(
-				discord.NewContainer(
-					discord.NewTextDisplay(fmt.Sprintf("⚠️ **主催者%s不足**: 最大支払額（%d %s）の保証金が必要です。親の%s残高を確認してください。（現在: %d %s）", cName, maxLiability, cName, cName, points, cName)),
-				).WithAccentColor(0xE74C3C),
-			).
-			AddFlags(discord.MessageFlagEphemeral)
-		_ = discordutil.RespondMessage(event, builder)
-		return nil
-	}
-
-	// Start game: deduct Host's max liability and transition state
+	var maxLiability int64
+	var hostUserID snowflake.ID
 	txErr := c.GormDB().Transaction(func(tx *gorm.DB) error {
-		session.State = models.ChinchiroStateHostRolling
-		if err := tx.Save(&session).Error; err != nil {
+		var session models.ChinchiroSession
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Preload("Players").
+			Where("id = ?", sessionID).
+			First(&session).Error; err != nil {
 			return err
 		}
-		return currency.AddPointTx(tx, session.HostUserID, *event.GuildID(), -maxLiability)
+
+		if session.HostUserID != event.User().ID {
+			return errChinchiroNotHost
+		}
+
+		if session.State != models.ChinchiroStateLobby {
+			return errChinchiroNotInLobby
+		}
+
+		if len(session.Players) < 2 {
+			return errChinchiroNotEnoughKids
+		}
+
+		// Verify Host has enough points to cover max liability: bet * 5 * num_kids
+		numKids := int64(len(session.Players) - 1)
+		maxLiability = session.Bet * 5 * numKids
+		hostUserID = session.HostUserID
+
+		res := tx.Model(&models.ChinchiroSession{}).
+			Where("id = ? AND state = ?", sessionID, models.ChinchiroStateLobby).
+			Update("state", models.ChinchiroStateHostRolling)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return errChinchiroNotInLobby
+		}
+
+		return currency.DeductPointTx(tx, session.HostUserID, *event.GuildID(), maxLiability)
 	})
 	if txErr != nil {
+		if errors.Is(txErr, gorm.ErrRecordNotFound) {
+			return respondSessionNotFound(event)
+		}
+		if errors.Is(txErr, errChinchiroNotHost) {
+			builder := discordutil.NewMessageBuilder().
+				SetIsComponentsV2(true).
+				SetComponents(
+					discord.NewContainer(
+						discord.NewTextDisplay("⚠️ 主催者（親）のみがゲームを開始できます。"),
+					).WithAccentColor(0xE74C3C),
+				).
+				AddFlags(discord.MessageFlagEphemeral)
+			_ = discordutil.RespondMessage(event, builder)
+			return nil
+		}
+		if errors.Is(txErr, errChinchiroNotInLobby) {
+			builder := discordutil.NewMessageBuilder().
+				SetIsComponentsV2(true).
+				SetComponents(
+					discord.NewContainer(
+						discord.NewTextDisplay("⚠️ すでにゲームが開始されているか、終了しています。"),
+					).WithAccentColor(0xE74C3C),
+				).
+				AddFlags(discord.MessageFlagEphemeral)
+			_ = discordutil.RespondMessage(event, builder)
+			return nil
+		}
+		if errors.Is(txErr, errChinchiroNotEnoughKids) {
+			builder := discordutil.NewMessageBuilder().
+				SetIsComponentsV2(true).
+				SetComponents(
+					discord.NewContainer(
+						discord.NewTextDisplay("⚠️ ゲームを開始するには、主催者以外に最低1名以上の参加者が必要です。"),
+					).WithAccentColor(0xE74C3C),
+				).
+				AddFlags(discord.MessageFlagEphemeral)
+			_ = discordutil.RespondMessage(event, builder)
+			return nil
+		}
+		if errors.Is(txErr, currency.ErrInsufficientPoints) {
+			points, _, _ := currency.GetPoint(c, hostUserID, *event.GuildID())
+			cName := currency.GetCurrencyName(c, *event.GuildID())
+			builder := discordutil.NewMessageBuilder().
+				SetIsComponentsV2(true).
+				SetComponents(
+					discord.NewContainer(
+						discord.NewTextDisplay(fmt.Sprintf("⚠️ **主催者%s不足**: 最大支払額（%d %s）の保証金が必要です。親の%s残高を確認してください。（現在: %d %s）", cName, maxLiability, cName, cName, points, cName)),
+					).WithAccentColor(0xE74C3C),
+				).
+				AddFlags(discord.MessageFlagEphemeral)
+			_ = discordutil.RespondMessage(event, builder)
+			return nil
+		}
 		return errors.NewError(txErr)
 	}
 
 	// Fetch updated session
 	var dbSession models.ChinchiroSession
-	if err := c.GormDB().Preload("Players").Where("id = ?", session.ID).First(&dbSession).Error; err != nil {
+	if err := c.GormDB().Preload("Players").Where("id = ?", sessionID).First(&dbSession).Error; err != nil {
 		return errors.NewError(err)
 	}
 
@@ -550,52 +593,72 @@ func ChinchiroCancelHandler(c *components.Components, event *events.ComponentInt
 		return errors.NewError(err)
 	}
 
-	var session models.ChinchiroSession
-	if err := c.GormDB().Preload("Players").Where("id = ?", sessionID).First(&session).Error; err != nil {
-		if err == gorm.ErrRecordNotFound {
-			return respondSessionNotFound(event)
-		}
-		return errors.NewError(err)
-	}
-
-	if session.HostUserID != event.User().ID {
-		builder := discordutil.NewMessageBuilder().
-			SetIsComponentsV2(true).
-			SetComponents(
-				discord.NewContainer(
-					discord.NewTextDisplay("⚠️ 主催者のみがロビーをキャンセルできます。"),
-				).WithAccentColor(0xE74C3C),
-			).
-			AddFlags(discord.MessageFlagEphemeral)
-		_ = discordutil.RespondMessage(event, builder)
-		return nil
-	}
-
-	if session.State != models.ChinchiroStateLobby {
-		builder := discordutil.NewMessageBuilder().
-			SetIsComponentsV2(true).
-			SetComponents(
-				discord.NewContainer(
-					discord.NewTextDisplay("⚠️ すでにゲームが開始されているためキャンセルできません。"),
-				).WithAccentColor(0xE74C3C),
-			).
-			AddFlags(discord.MessageFlagEphemeral)
-		_ = discordutil.RespondMessage(event, builder)
-		return nil
-	}
-
-	// Refund kids, delete session
+	// Lock session, verify state, delete atomically, then refund joined kids
 	txErr := c.GormDB().Transaction(func(tx *gorm.DB) error {
-		for _, p := range session.Players {
+		var session models.ChinchiroSession
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Preload("Players").
+			Where("id = ?", sessionID).
+			First(&session).Error; err != nil {
+			return err
+		}
+
+		if session.HostUserID != event.User().ID {
+			return errChinchiroNotHost
+		}
+
+		if session.State != models.ChinchiroStateLobby {
+			return errChinchiroNotInLobby
+		}
+
+		players := session.Players
+
+		res := tx.Where("id = ? AND state = ?", sessionID, models.ChinchiroStateLobby).
+			Delete(&models.ChinchiroSession{})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return gorm.ErrRecordNotFound
+		}
+
+		for _, p := range players {
 			if !p.IsHost {
 				if err := currency.AddPointTx(tx, p.UserID, *event.GuildID(), session.Bet); err != nil {
 					return err
 				}
 			}
 		}
-		return tx.Delete(&session).Error
+		return nil
 	})
 	if txErr != nil {
+		if errors.Is(txErr, gorm.ErrRecordNotFound) {
+			return respondSessionNotFound(event)
+		}
+		if errors.Is(txErr, errChinchiroNotHost) {
+			builder := discordutil.NewMessageBuilder().
+				SetIsComponentsV2(true).
+				SetComponents(
+					discord.NewContainer(
+						discord.NewTextDisplay("⚠️ 主催者のみがロビーをキャンセルできます。"),
+					).WithAccentColor(0xE74C3C),
+				).
+				AddFlags(discord.MessageFlagEphemeral)
+			_ = discordutil.RespondMessage(event, builder)
+			return nil
+		}
+		if errors.Is(txErr, errChinchiroNotInLobby) {
+			builder := discordutil.NewMessageBuilder().
+				SetIsComponentsV2(true).
+				SetComponents(
+					discord.NewContainer(
+						discord.NewTextDisplay("⚠️ すでにゲームが開始されているためキャンセルできません。"),
+					).WithAccentColor(0xE74C3C),
+				).
+				AddFlags(discord.MessageFlagEphemeral)
+			_ = discordutil.RespondMessage(event, builder)
+			return nil
+		}
 		return errors.NewError(txErr)
 	}
 
