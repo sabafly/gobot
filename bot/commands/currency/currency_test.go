@@ -870,3 +870,347 @@ func BenchmarkInGuildRanking(b *testing.B) {
 		b.ReportMetric(float64(restCalls.Load())/float64(b.N), "rest-calls/op")
 	})
 }
+
+func setupGiveCurrencyTestDB(t *testing.T) (*components.Components, *gorm.DB) {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "give_currency.db")
+	gdb, err := gorm.Open(sqlite.Open(dbPath+"?_journal_mode=WAL&_busy_timeout=5000&_txlock=immediate"), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("failed to open sqlite DB: %v", err)
+	}
+	for _, model := range []any{&models.User{}, &models.Guild{}, &models.Currency{}, &models.CurrencySeason{}, &models.CurrencySeasonUser{}} {
+		if err := createSQLiteTable(gdb, model); err != nil {
+			t.Fatalf("failed to create table for %T: %v", model, err)
+		}
+	}
+	comp := components.New(context.Background(), components.Config{}, &database.DB{DB: gdb})
+	return comp, gdb
+}
+
+func TestGiveCurrency_Validation(t *testing.T) {
+	comp, gdb := setupGiveCurrencyTestDB(t)
+
+	guildID := snowflake.ID(9001)
+	senderID := snowflake.ID(1001)
+	targetID := snowflake.ID(1002)
+	emptySenderID := snowflake.ID(1003)
+
+	if err := gdb.Create(&models.Guild{ID: guildID}).Error; err != nil {
+		t.Fatalf("failed to seed guild: %v", err)
+	}
+	if err := gdb.Create(&models.User{ID: senderID}).Error; err != nil {
+		t.Fatalf("failed to seed sender: %v", err)
+	}
+	if err := gdb.Create(&models.User{ID: targetID}).Error; err != nil {
+		t.Fatalf("failed to seed target: %v", err)
+	}
+	if err := gdb.Create(&models.Currency{UserID: senderID, GuildID: guildID, Points: 50}).Error; err != nil {
+		t.Fatalf("failed to seed sender currency: %v", err)
+	}
+	if err := gdb.Create(&models.Currency{UserID: targetID, GuildID: guildID, Points: 10}).Error; err != nil {
+		t.Fatalf("failed to seed target currency: %v", err)
+	}
+
+	if err := GiveCurrency(comp, senderID, targetID, guildID, 0); err == nil {
+		t.Fatal("expected error for zero transfer amount, got nil")
+	}
+	if err := GiveCurrency(comp, senderID, targetID, guildID, -10); err == nil {
+		t.Fatal("expected error for negative transfer amount, got nil")
+	}
+	if err := GivePoint(comp, senderID, targetID, guildID, -1); err == nil {
+		t.Fatal("expected error for negative transfer amount via GivePoint, got nil")
+	}
+	if err := GiveCurrency(comp, senderID, senderID, guildID, 10); err == nil {
+		t.Fatal("expected error for self-transfer, got nil")
+	}
+	if err := GiveCurrency(comp, senderID, targetID, guildID, 51); err == nil {
+		t.Fatal("expected error for insufficient points, got nil")
+	} else if !strings.Contains(err.Error(), "not enough points to give") {
+		t.Errorf("expected insufficient points error message, got %q", err.Error())
+	}
+	if err := GiveCurrency(comp, emptySenderID, targetID, guildID, 1); err == nil {
+		t.Fatal("expected error when sender has no currency row, got nil")
+	} else if !strings.Contains(err.Error(), "not enough points to give") {
+		t.Errorf("expected insufficient points error message, got %q", err.Error())
+	}
+
+	var senderCur, targetCur models.Currency
+	if err := gdb.Where("user_id = ? AND guild_id = ?", senderID, guildID).First(&senderCur).Error; err != nil {
+		t.Fatalf("failed to query sender currency: %v", err)
+	}
+	if err := gdb.Where("user_id = ? AND guild_id = ?", targetID, guildID).First(&targetCur).Error; err != nil {
+		t.Fatalf("failed to query target currency: %v", err)
+	}
+	if senderCur.Points != 50 || targetCur.Points != 10 {
+		t.Fatalf("expected balances unchanged (50, 10), got (%d, %d)", senderCur.Points, targetCur.Points)
+	}
+}
+
+func TestGiveCurrency_SuccessAndNoSeasonPoints(t *testing.T) {
+	comp, gdb := setupGiveCurrencyTestDB(t)
+
+	guildID := snowflake.ID(9002)
+	senderID := snowflake.ID(2001)
+	targetID := snowflake.ID(2002)
+
+	_ = gdb.Create(&models.Guild{ID: guildID})
+	_ = gdb.Create(&models.User{ID: senderID})
+	_ = gdb.Create(&models.Currency{UserID: senderID, GuildID: guildID, Points: 100})
+
+	activeSeason := models.CurrencySeason{
+		ID:        uuid.New(),
+		GuildID:   guildID,
+		Name:      "Active Season",
+		StartTime: time.Now().Add(-1 * time.Hour),
+		EndTime:   time.Now().Add(1 * time.Hour),
+		IsActive:  true,
+		Criteria:  "earned",
+	}
+	if err := gdb.Create(&activeSeason).Error; err != nil {
+		t.Fatalf("failed to create active season: %v", err)
+	}
+
+	// First transfer creates recipient Currency row
+	if err := GiveCurrency(comp, senderID, targetID, guildID, 40); err != nil {
+		t.Fatalf("first GiveCurrency failed: %v", err)
+	}
+	// Second transfer updates existing recipient Currency row
+	if err := GiveCurrency(comp, senderID, targetID, guildID, 25); err != nil {
+		t.Fatalf("second GiveCurrency failed: %v", err)
+	}
+
+	var senderCur, targetCur models.Currency
+	if err := gdb.Where("user_id = ? AND guild_id = ?", senderID, guildID).First(&senderCur).Error; err != nil {
+		t.Fatalf("failed to query sender currency: %v", err)
+	}
+	if err := gdb.Where("user_id = ? AND guild_id = ?", targetID, guildID).First(&targetCur).Error; err != nil {
+		t.Fatalf("failed to query target currency: %v", err)
+	}
+	if senderCur.Points != 35 {
+		t.Errorf("expected sender balance 35, got %d", senderCur.Points)
+	}
+	if targetCur.Points != 65 {
+		t.Errorf("expected target balance 65, got %d", targetCur.Points)
+	}
+
+	var seasonUsers []models.CurrencySeasonUser
+	if err := gdb.Where("season_id = ?", activeSeason.ID).Find(&seasonUsers).Error; err != nil {
+		t.Fatalf("failed to query season users: %v", err)
+	}
+	if len(seasonUsers) != 0 {
+		t.Errorf("expected peer transfers not to modify season points, got %+v", seasonUsers)
+	}
+}
+
+func TestGiveCurrency_AtomicRollbackOnCreditFailure(t *testing.T) {
+	t.Run("NewRecipientInsertFails", func(t *testing.T) {
+		comp, gdb := setupGiveCurrencyTestDB(t)
+
+		guildID := snowflake.ID(9003)
+		senderID := snowflake.ID(3001)
+		targetID := snowflake.ID(3002)
+
+		_ = gdb.Create(&models.Guild{ID: guildID})
+		_ = gdb.Create(&models.User{ID: senderID})
+		_ = gdb.Create(&models.User{ID: targetID})
+		_ = gdb.Create(&models.Currency{UserID: senderID, GuildID: guildID, Points: 100})
+
+		triggerSQL := fmt.Sprintf(`
+			CREATE TRIGGER fail_recipient_insert
+			BEFORE INSERT ON currencies
+			WHEN NEW.user_id = %d
+			BEGIN
+				SELECT RAISE(ABORT, 'simulated recipient insert failure');
+			END;
+		`, targetID)
+		if err := gdb.Exec(triggerSQL).Error; err != nil {
+			t.Fatalf("failed to create trigger: %v", err)
+		}
+
+		if err := GiveCurrency(comp, senderID, targetID, guildID, 40); err == nil {
+			t.Fatal("expected error when recipient insert fails, got nil")
+		}
+
+		var senderCur models.Currency
+		if err := gdb.Where("user_id = ? AND guild_id = ?", senderID, guildID).First(&senderCur).Error; err != nil {
+			t.Fatalf("failed to query sender currency: %v", err)
+		}
+		if senderCur.Points != 100 {
+			t.Errorf("expected sender balance to roll back to 100, got %d", senderCur.Points)
+		}
+
+		var targetCount int64
+		if err := gdb.Model(&models.Currency{}).Where("user_id = ? AND guild_id = ?", targetID, guildID).Count(&targetCount).Error; err != nil {
+			t.Fatalf("failed to count target currency: %v", err)
+		}
+		if targetCount != 0 {
+			t.Errorf("expected no target currency row after rollback, got %d", targetCount)
+		}
+	})
+
+	t.Run("ExistingRecipientUpdateFails", func(t *testing.T) {
+		comp, gdb := setupGiveCurrencyTestDB(t)
+
+		guildID := snowflake.ID(9004)
+		senderID := snowflake.ID(3003)
+		targetID := snowflake.ID(3004)
+
+		_ = gdb.Create(&models.Guild{ID: guildID})
+		_ = gdb.Create(&models.User{ID: senderID})
+		_ = gdb.Create(&models.User{ID: targetID})
+		_ = gdb.Create(&models.Currency{UserID: senderID, GuildID: guildID, Points: 100})
+		_ = gdb.Create(&models.Currency{UserID: targetID, GuildID: guildID, Points: 20})
+
+		triggerSQL := fmt.Sprintf(`
+			CREATE TRIGGER fail_recipient_update
+			BEFORE UPDATE ON currencies
+			WHEN NEW.user_id = %d
+			BEGIN
+				SELECT RAISE(ABORT, 'simulated recipient update failure');
+			END;
+		`, targetID)
+		if err := gdb.Exec(triggerSQL).Error; err != nil {
+			t.Fatalf("failed to create trigger: %v", err)
+		}
+
+		if err := GiveCurrency(comp, senderID, targetID, guildID, 40); err == nil {
+			t.Fatal("expected error when recipient update fails, got nil")
+		}
+
+		var senderCur, targetCur models.Currency
+		if err := gdb.Where("user_id = ? AND guild_id = ?", senderID, guildID).First(&senderCur).Error; err != nil {
+			t.Fatalf("failed to query sender currency: %v", err)
+		}
+		if err := gdb.Where("user_id = ? AND guild_id = ?", targetID, guildID).First(&targetCur).Error; err != nil {
+			t.Fatalf("failed to query target currency: %v", err)
+		}
+		if senderCur.Points != 100 {
+			t.Errorf("expected sender balance to roll back to 100, got %d", senderCur.Points)
+		}
+		if targetCur.Points != 20 {
+			t.Errorf("expected target balance to remain 20, got %d", targetCur.Points)
+		}
+	})
+}
+
+func TestGiveCurrency_ConcurrentDoubleSpend(t *testing.T) {
+	comp, gdb := setupGiveCurrencyTestDB(t)
+
+	guildID := snowflake.ID(9005)
+	senderID := snowflake.ID(4000)
+	recipientIDs := make([]snowflake.ID, 10)
+	for i := range recipientIDs {
+		recipientIDs[i] = snowflake.ID(4001 + i)
+	}
+
+	_ = gdb.Create(&models.Guild{ID: guildID})
+	_ = gdb.Create(&models.User{ID: senderID})
+	_ = gdb.Create(&models.Currency{UserID: senderID, GuildID: guildID, Points: 100})
+	for _, rid := range recipientIDs {
+		_ = gdb.Create(&models.User{ID: rid})
+		_ = gdb.Create(&models.Currency{UserID: rid, GuildID: guildID, Points: 0})
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var successes atomic.Int64
+	for _, rid := range recipientIDs {
+		wg.Add(1)
+		go func(target snowflake.ID) {
+			defer wg.Done()
+			<-start
+			if err := GiveCurrency(comp, senderID, target, guildID, 100); err == nil {
+				successes.Add(1)
+			}
+		}(rid)
+	}
+	close(start)
+	wg.Wait()
+
+	if got := successes.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 transfer to succeed, got %d", got)
+	}
+
+	var senderCur models.Currency
+	if err := gdb.Where("user_id = ? AND guild_id = ?", senderID, guildID).First(&senderCur).Error; err != nil {
+		t.Fatalf("failed to query sender currency: %v", err)
+	}
+	if senderCur.Points != 0 {
+		t.Errorf("expected sender balance 0, got %d", senderCur.Points)
+	}
+
+	var recipientSum int64
+	for _, rid := range recipientIDs {
+		var cur models.Currency
+		if err := gdb.Where("user_id = ? AND guild_id = ?", rid, guildID).First(&cur).Error; err != nil {
+			t.Fatalf("failed to query recipient %d currency: %v", rid, err)
+		}
+		recipientSum += cur.Points
+	}
+	if recipientSum != 100 {
+		t.Errorf("expected sum of recipient balances to be 100, got %d", recipientSum)
+	}
+
+	var totalGuildPoints int64
+	if err := gdb.Model(&models.Currency{}).Where("guild_id = ?", guildID).Select("COALESCE(SUM(points), 0)").Scan(&totalGuildPoints).Error; err != nil {
+		t.Fatalf("failed to sum guild currency: %v", err)
+	}
+	if totalGuildPoints != 100 {
+		t.Errorf("expected total guild currency to remain 100, got %d", totalGuildPoints)
+	}
+}
+
+func TestGiveCurrency_ConcurrentFirstTimeRecipient(t *testing.T) {
+	comp, gdb := setupGiveCurrencyTestDB(t)
+
+	guildID := snowflake.ID(9006)
+	targetID := snowflake.ID(5000)
+	senderIDs := make([]snowflake.ID, 5)
+	for i := range senderIDs {
+		senderIDs[i] = snowflake.ID(5001 + i)
+	}
+
+	_ = gdb.Create(&models.Guild{ID: guildID})
+	_ = gdb.Create(&models.User{ID: targetID})
+	for _, sid := range senderIDs {
+		_ = gdb.Create(&models.User{ID: sid})
+		_ = gdb.Create(&models.Currency{UserID: sid, GuildID: guildID, Points: 100})
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var successes atomic.Int64
+	errs := make(chan error, len(senderIDs))
+	for _, sid := range senderIDs {
+		wg.Add(1)
+		go func(sender snowflake.ID) {
+			defer wg.Done()
+			<-start
+			if err := GiveCurrency(comp, sender, targetID, guildID, 40); err != nil {
+				errs <- err
+				return
+			}
+			successes.Add(1)
+		}(sid)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		t.Errorf("unexpected error during concurrent first-time recipient credit: %v", err)
+	}
+	if got := successes.Load(); got != int64(len(senderIDs)) {
+		t.Fatalf("expected %d successful transfers, got %d", len(senderIDs), got)
+	}
+
+	var targetCur models.Currency
+	if err := gdb.Where("user_id = ? AND guild_id = ?", targetID, guildID).First(&targetCur).Error; err != nil {
+		t.Fatalf("failed to query target currency: %v", err)
+	}
+	if targetCur.Points != 200 {
+		t.Errorf("expected target balance 200, got %d", targetCur.Points)
+	}
+}
