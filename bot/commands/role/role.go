@@ -316,77 +316,89 @@ func buildCommand() *generic.Command {
 			"/role/panel/edit:panel":   generic.PAutocompleteHandler{Permission: []generic.Permission{generic.PermissionString("role.panel.edit")}, DiscordPerm: discord.PermissionManageRoles, AutocompleteHandler: panelAutocomplete},
 			"/role/panel/delete:panel": generic.PAutocompleteHandler{Permission: []generic.Permission{generic.PermissionString("role.panel.delete")}, DiscordPerm: discord.PermissionManageRoles, AutocompleteHandler: panelAutocomplete},
 		},
-		ModalHandlers: map[string]generic.ModalHandler{
-			"role:panel_create_modal": func(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
-				g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
-				if err != nil {
-					return errors.NewError(err)
-				}
-				rolePanel := models.RolePanel{ID: uuid.New(), Name: event.Data.Text("name"), Description: event.Data.Text("description"), GuildID: g.ID}
-				if err := c.GormDB().Create(&rolePanel).Error; err != nil {
-					return errors.NewError(err)
-				}
-				edit := models.RolePanelEdit{ID: uuid.New(), GuildID: g.ID, ParentID: rolePanel.ID, ChannelID: event.Channel().ID()}
-				if err := c.GormDB().Create(&edit).Error; err != nil {
-					return errors.NewError(err)
-				}
-				edit.Parent = rolePanel
-				initialize(&edit, &rolePanel)
-				builder, err := rpEditBaseMessage(c, &rolePanel, &edit, event.Locale())
-				if err != nil {
-					return errors.NewError(err)
-				}
-				builder.SetFlags(discord.MessageFlagEphemeral)
-				if err := event.CreateMessage(builder.BuildCreate()); err != nil {
-					return errors.NewError(err)
-				}
-				return nil
+		ModalHandlers: map[string]generic.PermissionModalHandler{
+			"role:panel_create_modal": generic.PModalHandler{
+				Permission: []generic.Permission{
+					generic.PermissionString("role.panel.create"),
+				},
+				DiscordPerm: discord.PermissionManageRoles,
+				ModalHandler: func(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
+					g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
+					if err != nil {
+						return errors.NewError(err)
+					}
+					rolePanel := models.RolePanel{ID: uuid.New(), Name: event.Data.Text("name"), Description: event.Data.Text("description"), GuildID: g.ID}
+					if err := c.GormDB().Create(&rolePanel).Error; err != nil {
+						return errors.NewError(err)
+					}
+					edit := models.RolePanelEdit{ID: uuid.New(), GuildID: g.ID, ParentID: rolePanel.ID, ChannelID: event.Channel().ID()}
+					if err := c.GormDB().Create(&edit).Error; err != nil {
+						return errors.NewError(err)
+					}
+					edit.Parent = rolePanel
+					initialize(&edit, &rolePanel)
+					builder, err := rpEditBaseMessage(c, &rolePanel, &edit, event.Locale())
+					if err != nil {
+						return errors.NewError(err)
+					}
+					builder.SetFlags(discord.MessageFlagEphemeral)
+					if err := event.CreateMessage(builder.BuildCreate()); err != nil {
+						return errors.NewError(err)
+					}
+					return nil
+				},
 			},
-			"role:panel_edit_modal": func(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
-				args := strings.Split(event.Data.CustomID, ":")
-				action := args[2]
-				editID, err := uuid.Parse(args[3])
-				if err != nil {
-					return errors.NewError(errors.ErrorMessage("errors.timeout", event))
-				}
-				g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
-				if err != nil {
-					return errors.NewError(err)
-				}
-				var edit models.RolePanelEdit
-				if err := c.GormDB().Where("id = ? AND guild_id = ?", editID, g.ID).First(&edit).Error; err != nil {
-					return errors.NewError(errors.ErrorMessage("errors.timeout", event))
-				}
-				var panel models.RolePanel
-				if err := c.GormDB().Where("id = ?", edit.ParentID).First(&panel).Error; err != nil {
-					return errors.NewError(err)
-				}
-				initialize(&edit, &panel)
-				switch action {
-				case "change_name":
-					name := event.Data.Text("name")
-					edit.Modified, edit.Name = true, &name
-				case "change_description":
-					desc := event.Data.Text("description")
-					edit.Modified, edit.Description = true, &desc
-				case "set_display_name":
-					if edit.SelectedRole != nil {
-						idx := slices.IndexFunc(edit.Roles, func(r models.Role) bool { return r.ID == *edit.SelectedRole })
-						if idx != -1 {
-							edit.Roles[idx].Name, edit.Modified = event.Data.Text("display_name"), true
+			"role:panel_edit_modal": generic.PModalHandler{
+				Permission: []generic.Permission{
+					generic.PermissionString("role.panel.edit"),
+				},
+				DiscordPerm: discord.PermissionManageRoles,
+				ModalHandler: func(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
+					args := strings.Split(event.Data.CustomID, ":")
+					action := args[2]
+					editID, err := uuid.Parse(args[3])
+					if err != nil {
+						return errors.NewError(errors.ErrorMessage("errors.timeout", event))
+					}
+					g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
+					if err != nil {
+						return errors.NewError(err)
+					}
+					var edit models.RolePanelEdit
+					if err := c.GormDB().Where("id = ? AND guild_id = ?", editID, g.ID).First(&edit).Error; err != nil {
+						return errors.NewError(errors.ErrorMessage("errors.timeout", event))
+					}
+					var panel models.RolePanel
+					if err := c.GormDB().Where("id = ?", edit.ParentID).First(&panel).Error; err != nil {
+						return errors.NewError(err)
+					}
+					initialize(&edit, &panel)
+					switch action {
+					case "change_name":
+						name := event.Data.Text("name")
+						edit.Modified, edit.Name = true, &name
+					case "change_description":
+						desc := event.Data.Text("description")
+						edit.Modified, edit.Description = true, &desc
+					case "set_display_name":
+						if edit.SelectedRole != nil {
+							idx := slices.IndexFunc(edit.Roles, func(r models.Role) bool { return r.ID == *edit.SelectedRole })
+							if idx != -1 {
+								edit.Roles[idx].Name, edit.Modified = event.Data.Text("display_name"), true
+							}
 						}
 					}
-				}
-				c.GormDB().Save(&edit)
-				builder, err := rpEditBaseMessage(c, &panel, &edit, event.Locale())
-				if err != nil {
-					return errors.NewError(err)
-				}
-				builder.SetFlags(discord.MessageFlagEphemeral)
-				if err := event.UpdateMessage(builder.BuildUpdate()); err != nil {
-					return errors.NewError(err)
-				}
-				return nil
+					c.GormDB().Save(&edit)
+					builder, err := rpEditBaseMessage(c, &panel, &edit, event.Locale())
+					if err != nil {
+						return errors.NewError(err)
+					}
+					builder.SetFlags(discord.MessageFlagEphemeral)
+					if err := event.UpdateMessage(builder.BuildUpdate()); err != nil {
+						return errors.NewError(err)
+					}
+					return nil
+				},
 			},
 		},
 		ComponentHandlers: map[string]generic.PermissionComponentHandler{

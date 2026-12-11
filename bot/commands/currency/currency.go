@@ -581,9 +581,15 @@ func buildCommand() *generic.Command {
 				},
 			},
 		},
-		ModalHandlers: map[string]generic.ModalHandler{
-			"currency:tax_setup_modal": func(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
-				return TaxSetupModalSubmitHandler(c, event)
+		ModalHandlers: map[string]generic.PermissionModalHandler{
+			"currency:tax_setup_modal": generic.PModalHandler{
+				Permission: []generic.Permission{
+					generic.PermissionString("currency.admin"),
+				},
+				DiscordPerm: discord.PermissionAdministrator,
+				ModalHandler: func(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
+					return TaxSetupModalSubmitHandler(c, event)
+				},
 			},
 		},
 		AutocompleteHandlers: map[string]generic.PermissionAutocompleteHandler{

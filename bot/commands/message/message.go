@@ -666,111 +666,123 @@ func buildCommand() *generic.Command {
 			},
 		},
 
-		ModalHandlers: map[string]generic.ModalHandler{
-			"message:pin_create_modal": func(component *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
-				g, err := component.GuildCreateID(component.Ctx(), *event.GuildID())
-				if err != nil {
-					return errors.NewError(err)
-				}
+		ModalHandlers: map[string]generic.PermissionModalHandler{
+			"message:pin_create_modal": generic.PModalHandler{
+				Permission: []generic.Permission{
+					generic.PermissionString("message.pin.create"),
+				},
+				DiscordPerm: discord.PermissionManageMessages,
+				ModalHandler: func(component *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
+					g, err := component.GuildCreateID(component.Ctx(), *event.GuildID())
+					if err != nil {
+						return errors.NewError(err)
+					}
 
-				// もし既にあったら抹消する
-				var oldPin models.MessagePin
-				if err := component.GormDB().Where("channel_id = ?", event.Channel().ID()).First(&oldPin).Error; err == nil {
-					if oldPin.BeforeID != nil {
-						if err := event.Client().Rest.DeleteMessage(event.Channel().ID(), *oldPin.BeforeID); err != nil {
+					// もし既にあったら抹消する
+					var oldPin models.MessagePin
+					if err := component.GormDB().Where("channel_id = ?", event.Channel().ID()).First(&oldPin).Error; err == nil {
+						if oldPin.BeforeID != nil {
+							if err := event.Client().Rest.DeleteMessage(event.Channel().ID(), *oldPin.BeforeID); err != nil {
+								return errors.NewError(err)
+							}
+						}
+						if err := component.GormDB().Delete(&oldPin).Error; err != nil {
 							return errors.NewError(err)
 						}
 					}
-					if err := component.GormDB().Delete(&oldPin).Error; err != nil {
+
+					m := models.MessagePin{
+						ChannelID: event.Channel().ID(),
+						Content:   event.Data.Text("content"),
+						GuildID:   g.ID,
+					}
+					if err := component.GormDB().Create(&m).Error; err != nil {
 						return errors.NewError(err)
 					}
-				}
 
-				m := models.MessagePin{
-					ChannelID: event.Channel().ID(),
-					Content:   event.Data.Text("content"),
-					GuildID:   g.ID,
-				}
-				if err := component.GormDB().Create(&m).Error; err != nil {
-					return errors.NewError(err)
-				}
+					channel, err := event.Client().Rest.GetChannel(m.ChannelID)
+					if err != nil {
+						return errors.NewError(err)
+					}
 
-				channel, err := event.Client().Rest.GetChannel(m.ChannelID)
-				if err != nil {
-					return errors.NewError(err)
-				}
+					webhook, err := discordutil.GetWebhookMessenger(event.Client(), channel)
+					if err != nil {
+						return errors.NewError(err)
+					}
+					message, err := webhook.SendWebhook(
+						discordutil.NewMessageBuilder().
+							SetContent(m.Content).
+							SetEmbeds(m.Embeds...),
+						i18n.TranslateText(component.ResolveGuildLocale(component.Ctx(), event.Client(), g.ID, g.Locale), "components.message.pin.username", nil),
+						component.Config().Message.PinIconImage,
+						"",
+					)
+					if err != nil {
+						return errors.NewError(err)
+					}
 
-				webhook, err := discordutil.GetWebhookMessenger(event.Client(), channel)
-				if err != nil {
-					return errors.NewError(err)
-				}
-				message, err := webhook.SendWebhook(
-					discordutil.NewMessageBuilder().
-						SetContent(m.Content).
-						SetEmbeds(m.Embeds...),
-					i18n.TranslateText(component.ResolveGuildLocale(component.Ctx(), event.Client(), g.ID, g.Locale), "components.message.pin.username", nil),
-					component.Config().Message.PinIconImage,
-					"",
-				)
-				if err != nil {
-					return errors.NewError(err)
-				}
+					m.BeforeID = &message.ID
+					if err := component.GormDB().Save(&m).Error; err != nil {
+						return errors.NewError(err)
+					}
 
-				m.BeforeID = &message.ID
-				if err := component.GormDB().Save(&m).Error; err != nil {
-					return errors.NewError(err)
-				}
-
-				if err := event.CreateMessage(
-					discordutil.NewMessageBuilder().
-						SetContent(i18n.TranslateText(event.Locale(), "components.message.pin.create.message", nil)).
-						SetFlags(discord.MessageFlagEphemeral).
-						BuildCreate(),
-				); err != nil {
-					return errors.NewError(err)
-				}
-				return nil
+					if err := event.CreateMessage(
+						discordutil.NewMessageBuilder().
+							SetContent(i18n.TranslateText(event.Locale(), "components.message.pin.create.message", nil)).
+							SetFlags(discord.MessageFlagEphemeral).
+							BuildCreate(),
+					); err != nil {
+						return errors.NewError(err)
+					}
+					return nil
+				},
 			},
-			"message:remind_create_modal": func(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
-				g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
-				if err != nil {
-					return errors.NewError(err)
-				}
-				args := strings.Split(event.Data.CustomID, ":")
-				tm := time.Unix(builtin.Must(strconv.ParseInt(args[2], 10, 64)), 0)
-				if time.Now().After(tm) {
-					return errors.NewError(errors.ErrorMessage("errors.invalid.time.before", event))
-				}
+			"message:remind_create_modal": generic.PModalHandler{
+				Permission: []generic.Permission{
+					generic.PermissionString("message.remind.set"),
+				},
+				DiscordPerm: discord.PermissionManageMessages,
+				ModalHandler: func(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
+					g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
+					if err != nil {
+						return errors.NewError(err)
+					}
+					args := strings.Split(event.Data.CustomID, ":")
+					tm := time.Unix(builtin.Must(strconv.ParseInt(args[2], 10, 64)), 0)
+					if time.Now().After(tm) {
+						return errors.NewError(errors.ErrorMessage("errors.invalid.time.before", event))
+					}
 
-				remind := models.MessageRemind{
-					GuildID:   g.ID,
-					Time:      tm,
-					Content:   event.Data.Text("content"),
-					ChannelID: event.Channel().ID(),
-					AuthorID:  event.Member().User.ID,
-					Name:      event.Data.Text("name"),
-				}
-				if err := c.GormDB().Create(&remind).Error; err != nil {
-					return errors.NewError(err)
-				}
+					remind := models.MessageRemind{
+						GuildID:   g.ID,
+						Time:      tm,
+						Content:   event.Data.Text("content"),
+						ChannelID: event.Channel().ID(),
+						AuthorID:  event.Member().User.ID,
+						Name:      event.Data.Text("name"),
+					}
+					if err := c.GormDB().Create(&remind).Error; err != nil {
+						return errors.NewError(err)
+					}
 
-				g.RemindCount++
-				if err := c.GormDB().Save(g).Error; err != nil {
-					return errors.NewError(err)
-				}
+					g.RemindCount++
+					if err := c.GormDB().Save(g).Error; err != nil {
+						return errors.NewError(err)
+					}
 
-				if err := event.CreateMessage(
-					discordutil.NewMessageBuilder().
-						SetContent(i18n.TranslateText(event.Locale(), "components.message.remind.add.message",
-							map[string]any{
-								"time": discord.FormattedTimestampMention(tm.Unix(), discord.TimestampStyleLongDateTime),
-							},
-						)).
-						BuildCreate(),
-				); err != nil {
-					return errors.NewError(err)
-				}
-				return nil
+					if err := event.CreateMessage(
+						discordutil.NewMessageBuilder().
+							SetContent(i18n.TranslateText(event.Locale(), "components.message.remind.add.message",
+								map[string]any{
+									"time": discord.FormattedTimestampMention(tm.Unix(), discord.TimestampStyleLongDateTime),
+								},
+							)).
+							BuildCreate(),
+					); err != nil {
+						return errors.NewError(err)
+					}
+					return nil
+				},
 			},
 		},
 
