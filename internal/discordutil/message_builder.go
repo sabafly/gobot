@@ -29,7 +29,9 @@ import (
 )
 
 func NewMessageBuilder() MessageBuilder {
-	return &messageBuilderImpl{}
+	return &messageBuilderImpl{
+		AllowedMentions: &discord.AllowedMentions{},
+	}
 }
 
 func NewMessageBuilderFromMessage(message discord.Message) MessageBuilder {
@@ -44,6 +46,7 @@ func NewMessageBuilderFromMessage(message discord.Message) MessageBuilder {
 		Embeds:           &message.Embeds,
 		Components:       &message.Components,
 		Attachments:      &attachments,
+		AllowedMentions:  &discord.AllowedMentions{},
 		Flags:            &message.Flags,
 	}
 	return &builder
@@ -265,7 +268,7 @@ func (m *messageBuilderImpl) SetAllowedMentions(allowedMentions *discord.Allowed
 }
 
 func (m *messageBuilderImpl) ClearAllowedMentions() MessageBuilder {
-	return m.SetAllowedMentions(nil)
+	return m.SetAllowedMentions(&discord.AllowedMentions{})
 }
 
 func (m *messageBuilderImpl) SetMessageReference(messageReference *discord.MessageReference) MessageBuilder {

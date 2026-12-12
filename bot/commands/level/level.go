@@ -429,7 +429,10 @@ func addXp(ctx context.Context, xp uint64, client *bot.Client, m *models.Member,
 			targetChannel = *g.LevelUpChannel
 		}
 
-		if _, err := client.Rest.CreateMessage(targetChannel, discordutil.NewMessageBuilder().SetContent(content).BuildCreate()); err != nil {
+		if _, err := client.Rest.CreateMessage(targetChannel, discordutil.NewMessageBuilder().
+			SetContent(content).
+			SetAllowedMentions(&discord.AllowedMentions{Users: []snowflake.ID{m.UserID}}).
+			BuildCreate()); err != nil {
 			return m, err
 		}
 	}
