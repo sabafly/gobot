@@ -142,9 +142,17 @@ func buildCommand() *generic.Command {
 				ComponentHandler: handleOpenNoticeMessageModal(true),
 			},
 		},
-		ModalHandlers: map[string]generic.ModalHandler{
-			customIDBumpMessageModal: handleNoticeMessageModalSubmit(false),
-			customIDUpMessageModal:   handleNoticeMessageModalSubmit(true),
+		ModalHandlers: map[string]generic.PermissionModalHandler{
+			customIDBumpMessageModal: generic.PModalHandler{
+				Permission:   []generic.Permission{generic.PermissionString("setting.bump.message")},
+				DiscordPerm:  discord.PermissionManageGuild,
+				ModalHandler: handleNoticeMessageModalSubmit(false),
+			},
+			customIDUpMessageModal: generic.PModalHandler{
+				Permission:   []generic.Permission{generic.PermissionString("setting.up.message")},
+				DiscordPerm:  discord.PermissionManageGuild,
+				ModalHandler: handleNoticeMessageModalSubmit(true),
+			},
 		},
 
 		EventHandler: func(c *components.Components, event bot.Event) errors.Error {

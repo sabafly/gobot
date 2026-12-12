@@ -402,3 +402,313 @@ func TestDispatchWithPCommandHandler_NoPermission(t *testing.T) {
 		t.Errorf("expected embed in no-permission response")
 	}
 }
+
+func TestDispatchWithPModalHandler_Allowed(t *testing.T) {
+	conf := components.Config{
+		Debug: components.ConfigDebug{
+			DebugUsers: []snowflake.ID{snowflake.ID(999)},
+		},
+	}
+	c := components.New(context.Background(), conf, nil)
+
+	var modalCalled bool
+	cmd := (&generic.Command{
+		Namespace: "testmodal",
+		ModalHandlers: map[string]generic.PermissionModalHandler{
+			"testmodal:admin_modal": generic.PModalHandler{
+				Permission:  []generic.Permission{generic.PermissionString("test.admin")},
+				DiscordPerm: discord.PermissionAdministrator,
+				ModalHandler: func(_ *components.Components, event *events.ModalSubmitInteractionCreate) gerrors.Error {
+					modalCalled = true
+					_ = event.CreateMessage(discord.MessageCreate{Content: "saved!"})
+					return nil
+				},
+			},
+		},
+	}).SetComponent(c)
+
+	c.AddCommand(cmd)
+	cmd.RegisterRoutes(c.Router())
+
+	rawJSON := []byte(`{
+		"type": 5,
+		"guild_id": "12345",
+		"data": {
+			"custom_id": "testmodal:admin_modal",
+			"components": []
+		},
+		"member": {
+			"user": {
+				"id": "999",
+				"username": "debuguser"
+			},
+			"permissions": "0"
+		}
+	}`)
+	interaction, err := discord.UnmarshalInteraction(rawJSON)
+	if err != nil {
+		t.Fatalf("failed to unmarshal: %v", err)
+	}
+
+	var responded bool
+	var responseContent string
+	e := &events.InteractionCreate{
+		GenericEvent: events.NewGenericEvent(nil, 0, 0),
+		Interaction:  interaction,
+		Respond: func(responseType discord.InteractionResponseType, data discord.InteractionResponseData, opts ...rest.RequestOpt) error {
+			responded = true
+			if mc, ok := data.(discord.MessageCreate); ok {
+				responseContent = mc.Content
+			}
+			return nil
+		},
+	}
+
+	c.OnEvent()(e)
+
+	if !modalCalled {
+		t.Errorf("expected modal handler to be called for debug user")
+	}
+	if !responded || responseContent != "saved!" {
+		t.Errorf("expected response 'saved!', got %q", responseContent)
+	}
+}
+
+func TestDispatchWithPModalHandler_NoPermission(t *testing.T) {
+	c := components.New(context.Background(), components.Config{}, nil)
+
+	var modalCalled bool
+	cmd := (&generic.Command{
+		Namespace: "testmodal",
+		ModalHandlers: map[string]generic.PermissionModalHandler{
+			"testmodal:admin_modal": generic.PModalHandler{
+				Permission:  []generic.Permission{generic.PermissionString("test.admin")},
+				DiscordPerm: discord.PermissionAdministrator,
+				ModalHandler: func(_ *components.Components, event *events.ModalSubmitInteractionCreate) gerrors.Error {
+					modalCalled = true
+					_ = event.CreateMessage(discord.MessageCreate{Content: "saved!"})
+					return nil
+				},
+			},
+		},
+	}).SetComponent(c)
+
+	c.AddCommand(cmd)
+	cmd.RegisterRoutes(c.Router())
+
+	rawJSON := []byte(`{
+		"type": 5,
+		"guild_id": "12345",
+		"data": {
+			"custom_id": "testmodal:admin_modal",
+			"components": []
+		},
+		"member": {
+			"user": {
+				"id": "123456789",
+				"username": "regularuser"
+			},
+			"permissions": "0"
+		}
+	}`)
+	interaction, err := discord.UnmarshalInteraction(rawJSON)
+	if err != nil {
+		t.Fatalf("failed to unmarshal: %v", err)
+	}
+
+	var responded bool
+	var responseType discord.InteractionResponseType
+	var responseCreate discord.MessageCreate
+	e := &events.InteractionCreate{
+		GenericEvent: events.NewGenericEvent(nil, 0, 0),
+		Interaction:  interaction,
+		Respond: func(rt discord.InteractionResponseType, data discord.InteractionResponseData, opts ...rest.RequestOpt) error {
+			responded = true
+			responseType = rt
+			if mc, ok := data.(discord.MessageCreate); ok {
+				responseCreate = mc
+			}
+			return nil
+		},
+	}
+
+	c.OnEvent()(e)
+
+	if modalCalled {
+		t.Errorf("expected modal handler NOT to be called without permission")
+	}
+	if !responded {
+		t.Errorf("expected no-permission response to be sent")
+	}
+	if responseType != discord.InteractionResponseTypeCreateMessage {
+		t.Errorf("expected CreateMessage response type, got %v", responseType)
+	}
+	if !responseCreate.Flags.Has(discord.MessageFlagEphemeral) {
+		t.Errorf("expected ephemeral flag in no-permission response")
+	}
+	if len(responseCreate.Embeds) == 0 {
+		t.Errorf("expected embed in no-permission response")
+	}
+}
+
+func TestDispatchWithModalHandler_Unprivileged(t *testing.T) {
+	c := components.New(context.Background(), components.Config{}, nil)
+
+	var modalCalled bool
+	cmd := (&generic.Command{
+		Namespace: "testmodal",
+		ModalHandlers: map[string]generic.PermissionModalHandler{
+			"testmodal:public_modal": generic.ModalHandler(func(_ *components.Components, event *events.ModalSubmitInteractionCreate) gerrors.Error {
+				modalCalled = true
+				_ = event.CreateMessage(discord.MessageCreate{Content: "ok"})
+				return nil
+			}),
+		},
+	}).SetComponent(c)
+
+	c.AddCommand(cmd)
+	cmd.RegisterRoutes(c.Router())
+
+	rawJSON := []byte(`{
+		"type": 5,
+		"guild_id": "12345",
+		"data": {
+			"custom_id": "testmodal:public_modal",
+			"components": []
+		},
+		"member": {
+			"user": {
+				"id": "123456789",
+				"username": "regularuser"
+			},
+			"permissions": "0"
+		}
+	}`)
+	interaction, err := discord.UnmarshalInteraction(rawJSON)
+	if err != nil {
+		t.Fatalf("failed to unmarshal: %v", err)
+	}
+
+	var responded bool
+	e := &events.InteractionCreate{
+		GenericEvent: events.NewGenericEvent(nil, 0, 0),
+		Interaction:  interaction,
+		Respond: func(rt discord.InteractionResponseType, data discord.InteractionResponseData, opts ...rest.RequestOpt) error {
+			responded = true
+			return nil
+		},
+	}
+
+	c.OnEvent()(e)
+
+	if !modalCalled {
+		t.Errorf("expected unprivileged modal handler to be called")
+	}
+	if !responded {
+		t.Errorf("expected response to be sent")
+	}
+}
+
+func TestCommandModalHandler_PermissionCheck(t *testing.T) {
+	c := components.New(context.Background(), components.Config{}, nil)
+
+	var modalCalled bool
+	cmd := (&generic.Command{
+		Namespace: "testmodal",
+		ModalHandlers: map[string]generic.PermissionModalHandler{
+			"testmodal:admin_modal": generic.PModalHandler{
+				Permission:  []generic.Permission{generic.PermissionString("test.admin")},
+				DiscordPerm: discord.PermissionManageGuild,
+				ModalHandler: func(_ *components.Components, event *events.ModalSubmitInteractionCreate) gerrors.Error {
+					modalCalled = true
+					_ = event.CreateMessage(discord.MessageCreate{Content: "updated"})
+					return nil
+				},
+			},
+		},
+	}).SetComponent(c)
+
+	// 1. Unauthorized member (permissions = "0")
+	var deniedInteraction discord.ModalSubmitInteraction
+	if err := json.Unmarshal([]byte(`{
+		"type": 5,
+		"guild_id": "12345",
+		"data": {
+			"custom_id": "testmodal:admin_modal:extra",
+			"components": []
+		},
+		"member": {
+			"user": {
+				"id": "123456789",
+				"username": "regularuser"
+			},
+			"permissions": "0"
+		}
+	}`), &deniedInteraction); err != nil {
+		t.Fatalf("failed to unmarshal denied modal interaction: %v", err)
+	}
+
+	var deniedResponded bool
+	var deniedMsg discord.MessageCreate
+	deniedEvent := &events.ModalSubmitInteractionCreate{
+		GenericEvent:           events.NewGenericEvent(nil, 0, 0),
+		ModalSubmitInteraction: deniedInteraction,
+		Respond: func(rt discord.InteractionResponseType, data discord.InteractionResponseData, opts ...rest.RequestOpt) error {
+			deniedResponded = true
+			if mc, ok := data.(discord.MessageCreate); ok {
+				deniedMsg = mc
+			}
+			return nil
+		},
+	}
+
+	if err := cmd.ModalHandler()(deniedEvent); err != nil {
+		t.Fatalf("unexpected error on denied modal submit: %v", err)
+	}
+	if modalCalled {
+		t.Errorf("expected modal handler NOT to be called without permission")
+	}
+	if !deniedResponded || !deniedMsg.Flags.Has(discord.MessageFlagEphemeral) {
+		t.Errorf("expected ephemeral permission denial response")
+	}
+
+	// 2. Authorized member (PermissionManageGuild = 32)
+	var allowedInteraction discord.ModalSubmitInteraction
+	if err := json.Unmarshal([]byte(`{
+		"type": 5,
+		"guild_id": "12345",
+		"data": {
+			"custom_id": "testmodal:admin_modal:extra",
+			"components": []
+		},
+		"member": {
+			"user": {
+				"id": "123456789",
+				"username": "adminuser"
+			},
+			"permissions": "32"
+		}
+	}`), &allowedInteraction); err != nil {
+		t.Fatalf("failed to unmarshal allowed modal interaction: %v", err)
+	}
+
+	var allowedResponded bool
+	allowedEvent := &events.ModalSubmitInteractionCreate{
+		GenericEvent:           events.NewGenericEvent(nil, 0, 0),
+		ModalSubmitInteraction: allowedInteraction,
+		Respond: func(rt discord.InteractionResponseType, data discord.InteractionResponseData, opts ...rest.RequestOpt) error {
+			allowedResponded = true
+			return nil
+		},
+	}
+
+	if err := cmd.ModalHandler()(allowedEvent); err != nil {
+		t.Fatalf("unexpected error on allowed modal submit: %v", err)
+	}
+	if !modalCalled {
+		t.Errorf("expected modal handler to be called for authorized member")
+	}
+	if !allowedResponded {
+		t.Errorf("expected response to be sent for authorized member")
+	}
+}

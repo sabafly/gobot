@@ -166,13 +166,36 @@ var _ PermissionComponentHandler = (*PComponentHandler)(nil)
 
 // Modal
 
-type ModalHandler func(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error
+type ModalHandler EventHandler[*events.ModalSubmitInteractionCreate]
+
+func (c ModalHandler) Handler() EventHandler[*events.ModalSubmitInteractionCreate] {
+	return EventHandler[*events.ModalSubmitInteractionCreate](c)
+}
+func (c ModalHandler) Permissions() []Permission              { return nil }
+func (c ModalHandler) DiscordPermission() discord.Permissions { return 0 }
+
+var _ PermissionModalHandler = (*ModalHandler)(nil)
+
+type PModalHandler struct {
+	ModalHandler EventHandler[*events.ModalSubmitInteractionCreate]
+	Permission   []Permission
+	DiscordPerm  discord.Permissions
+}
+
+func (c PModalHandler) Handler() EventHandler[*events.ModalSubmitInteractionCreate] {
+	return c.ModalHandler
+}
+func (c PModalHandler) Permissions() []Permission              { return c.Permission }
+func (c PModalHandler) DiscordPermission() discord.Permissions { return c.DiscordPerm }
+
+var _ PermissionModalHandler = (*PModalHandler)(nil)
 
 // Permissions
 
 type PermissionCommandHandler PermissionHandler[*events.ApplicationCommandInteractionCreate]
 type PermissionAutocompleteHandler PermissionHandler[*events.AutocompleteInteractionCreate]
 type PermissionComponentHandler PermissionHandler[*events.ComponentInteractionCreate]
+type PermissionModalHandler PermissionHandler[*events.ModalSubmitInteractionCreate]
 
 // Generic Types
 
@@ -208,7 +231,7 @@ type Command struct {
 	// /command/subcommand_group/subcommand
 	CommandHandlers      map[string]PermissionCommandHandler
 	ComponentHandlers    map[string]PermissionComponentHandler
-	ModalHandlers        map[string]ModalHandler
+	ModalHandlers        map[string]PermissionModalHandler
 	AutocompleteHandlers map[string]PermissionAutocompleteHandler
 	EventHandler         EventHandler[bot.Event]
 	Schedulers           []components.Scheduler
@@ -304,11 +327,25 @@ func (gc *Command) ModalHandler() func(event *events.ModalSubmitInteractionCreat
 	return func(event *events.ModalSubmitInteractionCreate) error {
 		defer rec(event)
 		customID := strings.Split(event.Data.CustomID, ":")
+		if len(customID) < 2 {
+			return fmt.Errorf("unknown handler: custom_id=%s", event.Data.CustomID)
+		}
 		cmd, ok := gc.ModalHandlers[strings.Join(customID[:2], ":")]
 		if !ok {
 			return fmt.Errorf("unknown handler: custom_id=%s", event.Data.CustomID)
 		}
-		if err := cmd(gc.component, event); err != nil {
+		if c := permissionCheck(gc.component.Ctx(), event, gc.component, cmd.Permissions(), cmd.DiscordPermission()); !c {
+			if err := NoPermissionMessage(event, cmd.Permissions()); err != nil {
+				createErrorMessage(errors.NewError(err), event)
+				return err
+			}
+			return nil
+		}
+		h := cmd.Handler()
+		if h == nil {
+			return fmt.Errorf("nil handler: custom_id=%s", event.Data.CustomID)
+		}
+		if err := h(gc.component, event); err != nil {
 			createErrorMessage(err, event)
 			return err
 		}
@@ -434,14 +471,25 @@ func (gc *Command) RegisterRoutes(r handler.Router) {
 	}
 
 	// 3. ModalHandlers
-	for pattern, handlerFunc := range gc.ModalHandlers {
+	for pattern, cmd := range gc.ModalHandlers {
 		p := pattern
-		h := handlerFunc
+		c := cmd
 		cleanPattern := p
 		if !strings.HasPrefix(cleanPattern, "/") {
 			cleanPattern = "/" + strings.ReplaceAll(cleanPattern, ":", "/")
 		}
+		perms := c.Permissions()
+		dPerm := c.DiscordPermission()
+		hasPerms := len(perms) > 0 || dPerm != 0
+
 		r.Modal(cleanPattern, func(e *handler.ModalEvent) error {
+			if hasPerms && !permissionCheck(e.Ctx, e, gc.component, perms, dPerm) {
+				return NoPermissionMessage(e, perms)
+			}
+			h := c.Handler()
+			if h == nil {
+				return fmt.Errorf("nil handler: custom_id=%s", e.Data.CustomID)
+			}
 			if err := h(gc.component, e.ModalSubmitInteractionCreate); err != nil {
 				CreateErrorMessage(err, e)
 				return err
