@@ -449,31 +449,22 @@ func buildCommand() *generic.Command {
 						}
 					case "add_role":
 						selectedRoles := event.RoleSelectMenuInteractionData().Resolved.Roles
-						self, valid := event.Client().Caches.SelfMember(*event.GuildID())
-						if !valid {
-							return errors.NewError(errors.ErrorMessage("errors.invalid.self", event))
-						}
-						var roles []discord.Role
-						for _, id := range self.RoleIDs {
-							if r, err := event.Client().Rest.GetRole(*event.GuildID(), id); err == nil {
-								roles = append(roles, *r)
-							}
-						}
-						highestRole := discordutil.GetHighestRole(roles)
-						if highestRole == nil {
+						checker, err := discordutil.NewRoleHierarchyChecker(event.Client(), *event.GuildID(), event.User().ID, event.Member())
+						if err != nil {
 							return errors.NewError(errors.ErrorMessage("errors.invalid.self", event))
 						}
 						var deletedRole []snowflake.ID
+						var rolesToAdd []models.Role
 						for i, r := range selectedRoles {
 							if slices.ContainsFunc(edit.Roles, func(r1 models.Role) bool { return r1.ID == r.ID }) {
 								continue
 							}
-							if r.Managed || discordutil.CompareRoles(r, *highestRole) != -1 {
+							if !checker.CanAssign(r) {
 								delete(selectedRoles, i)
 								deletedRole = append(deletedRole, i)
 								continue
 							}
-							edit.Roles = append(edit.Roles, models.Role{ID: r.ID, Name: r.Name})
+							rolesToAdd = append(rolesToAdd, models.Role{ID: r.ID, Name: r.Name})
 						}
 						if len(deletedRole) > 0 {
 							var s strings.Builder
@@ -489,6 +480,7 @@ func buildCommand() *generic.Command {
 							}
 							return nil
 						}
+						edit.Roles = append(edit.Roles, rolesToAdd...)
 						edit.Roles = slices.DeleteFunc(edit.Roles, func(r models.Role) bool { _, ok := selectedRoles[r.ID]; return !ok })
 						edit.Modified = true
 						c.GormDB().Save(&edit)

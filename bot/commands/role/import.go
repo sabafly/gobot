@@ -70,10 +70,15 @@ func buildImportCommand() *generic.Command {
 					if !check(event) {
 						return errors.NewError(errors.ErrorMessage("errors.unsupported", event))
 					}
+					checker, err := discordutil.NewRoleHierarchyChecker(event.Client(), *event.GuildID(), event.User().ID, event.Member())
+					if err != nil {
+						return errors.NewError(errors.ErrorMessage("errors.invalid.self", event))
+					}
 					message := event.MessageCommandInteractionData().TargetMessage()
 					lines := strings.Split(message.Embeds[0].Description, "\n")
 					var roles []models.Role
 					roleCount := 0
+					rejectedCount := 0
 					for _, v := range lines {
 						if !roleRegexp.MatchString(v) {
 							continue
@@ -92,13 +97,13 @@ func buildImportCommand() *generic.Command {
 						if err != nil {
 							continue
 						}
-						role, ok := event.Client().Caches.Role(*event.GuildID(), roleID)
+						role, ok := checker.ResolveRole(roleID)
 						if !ok {
-							rolePtr, err := event.Client().Rest.GetRole(*event.GuildID(), roleID)
-							if err != nil {
-								continue
-							}
-							role = *rolePtr
+							continue
+						}
+						if !checker.CanAssign(role) {
+							rejectedCount++
+							continue
 						}
 						roleCount++
 						roles = append(roles, models.Role{
@@ -108,6 +113,9 @@ func buildImportCommand() *generic.Command {
 						})
 					}
 					if len(roles) < 1 {
+						if rejectedCount > 0 {
+							return errors.NewError(errors.ErrorMessage("errors.invalid.role", event))
+						}
 						return errors.NewError(errors.ErrorMessage("errors.unsupported", event))
 					}
 
