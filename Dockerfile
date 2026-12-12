@@ -43,9 +43,6 @@ COPY --from=builder /app/locales ./locales
 # 非rootユーザーで実行（セキュリティベストプラクティス）
 USER nonroot:nonroot
 
-# pprofポートを公開
-EXPOSE 6060
-
 # エントリーポイント
 ENTRYPOINT ["./gobot"]
-CMD ["bot", "--pprof", "--debug"]
+CMD ["bot"]

@@ -26,8 +26,8 @@ services:
         source: ./gobot.yml
         target: /app/gobot.yml
         read_only: true
-    ports:
-      - "6060:6060" # Pprof port
+    # ports:
+    #   - "127.0.0.1:6060:6060" # Pprof port (opt-in local debugging only)
     networks:
       - default
       - cloudflared
