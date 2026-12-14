@@ -4,9 +4,18 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
+	"text/template"
 
 	"github.com/disgoorg/disgo/discord"
 )
+
+type cachedComponentTemplate struct {
+	tmpl *template.Template
+	err  error
+}
+
+var componentTemplateCache sync.Map // map[string]cachedComponentTemplate
 
 func BuildContext() *MapContext {
 	return &MapContext{
@@ -155,16 +164,27 @@ func (m MapContext) GetText(key string) (string, bool) {
 }
 
 func (m MapContext) replaceText(text string) string {
-	if text == "" {
-		return ""
+	if text == "" || !strings.Contains(text, "{{") {
+		return text
 	}
-	tmpl := newTemplate("component")
-	if _, err := tmpl.Parse(text); err != nil {
-		slog.Error("replaceText: failed to parse template", "text", text, "error", err)
+	var entry cachedComponentTemplate
+	if cached, ok := componentTemplateCache.Load(text); ok {
+		entry = cached.(cachedComponentTemplate)
+	} else {
+		tmpl, err := newTemplate("component").Parse(text)
+		actual, _ := componentTemplateCache.LoadOrStore(text, cachedComponentTemplate{
+			tmpl: tmpl,
+			err:  err,
+		})
+		entry = actual.(cachedComponentTemplate)
+	}
+	if entry.err != nil {
+		slog.Error("replaceText: failed to parse template", "text", text, "error", entry.err)
 		return text
 	}
 	var sb strings.Builder
-	if err := tmpl.Execute(&sb, m.texts); err != nil {
+	sb.Grow(len(text))
+	if err := entry.tmpl.Execute(&sb, m.texts); err != nil {
 		slog.Error("replaceText: failed to execute template", "text", text, "error", err)
 		return text
 	}
