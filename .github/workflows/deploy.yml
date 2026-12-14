@@ -121,7 +121,7 @@ jobs:
 
       - name: Upload Trivy scan results to GitHub Security tab
         if: always() && hashFiles('trivy-results.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           sarif_file: "trivy-results.sarif"
           category: "trivy-container"
@@ -130,24 +130,25 @@ jobs:
     needs: build-and-push
     runs-on: ubuntu-latest
     if: always()
+    permissions: {}
     steps:
       - name: Generate summary
         run: |
-          echo "## Docker Image Build Summary" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "### Build Information" >> $GITHUB_STEP_SUMMARY
-          echo "- **Repository**: ${{ github.repository }}" >> $GITHUB_STEP_SUMMARY
-          echo "- **Ref**: ${{ github.ref }}" >> $GITHUB_STEP_SUMMARY
-          echo "- **SHA**: ${{ github.sha }}" >> $GITHUB_STEP_SUMMARY
-          echo "- **Actor**: ${{ github.actor }}" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
-            echo "### Image Location" >> $GITHUB_STEP_SUMMARY
-            echo "Image is available at:" >> $GITHUB_STEP_SUMMARY
-            echo '```' >> $GITHUB_STEP_SUMMARY
-            echo "docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest" >> $GITHUB_STEP_SUMMARY
-            echo '```' >> $GITHUB_STEP_SUMMARY
+          echo "## Docker Image Build Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Build Information" >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "- **Repository**: $GITHUB_REPOSITORY" >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "- **Ref**: $GITHUB_REF" >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "- **SHA**: $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "- **Actor**: $GITHUB_ACTOR" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$GITHUB_EVENT_NAME" != "pull_request" ]; then
+            echo "### Image Location" >> "$GITHUB_STEP_SUMMARY"
+            echo "Image is available at:" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
+            printf '%s\n' "docker pull $REGISTRY/$IMAGE_NAME:latest" >> "$GITHUB_STEP_SUMMARY"
+            echo '```' >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "### Pull Request Build" >> $GITHUB_STEP_SUMMARY
-            echo "This is a PR build. Image was not pushed to registry." >> $GITHUB_STEP_SUMMARY
+            echo "### Pull Request Build" >> "$GITHUB_STEP_SUMMARY"
+            echo "This is a PR build. Image was not pushed to registry." >> "$GITHUB_STEP_SUMMARY"
           fi

@@ -139,11 +139,17 @@ func buildCommand() *generic.Command {
 				AutocompleteHandler: handleCancelAutocomplete,
 			},
 		},
-		ModalHandlers: map[string]generic.ModalHandler{
-			"bet:create_poll": handleCreatePollModal,
-			"bet:create_race": handleCreateRaceModal,
-			"bet:wager":       handleWagerModal,
-			"bet:decide":      handleDecideModal,
+		ModalHandlers: map[string]generic.PermissionModalHandler{
+			"bet:create_poll": generic.PModalHandler{
+				Permission:   []generic.Permission{generic.PermissionString("bet.use")},
+				ModalHandler: handleCreatePollModal,
+			},
+			"bet:create_race": generic.PModalHandler{
+				Permission:   []generic.Permission{generic.PermissionString("bet.use")},
+				ModalHandler: handleCreateRaceModal,
+			},
+			"bet:wager":  generic.ModalHandler(handleWagerModal),
+			"bet:decide": generic.ModalHandler(handleDecideModal),
 		},
 		ComponentHandlers: map[string]generic.PermissionComponentHandler{
 			"bet:entry_btn": generic.PComponentHandler{

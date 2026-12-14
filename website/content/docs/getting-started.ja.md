@@ -46,9 +46,13 @@ MYSQL_USER=gobot
 MYSQL_PASSWORD=change_me_db_password
 EOF
 
-# 3. コンテナを起動
+# 3. コンテナを起動（go および mysql）
 docker compose up -d
+
+# オプション: phpMyAdmin（sql-gui）を 127.0.0.1:8123 で起動する場合
+docker compose --profile debug up -d
 ```
 
+- `sql-gui`（phpMyAdmin）はデフォルトでは起動せず、`--profile debug`（Docker Compose v2）を指定した場合のみ起動します。ポートは `127.0.0.1:8123` にのみバインドされるため、リモートホストからアクセスする場合は SSH ポートフォワーディング（例: `ssh -L 8123:127.0.0.1:8123 <host>`）を使用してください。
 - `MYSQL_ROOT_PASSWORD` は `mysql/Dockerfile` のヘルスチェック（`mariadb-admin ping`）でも使用されるため、必ず設定してください。
 - ソースコードと最新の構成方法は [GitHub リポジトリ](https://github.com/sabafly/gobot) を参照してください。

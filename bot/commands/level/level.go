@@ -377,8 +377,14 @@ func buildCommand() *generic.Command {
 				CommandHandler: roleRemoveHandler,
 			},
 		},
-		ModalHandlers: map[string]generic.ModalHandler{
-			"level:up_message_modal": upMessageModalHandler,
+		ModalHandlers: map[string]generic.PermissionModalHandler{
+			"level:up_message_modal": generic.PModalHandler{
+				Permission: []generic.Permission{
+					generic.PermissionString("level.up.message"),
+				},
+				DiscordPerm:  discord.PermissionManageGuild,
+				ModalHandler: upMessageModalHandler,
+			},
 		},
 		EventHandler: eventHandler,
 	}

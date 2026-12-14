@@ -31,18 +31,23 @@ docker pull ghcr.io/sabafly/gobot:latest
 docker pull ghcr.io/sabafly/gobot:v1.0.0
 ```
 
-### docker-composeを使用した実行
+### Docker Composeを使用した実行
 
-リポジトリに含まれる`docker-compose.yml`を使用して実行できます:
+リポジトリに含まれる`docker-compose.yml`を使用して実行できます（Docker Compose v2 の `docker compose` コマンドを使用してください）:
 
 ```bash
 # 環境変数の設定
 cp .env-sample .env
 # .env ファイルを編集して必要な環境変数を設定
 
-# コンテナの起動
-docker-compose up -d
+# コンテナの起動（go および mysql）
+docker compose up -d
+
+# オプション: phpMyAdmin（sql-gui）を起動する場合
+docker compose --profile debug up -d
 ```
+
+> **Note:** `sql-gui`（phpMyAdmin）はデフォルトでは起動せず、`--profile debug` を指定した場合のみ有効になります。ポートは `127.0.0.1:8123` にのみバインドされるため、リモートからアクセスする場合は SSH トンネル（例: `ssh -L 8123:127.0.0.1:8123 <host>`）を使用してください。
 
 ### 利用可能なイメージタグ
 

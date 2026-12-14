@@ -637,18 +637,38 @@ func buildCommand() *generic.Command {
 				},
 			},
 		},
-		ModalHandlers: map[string]generic.ModalHandler{
-			"play:fx_margin_modal": func(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
-				return FXMarginModalHandler(c, event)
+		ModalHandlers: map[string]generic.PermissionModalHandler{
+			"play:fx_margin_modal": generic.PModalHandler{
+				Permission: []generic.Permission{
+					generic.PermissionDefaultString("play.fx"),
+				},
+				ModalHandler: func(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
+					return FXMarginModalHandler(c, event)
+				},
 			},
-			"play:fx_add_margin_modal": func(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
-				return FXAddMarginModalHandler(c, event)
+			"play:fx_add_margin_modal": generic.PModalHandler{
+				Permission: []generic.Permission{
+					generic.PermissionDefaultString("play.fx"),
+				},
+				ModalHandler: func(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
+					return FXAddMarginModalHandler(c, event)
+				},
 			},
-			"play:fx_order_modal": func(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
-				return FXOrderModalHandler(c, event)
+			"play:fx_order_modal": generic.PModalHandler{
+				Permission: []generic.Permission{
+					generic.PermissionDefaultString("play.fx"),
+				},
+				ModalHandler: func(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
+					return FXOrderModalHandler(c, event)
+				},
 			},
-			"play:fx_tpsl_modal": func(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
-				return FXTPSLModalHandler(c, event)
+			"play:fx_tpsl_modal": generic.PModalHandler{
+				Permission: []generic.Permission{
+					generic.PermissionDefaultString("play.fx"),
+				},
+				ModalHandler: func(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
+					return FXTPSLModalHandler(c, event)
+				},
 			},
 		},
 		Schedulers: []components.Scheduler{

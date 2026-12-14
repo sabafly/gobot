@@ -46,9 +46,13 @@ MYSQL_USER=gobot
 MYSQL_PASSWORD=change_me_db_password
 EOF
 
-# 3. Start the containers
+# 3. Start the containers (go and mysql)
 docker compose up -d
+
+# Optional: also start phpMyAdmin (sql-gui) on 127.0.0.1:8123
+docker compose --profile debug up -d
 ```
 
+- `sql-gui` (phpMyAdmin) is disabled by default and requires `--profile debug` (Docker Compose v2). It binds only to `127.0.0.1:8123`; to access it from a remote host, forward the port over SSH (for example, `ssh -L 8123:127.0.0.1:8123 <host>`).
 - `MYSQL_ROOT_PASSWORD` is also required by the MariaDB healthcheck in `mysql/Dockerfile` (`mariadb-admin ping -h localhost -p$MYSQL_ROOT_PASSWORD`).
 - For full source code and configuration details, visit the [GitHub repository](https://github.com/sabafly/gobot).

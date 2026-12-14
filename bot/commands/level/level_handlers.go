@@ -585,22 +585,15 @@ func roleSetHandler(c *components.Components, event *events.ApplicationCommandIn
 	}
 	levelNum := event.SlashCommandInteractionData().Int("level")
 	role := event.SlashCommandInteractionData().Role("role")
-	g.LevelRole = builtin.NonNilMap(g.LevelRole)
-	g.LevelRole[levelNum] = role.ID
-	self, valid := event.Client().Caches.SelfMember(*event.GuildID())
-	if !valid {
+	checker, err := discordutil.NewRoleHierarchyChecker(event.Client(), *event.GuildID(), event.User().ID, event.Member())
+	if err != nil {
 		return errors.NewError(errors.ErrorMessage("errors.invalid.self", event))
 	}
-	var roles []discord.Role
-	for _, id := range self.RoleIDs {
-		if r, ok := event.Client().Caches.Role(*event.GuildID(), id); ok {
-			roles = append(roles, r)
-		}
-	}
-	highestRole := discordutil.GetHighestRole(roles)
-	if highestRole == nil || role.Managed || discordutil.CompareRoles(role, *highestRole) != -1 || role.ID == *event.GuildID() {
+	if !checker.CanAssign(role) {
 		return errors.NewError(errors.ErrorMessage("errors.invalid.role", event))
 	}
+	g.LevelRole = builtin.NonNilMap(g.LevelRole)
+	g.LevelRole[levelNum] = role.ID
 
 	if err := c.GormDB().Save(g).Error; err != nil {
 		return errors.NewError(err)
