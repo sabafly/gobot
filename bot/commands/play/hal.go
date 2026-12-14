@@ -1,9 +1,11 @@
 package play
 
 import (
+	"fmt"
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/disgoorg/disgo/discord"
@@ -21,7 +23,38 @@ import (
 
 var (
 	hal_values = database.NewMemoryValues[uuid.UUID, *HALData](time.Minute * 10)
+	halLocks   = make(map[uuid.UUID]*sync.Mutex)
+	halLocksMu sync.Mutex
 )
+
+func getHALLock(id uuid.UUID) *sync.Mutex {
+	halLocksMu.Lock()
+	defer halLocksMu.Unlock()
+	lock, ok := halLocks[id]
+	if !ok {
+		lock = &sync.Mutex{}
+		halLocks[id] = lock
+	}
+	return lock
+}
+
+func deleteHALLock(id uuid.UUID) {
+	halLocksMu.Lock()
+	defer halLocksMu.Unlock()
+	delete(halLocks, id)
+}
+
+func parseHALSessionID(customID string) (uuid.UUID, errors.Error) {
+	args := strings.Split(customID, ":")
+	if len(args) < 3 {
+		return uuid.Nil, errors.NewError(fmt.Errorf("invalid custom ID"))
+	}
+	id, err := uuid.Parse(args[2])
+	if err != nil {
+		return uuid.Nil, errors.NewError(err)
+	}
+	return id, nil
+}
 
 func NewHALData(userID snowflake.ID) *HALData {
 	return &HALData{
@@ -70,7 +103,10 @@ func (h *HALData) Start() {
 	h.Roll()
 }
 
-func (h HALData) OnDelete() error {
+func (h *HALData) OnDelete() error {
+	if h != nil {
+		deleteHALLock(h.id)
+	}
 	return nil
 }
 
@@ -127,10 +163,13 @@ const (
 )
 
 func HALPrecondition(event *events.ComponentInteractionCreate) (*HALData, errors.Error) {
-	args := strings.Split(event.Data.CustomID(), ":")
-	id := uuid.MustParse(args[2])
+	id, err := parseHALSessionID(event.Data.CustomID())
+	if err != nil {
+		return nil, err
+	}
 	data, ok := hal_values.Get(id)
 	if !ok {
+		deleteHALLock(id)
 		if err := errors.ErrorMessage("error.play.high-and-low.expired", event); err != nil {
 			return nil, errors.NewError(err)
 		}
@@ -186,10 +225,11 @@ func HALPlay(data *HALData, choice HALResult) (finishState HALFinishState) {
 }
 
 func HALFinish(c *components.Components, data HALData, finishState HALFinishState, userID, guildID snowflake.ID, event *events.ComponentInteractionCreate) errors.Error {
+	hal_values.Delete(data.id)
+	deleteHALLock(data.id)
 	if err := currency.AddPoint(c, userID, guildID, int64(math.Floor(data.currentPoint))); err != nil {
 		return errors.NewError(err)
 	}
-	hal_values.Delete(data.id)
 
 	cName := currency.GetCurrencyName(c, guildID)
 

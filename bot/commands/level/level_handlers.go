@@ -73,6 +73,16 @@ func requiredPointHandler(c *components.Components, event *events.ApplicationCom
 	return nil
 }
 
+func memberRankIndex(db *gorm.DB, guildID snowflake.ID, member *models.Member) (int, error) {
+	var count int64
+	if err := db.Model(&models.Member{}).
+		Where("guild_id = ? AND (xp > ? OR (xp = ? AND id < ?))", guildID, member.XP, member.XP, member.ID).
+		Count(&count).Error; err != nil {
+		return 0, err
+	}
+	return int(count), nil
+}
+
 func rankHandler(c *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
 	g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
 	if err != nil {
@@ -110,8 +120,8 @@ func rankHandler(c *components.Components, event *events.ApplicationCommandInter
 		return errors.NewError(err)
 	}
 
-	var members []models.Member
-	if err := c.GormDB().Where("guild_id = ?", g.ID).Order("xp desc").Find(&members).Error; err != nil {
+	index, err := memberRankIndex(c.GormDB(), g.ID, m)
+	if err != nil {
 		if useDefer {
 			slog.Error("ランク表示時のメンバー一覧取得に失敗しました", slog.Any("err", err), slog.Any("guild_id", g.ID))
 			_, _ = event.Client().Rest.UpdateInteractionResponse(
@@ -123,12 +133,6 @@ func rankHandler(c *components.Components, event *events.ApplicationCommandInter
 		}
 		return errors.NewError(err)
 	}
-
-	ids := make([]int, len(members))
-	for i, mem := range members {
-		ids[i] = mem.ID
-	}
-	index := slices.Index(ids, m.ID)
 
 	embed := levelMessage(g, gl, m, index, target.Member, event)
 
@@ -171,7 +175,7 @@ func leaderboardHandler(c *components.Components, event *events.ApplicationComma
 	}
 
 	var members []models.Member
-	if err := c.GormDB().Where("guild_id = ?", g.ID).Order("xp desc").Offset((page - 1) * pageCount).Limit(pageCount).Find(&members).Error; err != nil {
+	if err := c.GormDB().Where("guild_id = ?", g.ID).Order("xp desc, id asc").Offset((page - 1) * pageCount).Limit(pageCount).Find(&members).Error; err != nil {
 		return errors.NewError(err)
 	}
 
@@ -250,10 +254,14 @@ func transferHandler(c *components.Components, event *events.ApplicationCommandI
 		return errors.NewError(err)
 	}
 
-	var ids []int
-	c.GormDB().Model(&models.Member{}).Where("guild_id = ?", g.ID).Order("xp desc").Pluck("id", &ids)
-
-	fromIndex, toIndex := slices.Index(ids, fromUser.ID), slices.Index(ids, toUser.ID)
+	fromIndex, err := memberRankIndex(c.GormDB(), g.ID, fromUser)
+	if err != nil {
+		return errors.NewError(err)
+	}
+	toIndex, err := memberRankIndex(c.GormDB(), g.ID, toUser)
+	if err != nil {
+		return errors.NewError(err)
+	}
 
 	embedsList := []discord.Embed{
 		levelMessage(g, gl, fromUser, fromIndex, from.Member, event),
