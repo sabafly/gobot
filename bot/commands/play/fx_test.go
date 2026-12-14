@@ -570,8 +570,8 @@ func TestFX_PendingOrders(t *testing.T) {
 	if pos.ID != orderID {
 		t.Errorf("expected position ID to match order ID, got %s vs %s", pos.ID, orderID)
 	}
-	if pos.EntryPrice != 145.0 {
-		t.Errorf("expected entry price to be 145.0, got %f", pos.EntryPrice)
+	if pos.EntryPrice != 144.5 {
+		t.Errorf("expected entry price to be 144.5, got %f", pos.EntryPrice)
 	}
 }
 
@@ -661,16 +661,16 @@ func TestFX_ActivePositionTPSL(t *testing.T) {
 	}
 
 	// Verify points balance
-	// PnL at TP (155.0): (155.0 - 150.0) / 150.0 * 100 * 25 = 83.333 pt.
-	// Valuation: 100 + 83 = 183 pt.
-	// Total points: 1000 + 183 = 1183 pt.
+	// PnL at live bid (156.0): (156.0 - 150.0) / 150.0 * 100 * 25 = 100 pt.
+	// Valuation: 100 + 100 = 200 pt.
+	// Total points: 1000 + 200 = 1200 pt.
 	var gp models.Currency
 	err = gdb.Where("user_id = ? AND guild_id = ?", userID, guildID).First(&gp).Error
 	if err != nil {
 		t.Fatalf("failed to query points: %v", err)
 	}
-	if gp.Points != 1183 {
-		t.Errorf("expected points balance to be 1183, got %d", gp.Points)
+	if gp.Points != 1200 {
+		t.Errorf("expected points balance to be 1200, got %d", gp.Points)
 	}
 }
 
@@ -1463,6 +1463,441 @@ func TestFX_ConcurrentOrderModalDebitNoOverdraft(t *testing.T) {
 	if cur.Points != 200 {
 		t.Errorf("expected remaining points to be 200, got %d", cur.Points)
 	}
+}
+
+func makeFXOrderModalEvent(t *testing.T, guildID snowflake.ID, userID snowflake.ID, customID string, targetPrice string, direction string, orderType string) *events.ModalSubmitInteractionCreate {
+	t.Helper()
+	ev := makeFXModalEvent(t, guildID, userID, customID, map[string]string{
+		"target_price": targetPrice,
+	})
+	ev.Data.Components = append(ev.Data.Components,
+		discord.NewLabel("direction", discord.StringSelectMenuComponent{
+			CustomID: "direction",
+			Values:   []string{direction},
+		}),
+		discord.NewLabel("order_type", discord.StringSelectMenuComponent{
+			CustomID: "order_type",
+			Values:   []string{orderType},
+		}),
+	)
+	return ev
+}
+
+func TestFX_OrderModalValidation(t *testing.T) {
+	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed to open sqlite DB: %v", err)
+	}
+
+	for _, model := range []any{&models.User{}, &models.Guild{}, &models.Currency{}, &models.CurrencyConfig{}, &models.FXPosition{}, &models.FXOrder{}, &models.CurrencySeason{}, &models.CurrencySeasonUser{}} {
+		if err := createSQLiteTable(gdb, model); err != nil {
+			t.Fatalf("failed to create table for %T: %v", model, err)
+		}
+	}
+
+	dbWrapper := &database.DB{DB: gdb}
+	c := components.New(context.Background(), components.Config{}, dbWrapper)
+
+	userID := snowflake.ID(12345)
+	guildID := snowflake.ID(67890)
+	_ = gdb.Create(&models.User{ID: userID})
+	_ = gdb.Create(&models.Guild{ID: guildID})
+	_ = gdb.Create(&models.Currency{UserID: userID, GuildID: guildID, Points: 10000})
+
+	tickerCacheMu.Lock()
+	tickerCache = &TickerResponse{
+		Status: 0,
+		Data:   []TickerData{{Symbol: "USD_JPY", Ask: "150.200", Bid: "150.000", Status: "OPEN"}},
+	}
+	lastFetchTime = time.Now().Add(time.Hour)
+	tickerCacheMu.Unlock()
+
+	sessionID := uuid.New()
+	fx_sessions.Set(sessionID, &FXSession{
+		ID:               sessionID,
+		UserID:           userID,
+		GuildID:          guildID,
+		SelectedSymbol:   "USD_JPY",
+		SelectedMargin:   100,
+		SelectedLeverage: 0,
+	})
+	defer fx_sessions.Delete(sessionID)
+
+	tests := []struct {
+		name        string
+		targetPrice string
+		direction   string
+		orderType   string
+		wantCreated bool
+	}{
+		{name: "Reject NaN", targetPrice: "NaN", direction: "BUY", orderType: "LIMIT", wantCreated: false},
+		{name: "Reject +Inf", targetPrice: "+Inf", direction: "BUY", orderType: "STOP", wantCreated: false},
+		{name: "Reject -Inf", targetPrice: "-Inf", direction: "SELL", orderType: "LIMIT", wantCreated: false},
+		{name: "Reject STOP BUY below ask", targetPrice: "0.0001", direction: "BUY", orderType: "STOP", wantCreated: false},
+		{name: "Reject STOP BUY equal ask", targetPrice: "150.200", direction: "BUY", orderType: "STOP", wantCreated: false},
+		{name: "Reject STOP SELL equal bid", targetPrice: "150.000", direction: "SELL", orderType: "STOP", wantCreated: false},
+		{name: "Reject STOP SELL above bid", targetPrice: "155.000", direction: "SELL", orderType: "STOP", wantCreated: false},
+		{name: "Reject LIMIT BUY equal ask", targetPrice: "150.200", direction: "BUY", orderType: "LIMIT", wantCreated: false},
+		{name: "Reject LIMIT BUY above ask", targetPrice: "155.000", direction: "BUY", orderType: "LIMIT", wantCreated: false},
+		{name: "Reject LIMIT SELL equal bid", targetPrice: "150.000", direction: "SELL", orderType: "LIMIT", wantCreated: false},
+		{name: "Reject LIMIT SELL below bid", targetPrice: "145.000", direction: "SELL", orderType: "LIMIT", wantCreated: false},
+		{name: "Accept STOP BUY above ask", targetPrice: "151.000", direction: "BUY", orderType: "STOP", wantCreated: true},
+		{name: "Accept STOP SELL below bid", targetPrice: "149.000", direction: "SELL", orderType: "STOP", wantCreated: true},
+		{name: "Accept LIMIT BUY below ask", targetPrice: "149.500", direction: "BUY", orderType: "LIMIT", wantCreated: true},
+		{name: "Accept LIMIT SELL above bid", targetPrice: "151.000", direction: "SELL", orderType: "LIMIT", wantCreated: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gdb.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(&models.FXOrder{})
+			gdb.Model(&models.Currency{}).Where("user_id = ? AND guild_id = ?", userID, guildID).Update("points", 10000)
+
+			ev := makeFXOrderModalEvent(t, guildID, userID, "play:fx_order_modal:"+sessionID.String(), tt.targetPrice, tt.direction, tt.orderType)
+			if err := FXOrderModalHandler(c, ev); err != nil {
+				t.Fatalf("FXOrderModalHandler returned unexpected error: %v", err)
+			}
+
+			var count int64
+			gdb.Model(&models.FXOrder{}).Count(&count)
+			if tt.wantCreated && count != 1 {
+				t.Errorf("expected 1 order to be created, got %d", count)
+			}
+			if !tt.wantCreated && count != 0 {
+				t.Errorf("expected 0 orders to be created, got %d", count)
+			}
+		})
+	}
+}
+
+func TestFX_TPSLModalValidation(t *testing.T) {
+	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed to open sqlite DB: %v", err)
+	}
+
+	for _, model := range []any{&models.User{}, &models.Guild{}, &models.Currency{}, &models.CurrencyConfig{}, &models.FXPosition{}, &models.FXOrder{}, &models.CurrencySeason{}, &models.CurrencySeasonUser{}} {
+		if err := createSQLiteTable(gdb, model); err != nil {
+			t.Fatalf("failed to create table for %T: %v", model, err)
+		}
+	}
+
+	dbWrapper := &database.DB{DB: gdb}
+	c := components.New(context.Background(), components.Config{}, dbWrapper)
+
+	userID := snowflake.ID(12345)
+	guildID := snowflake.ID(67890)
+	_ = gdb.Create(&models.User{ID: userID})
+	_ = gdb.Create(&models.Guild{ID: guildID})
+	_ = gdb.Create(&models.Currency{UserID: userID, GuildID: guildID, Points: 1000})
+
+	tests := []struct {
+		name       string
+		direction  models.FXPositionDirection
+		entryPrice float64
+		ask        string
+		bid        string
+		tpInput    string
+		slInput    string
+		wantSaved  bool
+	}{
+		{
+			name:       "BUY rejects NaN TP",
+			direction:  models.FXPositionDirectionBuy,
+			entryPrice: 150.0,
+			ask:        "150.2",
+			bid:        "150.0",
+			tpInput:    "NaN",
+			slInput:    "",
+			wantSaved:  false,
+		},
+		{
+			name:       "BUY rejects +Inf SL",
+			direction:  models.FXPositionDirectionBuy,
+			entryPrice: 150.0,
+			ask:        "150.2",
+			bid:        "150.0",
+			tpInput:    "",
+			slInput:    "+Inf",
+			wantSaved:  false,
+		},
+		{
+			name:       "BUY underwater rejects already-breached SL above bid",
+			direction:  models.FXPositionDirectionBuy,
+			entryPrice: 150.0,
+			ask:        "140.2",
+			bid:        "140.0",
+			tpInput:    "",
+			slInput:    "149.99",
+			wantSaved:  false,
+		},
+		{
+			name:       "BUY underwater rejects SL equal to bid",
+			direction:  models.FXPositionDirectionBuy,
+			entryPrice: 150.0,
+			ask:        "140.2",
+			bid:        "140.0",
+			tpInput:    "",
+			slInput:    "140.0",
+			wantSaved:  false,
+		},
+		{
+			name:       "BUY in-profit rejects already-breached TP below bid",
+			direction:  models.FXPositionDirectionBuy,
+			entryPrice: 150.0,
+			ask:        "160.2",
+			bid:        "160.0",
+			tpInput:    "155.0",
+			slInput:    "",
+			wantSaved:  false,
+		},
+		{
+			name:       "BUY accepts valid TP and SL relative to entry and bid",
+			direction:  models.FXPositionDirectionBuy,
+			entryPrice: 150.0,
+			ask:        "140.2",
+			bid:        "140.0",
+			tpInput:    "155.0",
+			slInput:    "139.0",
+			wantSaved:  true,
+		},
+		{
+			name:       "SELL underwater rejects already-breached SL below ask",
+			direction:  models.FXPositionDirectionSell,
+			entryPrice: 150.0,
+			ask:        "160.0",
+			bid:        "159.8",
+			tpInput:    "",
+			slInput:    "150.01",
+			wantSaved:  false,
+		},
+		{
+			name:       "SELL in-profit rejects already-breached TP above ask",
+			direction:  models.FXPositionDirectionSell,
+			entryPrice: 150.0,
+			ask:        "140.0",
+			bid:        "139.8",
+			tpInput:    "145.0",
+			slInput:    "",
+			wantSaved:  false,
+		},
+		{
+			name:       "SELL accepts valid TP and SL relative to entry and ask",
+			direction:  models.FXPositionDirectionSell,
+			entryPrice: 150.0,
+			ask:        "160.0",
+			bid:        "159.8",
+			tpInput:    "145.0",
+			slInput:    "161.0",
+			wantSaved:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gdb.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(&models.FXPosition{})
+
+			posID := uuid.New()
+			pos := &models.FXPosition{
+				ID:            posID,
+				UserID:        userID,
+				GuildID:       guildID,
+				Symbol:        "USD_JPY",
+				Direction:     tt.direction,
+				EntryPrice:    tt.entryPrice,
+				Margin:        100,
+				InitialMargin: 100,
+				Leverage:      10,
+			}
+			if err := gdb.Create(pos).Error; err != nil {
+				t.Fatalf("failed to create position: %v", err)
+			}
+
+			tickerCacheMu.Lock()
+			tickerCache = &TickerResponse{
+				Status: 0,
+				Data:   []TickerData{{Symbol: "USD_JPY", Ask: tt.ask, Bid: tt.bid, Status: "OPEN"}},
+			}
+			lastFetchTime = time.Now().Add(time.Hour)
+			tickerCacheMu.Unlock()
+
+			sessionID := uuid.New()
+			fx_sessions.Set(sessionID, &FXSession{
+				ID:               sessionID,
+				UserID:           userID,
+				GuildID:          guildID,
+				SelectedSymbol:   "USD_JPY",
+				SelectedMargin:   100,
+				SelectedLeverage: 0,
+				ActivePositionID: &posID,
+			})
+			defer fx_sessions.Delete(sessionID)
+
+			ev := makeFXModalEvent(t, guildID, userID, "play:fx_tpsl_modal:"+sessionID.String(), map[string]string{
+				"take_profit": tt.tpInput,
+				"stop_loss":   tt.slInput,
+			})
+			if err := FXTPSLModalHandler(c, ev); err != nil {
+				t.Fatalf("FXTPSLModalHandler returned unexpected error: %v", err)
+			}
+
+			var updated models.FXPosition
+			if err := gdb.Where("id = ?", posID).First(&updated).Error; err != nil {
+				t.Fatalf("failed to query position: %v", err)
+			}
+			saved := updated.TakeProfitPrice != nil || updated.StopLossPrice != nil
+			if saved != tt.wantSaved {
+				t.Errorf("expected saved=%v, got saved=%v (tp=%v, sl=%v)", tt.wantSaved, saved, updated.TakeProfitPrice, updated.StopLossPrice)
+			}
+		})
+	}
+}
+
+func TestFX_CheckAllPositionsLiquidationSettlesAtLiveMarketPrice(t *testing.T) {
+	t.Run("Pending STOP and LIMIT orders settle at live ask/bid", func(t *testing.T) {
+		gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+		if err != nil {
+			t.Fatalf("failed to open sqlite DB: %v", err)
+		}
+
+		for _, model := range []any{&models.User{}, &models.Guild{}, &models.Currency{}, &models.FXPosition{}, &models.FXOrder{}, &models.CurrencySeason{}, &models.CurrencySeasonUser{}} {
+			if err := createSQLiteTable(gdb, model); err != nil {
+				t.Fatalf("failed to create table for %T: %v", model, err)
+			}
+		}
+
+		dbWrapper := &database.DB{DB: gdb}
+		c := components.New(context.Background(), components.Config{}, dbWrapper)
+
+		userID := snowflake.ID(12345)
+		guildID := snowflake.ID(67890)
+		_ = gdb.Create(&models.User{ID: userID})
+		_ = gdb.Create(&models.Guild{ID: guildID})
+		_ = gdb.Create(&models.Currency{UserID: userID, GuildID: guildID, Points: 1000})
+
+		stopBuyID := uuid.New()
+		limitSellID := uuid.New()
+		if err := gdb.Create(&models.FXOrder{
+			ID:          stopBuyID,
+			UserID:      userID,
+			GuildID:     guildID,
+			Symbol:      "USD_JPY",
+			Direction:   models.FXPositionDirectionBuy,
+			OrderType:   "STOP",
+			TargetPrice: 0.0001,
+			Margin:      100,
+			Leverage:    10,
+		}).Error; err != nil {
+			t.Fatalf("failed to create stop buy order: %v", err)
+		}
+		if err := gdb.Create(&models.FXOrder{
+			ID:          limitSellID,
+			UserID:      userID,
+			GuildID:     guildID,
+			Symbol:      "USD_JPY",
+			Direction:   models.FXPositionDirectionSell,
+			OrderType:   "LIMIT",
+			TargetPrice: 145.0,
+			Margin:      100,
+			Leverage:    10,
+		}).Error; err != nil {
+			t.Fatalf("failed to create limit sell order: %v", err)
+		}
+
+		tickerCacheMu.Lock()
+		tickerCache = &TickerResponse{
+			Status: 0,
+			Data:   []TickerData{{Symbol: "USD_JPY", Ask: "150.2", Bid: "150.0", Status: "OPEN"}},
+		}
+		lastFetchTime = time.Now().Add(time.Hour)
+		tickerCacheMu.Unlock()
+
+		if err := CheckAllPositionsLiquidation(c, nil); err != nil {
+			t.Fatalf("CheckAllPositionsLiquidation failed: %v", err)
+		}
+
+		var stopBuyPos models.FXPosition
+		if err := gdb.Where("id = ?", stopBuyID).First(&stopBuyPos).Error; err != nil {
+			t.Fatalf("expected stop buy position to be created: %v", err)
+		}
+		if stopBuyPos.EntryPrice != 150.2 {
+			t.Errorf("expected STOP BUY entry price to settle at live ask 150.2, got %f", stopBuyPos.EntryPrice)
+		}
+
+		var limitSellPos models.FXPosition
+		if err := gdb.Where("id = ?", limitSellID).First(&limitSellPos).Error; err != nil {
+			t.Fatalf("expected limit sell position to be created: %v", err)
+		}
+		if limitSellPos.EntryPrice != 150.0 {
+			t.Errorf("expected LIMIT SELL entry price to settle at live bid 150.0, got %f", limitSellPos.EntryPrice)
+		}
+	})
+
+	t.Run("TP/SL closure settles at live bid/ask even across gaps", func(t *testing.T) {
+		gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+		if err != nil {
+			t.Fatalf("failed to open sqlite DB: %v", err)
+		}
+
+		for _, model := range []any{&models.User{}, &models.Guild{}, &models.Currency{}, &models.FXPosition{}, &models.FXOrder{}, &models.CurrencySeason{}, &models.CurrencySeasonUser{}} {
+			if err := createSQLiteTable(gdb, model); err != nil {
+				t.Fatalf("failed to create table for %T: %v", model, err)
+			}
+		}
+
+		dbWrapper := &database.DB{DB: gdb}
+		c := components.New(context.Background(), components.Config{}, dbWrapper)
+
+		userID := snowflake.ID(12345)
+		guildID := snowflake.ID(67890)
+		_ = gdb.Create(&models.User{ID: userID})
+		_ = gdb.Create(&models.Guild{ID: guildID})
+		_ = gdb.Create(&models.Currency{UserID: userID, GuildID: guildID, Points: 900})
+
+		// Underwater BUY position with pre-existing SL=149.99 while live bid is 140.0.
+		// PnL at live bid 140.0: 100 * 10 * (140.0/150.0 - 1.0) = -66.666 -> int64(-66).
+		// Refund = 100 - 66 = 34 -> balance = 934 (not 1000).
+		sl := 149.99
+		if err := gdb.Create(&models.FXPosition{
+			ID:            uuid.New(),
+			UserID:        userID,
+			GuildID:       guildID,
+			Symbol:        "USD_JPY",
+			Direction:     models.FXPositionDirectionBuy,
+			EntryPrice:    150.0,
+			Margin:        100,
+			InitialMargin: 100,
+			Leverage:      10,
+			StopLossPrice: &sl,
+		}).Error; err != nil {
+			t.Fatalf("failed to create position: %v", err)
+		}
+
+		tickerCacheMu.Lock()
+		tickerCache = &TickerResponse{
+			Status: 0,
+			Data:   []TickerData{{Symbol: "USD_JPY", Ask: "140.2", Bid: "140.0", Status: "OPEN"}},
+		}
+		lastFetchTime = time.Now().Add(time.Hour)
+		tickerCacheMu.Unlock()
+
+		if err := CheckAllPositionsLiquidation(c, nil); err != nil {
+			t.Fatalf("CheckAllPositionsLiquidation failed: %v", err)
+		}
+
+		var count int64
+		gdb.Model(&models.FXPosition{}).Count(&count)
+		if count != 0 {
+			t.Errorf("expected position to be closed by SL, count was %d", count)
+		}
+
+		var cur models.Currency
+		if err := gdb.Where("user_id = ? AND guild_id = ?", userID, guildID).First(&cur).Error; err != nil {
+			t.Fatalf("failed to query currency: %v", err)
+		}
+		if cur.Points != 934 {
+			t.Errorf("expected points balance to be 934 (settled at live bid 140.0), got %d", cur.Points)
+		}
+	})
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

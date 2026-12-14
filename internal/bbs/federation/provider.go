@@ -21,7 +21,6 @@ package federation
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -31,6 +30,7 @@ import (
 
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/google/uuid"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/sabafly/gobot/internal/bbs"
 )
@@ -49,6 +49,7 @@ type RemoteProvider struct {
 	capMu    sync.RWMutex
 	hasCaps  bool
 	lastCaps CapabilitiesResponse
+	capSF    singleflight.Group
 
 	metaMu      sync.RWMutex
 	metaExpires time.Time
@@ -56,7 +57,7 @@ type RemoteProvider struct {
 	boards      []bbs.Board
 	boardByID   map[uuid.UUID]bbs.Board
 
-	userTokenLocks [64]sync.Mutex
+	userTokenLocks bbs.KeyedMutex[snowflake.ID]
 }
 
 var _ bbs.Provider = (*RemoteProvider)(nil)
@@ -97,13 +98,6 @@ func (p *RemoteProvider) RemoteKey() string    { return p.cfg.Key }
 func (p *RemoteProvider) DisplayLabel() string { return p.cfg.Label }
 func (p *RemoteProvider) Client() *Client      { return p.client }
 
-func (p *RemoteProvider) userLock(userID snowflake.ID) *sync.Mutex {
-	var buf [8]byte
-	binary.LittleEndian.PutUint64(buf[:], uint64(userID))
-	idx := binary.LittleEndian.Uint64(buf[:]) % uint64(len(p.userTokenLocks))
-	return &p.userTokenLocks[idx]
-}
-
 // UpdateCapabilities applies the latest Origin /capabilities snapshot.
 func (p *RemoteProvider) UpdateCapabilities(caps CapabilitiesResponse) {
 	p.capMu.Lock()
@@ -121,12 +115,40 @@ func (p *RemoteProvider) EnsureCapabilities(ctx context.Context) (CapabilitiesRe
 	if has {
 		return cached, nil
 	}
-	fetched, err := p.client.GetCapabilities(ctx)
-	if err != nil {
+
+	if err := ctx.Err(); err != nil {
 		return CapabilitiesResponse{}, err
 	}
-	p.UpdateCapabilities(*fetched)
-	return *fetched, nil
+
+	ch := p.capSF.DoChan("capabilities", func() (any, error) {
+		p.capMu.RLock()
+		if p.hasCaps {
+			cached := p.lastCaps
+			p.capMu.RUnlock()
+			return cached, nil
+		}
+		p.capMu.RUnlock()
+
+		// Detach caller cancellation so one canceled caller does not abort
+		// the shared in-flight request for other waiters; p.client enforces
+		// its own request timeout.
+		fetched, err := p.client.GetCapabilities(context.WithoutCancel(ctx))
+		if err != nil {
+			return CapabilitiesResponse{}, err
+		}
+		p.UpdateCapabilities(*fetched)
+		return *fetched, nil
+	})
+
+	select {
+	case <-ctx.Done():
+		return CapabilitiesResponse{}, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return CapabilitiesResponse{}, res.Err
+		}
+		return res.Val.(CapabilitiesResponse), nil
+	}
 }
 
 func (p *RemoteProvider) Capabilities() bbs.ProviderCapabilities {
@@ -489,9 +511,6 @@ func (p *RemoteProvider) ensureAccessTokenForScope(ctx context.Context, userID s
 	if p.store == nil || p.cipher == nil || userID == 0 {
 		return "", nil, bbs.ErrFederationAuthRequired
 	}
-	mu := p.userLock(userID)
-	mu.Lock()
-	defer mu.Unlock()
 
 	tok, err := p.store.GetFederationUserToken(ctx, p.cfg.Key, userID)
 	if err != nil {
@@ -508,13 +527,39 @@ func (p *RemoteProvider) ensureAccessTokenForScope(ctx context.Context, userID s
 	if cErr != nil {
 		return "", nil, cErr
 	}
+
+	if (caps.PolicyVersion == "" || tok.PolicyVersion == caps.PolicyVersion) &&
+		!forceRefresh &&
+		time.Now().UTC().Add(tokenRefreshSkew).Before(tok.AccessExpiresAt) {
+		if plainAccess, dErr := p.cipher.Decrypt(tok.AccessTokenEnc); dErr == nil {
+			return plainAccess, slices.Clone(tok.Scopes), nil
+		}
+	}
+
+	initialAccessTokenEnc := tok.AccessTokenEnc
+
+	p.userTokenLocks.Lock(userID)
+	defer p.userTokenLocks.Unlock(userID)
+
+	// Re-read the local token under the per-user lock so concurrent refreshes
+	// reuse a newly persisted token and concurrent revocations are never overwritten.
+	tok, err = p.store.GetFederationUserToken(ctx, p.cfg.Key, userID)
+	if err != nil {
+		if errors.Is(err, bbs.ErrNotFound) {
+			return "", nil, bbs.ErrFederationAuthRequired
+		}
+		return "", nil, err
+	}
+	if requiredScope != "" && !tok.HasScope(requiredScope) {
+		return "", nil, errDelegationScopeMissing
+	}
 	if caps.PolicyVersion != "" && tok.PolicyVersion != caps.PolicyVersion {
 		p.deleteLocalUserToken(ctx, userID)
 		return "", nil, bbs.ErrFederationAuthRequired
 	}
 
 	now := time.Now().UTC()
-	if !forceRefresh && now.Add(tokenRefreshSkew).Before(tok.AccessExpiresAt) {
+	if (!forceRefresh || tok.AccessTokenEnc != initialAccessTokenEnc) && now.Add(tokenRefreshSkew).Before(tok.AccessExpiresAt) {
 		plainAccess, dErr := p.cipher.Decrypt(tok.AccessTokenEnc)
 		if dErr != nil {
 			p.deleteLocalUserToken(ctx, userID)
@@ -588,9 +633,8 @@ func (p *RemoteProvider) RevokeUserDelegation(ctx context.Context, userID snowfl
 	if userID == 0 {
 		return nil
 	}
-	mu := p.userLock(userID)
-	mu.Lock()
-	defer mu.Unlock()
+	p.userTokenLocks.Lock(userID)
+	defer p.userTokenLocks.Unlock(userID)
 
 	var errs []error
 	if err := p.client.RevokeUserGrant(ctx, userID); err != nil {

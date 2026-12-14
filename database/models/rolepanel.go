@@ -39,7 +39,7 @@ func (r *RolePanel) BeforeCreate(tx *gorm.DB) error {
 
 type RolePanelEdit struct {
 	ID           uuid.UUID     `gorm:"type:uuid;primary_key;"`
-	ChannelID    snowflake.ID  `gorm:"type:bigint(20)"`
+	ChannelID    snowflake.ID  `gorm:"type:bigint(20);index:idx_role_panel_edits_channel_id"`
 	EmojiAuthor  *snowflake.ID `gorm:"type:bigint(20)"`
 	Token        *string
 	SelectedRole *snowflake.ID `gorm:"type:bigint(20)"`
@@ -64,8 +64,8 @@ func (r *RolePanelEdit) BeforeCreate(tx *gorm.DB) error {
 
 type RolePanelPlaced struct {
 	ID                uuid.UUID           `gorm:"type:uuid;primary_key;"`
-	MessageID         *snowflake.ID       `gorm:"type:bigint(20)"`
-	ChannelID         snowflake.ID        `gorm:"type:bigint(20)"`
+	MessageID         *snowflake.ID       `gorm:"type:bigint(20);index:idx_role_panel_placeds_channel_message,priority:2"`
+	ChannelID         snowflake.ID        `gorm:"type:bigint(20);index:idx_role_panel_placeds_channel_message,priority:1"`
 	Type              string              `gorm:"type:varchar(20)"` // button, reaction, select_menu
 	ButtonType        discord.ButtonStyle `gorm:"default:1"`
 	ShowName          bool                `gorm:"default:false"`
