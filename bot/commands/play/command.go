@@ -11,6 +11,7 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 
 	"github.com/sabafly/gobot/bot/commands/currency"
 	"github.com/sabafly/gobot/bot/components"
@@ -214,11 +215,25 @@ func buildCommand() *generic.Command {
 					generic.PermissionDefaultString("play.high-and-low"),
 				},
 				ComponentHandler: func(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
+					id, errParse := parseHALSessionID(event.Data.CustomID())
+					if errParse != nil {
+						return errParse
+					}
+					mu := getHALLock(id)
+					mu.Lock()
+					defer mu.Unlock()
+
 					data, err1 := HALPrecondition(event)
 					if err1 != nil {
 						return err1
 					}
 					if data == nil {
+						return nil
+					}
+					if data.started {
+						if err := errors.ErrorMessage("error.play.high-and-low.expired", event); err != nil {
+							return errors.NewError(err)
+						}
 						return nil
 					}
 					gopoint, _, err := currency.GetPoint(c, event.User().ID, *event.GuildID())
@@ -255,6 +270,14 @@ func buildCommand() *generic.Command {
 					generic.PermissionDefaultString("play.high-and-low"),
 				},
 				ComponentHandler: func(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
+					id, errParse := parseHALSessionID(event.Data.CustomID())
+					if errParse != nil {
+						return errParse
+					}
+					mu := getHALLock(id)
+					mu.Lock()
+					defer mu.Unlock()
+
 					data, err1 := HALPrecondition(event)
 					if err1 != nil {
 						return err1
@@ -262,22 +285,25 @@ func buildCommand() *generic.Command {
 					if data == nil {
 						return nil
 					}
-
-					point, _, err := currency.GetPoint(c, event.User().ID, *event.GuildID())
-					if err != nil {
-						return errors.NewError(err)
-					}
-
-					if point < data.startOption.Cost {
-						if err := errors.ErrorMessage("error.play.high-and-low.insufficient_points", event,
-							errors.WithTemplate(map[string]any{"point": strconv.FormatInt(data.startOption.Cost, 10)})); err != nil {
+					if data.started {
+						if err := errors.ErrorMessage("error.play.high-and-low.expired", event); err != nil {
 							return errors.NewError(err)
 						}
 						return nil
 					}
 
-					if err := currency.AddPoint(c, event.User().ID, *event.GuildID(), -int64(data.startOption.Cost)); err != nil {
-						return errors.NewError(err)
+					txErr := c.GormDB().Transaction(func(tx *gorm.DB) error {
+						return currency.DeductPointTx(tx, event.User().ID, *event.GuildID(), data.startOption.Cost)
+					})
+					if txErr != nil {
+						if errors.Is(txErr, currency.ErrInsufficientPoints) {
+							if err := errors.ErrorMessage("error.play.high-and-low.insufficient_points", event,
+								errors.WithTemplate(map[string]any{"point": strconv.FormatInt(data.startOption.Cost, 10)})); err != nil {
+								return errors.NewError(err)
+							}
+							return nil
+						}
+						return errors.NewError(txErr)
 					}
 
 					data.Start()
@@ -297,11 +323,25 @@ func buildCommand() *generic.Command {
 					generic.PermissionDefaultString("play.high-and-low"),
 				},
 				ComponentHandler: func(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
+					id, errParse := parseHALSessionID(event.Data.CustomID())
+					if errParse != nil {
+						return errParse
+					}
+					mu := getHALLock(id)
+					mu.Lock()
+					defer mu.Unlock()
+
 					data, err := HALPrecondition(event)
 					if err != nil {
 						return err
 					}
 					if data == nil {
+						return nil
+					}
+					if !data.started {
+						if err := errors.ErrorMessage("error.play.high-and-low.expired", event); err != nil {
+							return errors.NewError(err)
+						}
 						return nil
 					}
 					finish := HALPlay(data, HALResultHigh)
@@ -322,11 +362,25 @@ func buildCommand() *generic.Command {
 					generic.PermissionDefaultString("play.high-and-low"),
 				},
 				ComponentHandler: func(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
+					id, errParse := parseHALSessionID(event.Data.CustomID())
+					if errParse != nil {
+						return errParse
+					}
+					mu := getHALLock(id)
+					mu.Lock()
+					defer mu.Unlock()
+
 					data, err := HALPrecondition(event)
 					if err != nil {
 						return err
 					}
 					if data == nil {
+						return nil
+					}
+					if !data.started {
+						if err := errors.ErrorMessage("error.play.high-and-low.expired", event); err != nil {
+							return errors.NewError(err)
+						}
 						return nil
 					}
 					finish := HALPlay(data, HALResultLow)
@@ -347,11 +401,25 @@ func buildCommand() *generic.Command {
 					generic.PermissionDefaultString("play.high-and-low"),
 				},
 				ComponentHandler: func(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
+					id, errParse := parseHALSessionID(event.Data.CustomID())
+					if errParse != nil {
+						return errParse
+					}
+					mu := getHALLock(id)
+					mu.Lock()
+					defer mu.Unlock()
+
 					data, err := HALPrecondition(event)
 					if err != nil {
 						return err
 					}
 					if data == nil {
+						return nil
+					}
+					if !data.started {
+						if err := errors.ErrorMessage("error.play.high-and-low.expired", event); err != nil {
+							return errors.NewError(err)
+						}
 						return nil
 					}
 					finish := HALPlay(data, HALResultSame)
@@ -407,11 +475,25 @@ func buildCommand() *generic.Command {
 					generic.PermissionDefaultString("play.high-and-low"),
 				},
 				ComponentHandler: func(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
+					id, errParse := parseHALSessionID(event.Data.CustomID())
+					if errParse != nil {
+						return errParse
+					}
+					mu := getHALLock(id)
+					mu.Lock()
+					defer mu.Unlock()
+
 					data, err := HALPrecondition(event)
 					if err != nil {
 						return err
 					}
 					if data == nil {
+						return nil
+					}
+					if !data.started {
+						if err := errors.ErrorMessage("error.play.high-and-low.expired", event); err != nil {
+							return errors.NewError(err)
+						}
 						return nil
 					}
 					return HALFinish(c, *data, HALFinishStatePayout, event.User().ID, *event.GuildID(), event)
