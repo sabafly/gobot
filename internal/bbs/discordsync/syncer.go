@@ -873,7 +873,11 @@ func (s *Syncer) mirrorPostToMount(
 
 	mountLocale := s.resolveMountLocaleWithFallback(ctx, client, mount, locale)
 
-	resolveURL := s.guildURLResolver(ctx, thread.ID, mount.GuildID, mirror.DiscordThreadID)
+	var preloadAnchors []uint32
+	if !post.Abone {
+		preloadAnchors = bbs.ExtractAnchors(post.Body, thread.Rules.Normalize().MaxRes)
+	}
+	resolveURL := s.guildURLResolver(ctx, thread.ID, mount.GuildID, mirror.DiscordThreadID, preloadAnchors...)
 	msgCreate := RenderPostMessageCreate(post, thread, resolveURL, mountLocale)
 	if err := s.Validator.ValidateMessageCreate(msgCreate); err != nil {
 		return 0, 0, err
@@ -1074,7 +1078,7 @@ func (s *Syncer) processAnchorJob(discordThreadID snowflake.ID, job anchorItem) 
 	if err != nil {
 		return
 	}
-	resolveURL := s.guildURLResolver(ctx, job.thread.ID, job.guildID, discordThreadID)
+	maxRes := job.thread.Rules.Normalize().MaxRes
 	muLock := s.threadEditMutex(discordThreadID)
 	for _, resNum := range job.resNums {
 		func() {
@@ -1091,6 +1095,8 @@ func (s *Syncer) processAnchorJob(discordThreadID snowflake.ID, job anchorItem) 
 			if err != nil {
 				return
 			}
+			preloadAnchors := bbs.ExtractAnchors(post.Body, maxRes)
+			resolveURL := s.guildURLResolver(ctx, job.thread.ID, job.guildID, discordThreadID, preloadAnchors...)
 			mu := RenderPostMessageUpdate(*post, job.thread, resolveURL, job.locale)
 			if err := s.Validator.ValidateMessageUpdate(mu, true); err != nil {
 				return
@@ -1538,10 +1544,24 @@ func CanSendDMToUser(ctx context.Context, gdb *database.DB, userID snowflake.ID)
 	return u.DMEnabled
 }
 
-func (s *Syncer) guildURLResolver(ctx context.Context, threadID uuid.UUID, guildID snowflake.ID, discordThreadID snowflake.ID) func(resNum uint32) (string, bool) {
+func (s *Syncer) guildURLResolver(ctx context.Context, threadID uuid.UUID, guildID snowflake.ID, discordThreadID snowflake.ID, preload ...uint32) func(resNum uint32) (string, bool) {
 	var mu sync.Mutex
-	cache := make(map[uint32]string)
+	cache := make(map[uint32]string, len(preload))
 	missed := make(map[uint32]bool)
+	if len(preload) > 0 {
+		if mirrors, err := s.Service.Store.ListPostMirrorsByResNumbersAndGuild(ctx, threadID, preload, guildID); err == nil {
+			for _, resNum := range preload {
+				if resNum == 0 {
+					continue
+				}
+				if pm, ok := mirrors[resNum]; ok && pm.DiscordMessageID != 0 {
+					cache[resNum] = discord.MessageURL(guildID, discordThreadID, pm.DiscordMessageID)
+				} else {
+					missed[resNum] = true
+				}
+			}
+		}
+	}
 	return func(resNum uint32) (string, bool) {
 		mu.Lock()
 		if u, ok := cache[resNum]; ok {
