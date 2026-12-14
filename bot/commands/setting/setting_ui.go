@@ -706,19 +706,10 @@ func handleOpenNoticeMessageModal(isUp bool) func(c *components.Components, even
 	}
 }
 
-func handleNoticeMessageModalSubmit(isUp bool) generic.ModalHandler {
+func handleNoticeMessageModalSubmit(isUp bool) func(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
 	return func(c *components.Components, event *events.ModalSubmitInteractionCreate) errors.Error {
 		if event.GuildID() == nil {
 			return errors.NewError(stderrors.New("guild only"))
-		}
-		permNode := "setting.bump.message"
-		if isUp {
-			permNode = "setting.up.message"
-		}
-		perms := []generic.Permission{generic.PermissionString(permNode)}
-		if !generic.CheckEventPermission(c.Ctx(), event, c, perms, discord.PermissionManageGuild) {
-			_ = generic.NoPermissionMessage(event, perms)
-			return nil
 		}
 		g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
 		if err != nil {
