@@ -24,10 +24,12 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/pprof"
 	"net/url"
 	"os"
 	"os/signal"
@@ -65,8 +67,6 @@ import (
 	"github.com/sabafly/gobot/internal/discordutil"
 	"github.com/sabafly/gobot/internal/emoji"
 	"github.com/sabafly/gobot/internal/i18n"
-
-	_ "net/http/pprof"
 )
 
 var cmd = &cobra.Command{
@@ -77,14 +77,18 @@ var cmd = &cobra.Command{
 	},
 }
 
+const defaultPprofAddr = "127.0.0.1:6060"
+
 func init() {
 	cmd.Flags().BoolVarP(&usePprof, "pprof", "p", false, "pprofを有効にする")
+	cmd.Flags().StringVar(&pprofAddr, "pprof-addr", defaultPprofAddr, "pprofのリッスンアドレス")
 	cmd.Flags().BoolVarP(&isDebug, "debug", "d", false, "デバッグモードを有効にする")
 }
 
 var (
-	usePprof bool
-	isDebug  bool
+	usePprof  bool
+	pprofAddr string
+	isDebug   bool
 )
 
 func Command() *cobra.Command {
@@ -111,18 +115,64 @@ func (l LogLevel) Level() slog.Level {
 	return slog.LevelInfo
 }
 
+func newPprofServer(addr string) *http.Server {
+	if strings.TrimSpace(addr) == "" {
+		addr = defaultPprofAddr
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	return &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+}
+
+func servePprof(ctx context.Context, srv *http.Server) error {
+	errCh := make(chan error, 1)
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return srv.Shutdown(shutCtx)
+	}
+}
+
 func run() error {
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
+
+	var pprofDone chan struct{}
+	defer func() {
+		cancel()
+		if pprofDone != nil {
+			<-pprofDone
+		}
+	}()
+
 	if usePprof {
-		slog.Info("pprofが有効になっています")
+		pprofSrv := newPprofServer(pprofAddr)
+		slog.Info("pprofが有効になっています", slog.String("addr", pprofSrv.Addr))
+		pprofDone = make(chan struct{})
 		go func() {
-			if err := http.ListenAndServe(":6060", nil); err != nil {
+			defer close(pprofDone)
+			if err := servePprof(ctx, pprofSrv); err != nil {
 				slog.Error("pprofを起動できません", slog.Any("error", err))
 			}
 		}()
 	}
-
-	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
-	defer cancel()
 
 	startedAt := time.Now().UTC()
 	logHub := admin.NewLogHub(0)
