@@ -81,23 +81,53 @@ func LocaleDisplayName(locale discord.Locale) string {
 	}
 }
 
+var templateFuncs = template.FuncMap{
+	"div": func(n float64, d float64) float64 {
+		return n / d
+	},
+	"mul": func(n float64, d float64) float64 {
+		return n * d
+	},
+	"add": func(n float64, d float64) float64 {
+		return n + d
+	},
+	"sub": func(n float64, d float64) float64 {
+		return n - d
+	},
+}
+
 func newTemplate(name string) *template.Template {
 	return template.New(name).
 		Option("missingkey=error").
-		Funcs(template.FuncMap{
-			"div": func(n float64, d float64) float64 {
-				return n / d
-			},
-			"mul": func(n float64, d float64) float64 {
-				return n * d
-			},
-			"add": func(n float64, d float64) float64 {
-				return n + d
-			},
-			"sub": func(n float64, d float64) float64 {
-				return n - d
-			},
-		})
+		Funcs(templateFuncs)
+}
+
+type compiledString struct {
+	raw  string
+	tmpl *template.Template
+	err  error
+}
+
+func compileString(s string) compiledString {
+	if !strings.Contains(s, "{{") {
+		return compiledString{raw: s}
+	}
+	tmpl, err := newTemplate("translate").Parse(s)
+	if err != nil {
+		return compiledString{raw: s, err: err}
+	}
+	return compiledString{raw: s, tmpl: tmpl}
+}
+
+func lookupCompiledString(lv *LocalizedValues, key string) (compiledString, bool) {
+	if lv.compiled != nil {
+		entry, ok := lv.compiled[key]
+		return entry, ok
+	}
+	if value, ok := lv.Strings[key]; ok {
+		return compileString(value), true
+	}
+	return compiledString{}, false
 }
 
 func TranslateText(locale discord.Locale, key string, args ...any) string {
@@ -105,49 +135,53 @@ func TranslateText(locale discord.Locale, key string, args ...any) string {
 		locale = defaultLocale
 	}
 
-	var parseString string
+	var entry compiledString
 	found := false
 	if localeValues, exists := globalLocales[locale]; exists {
-		if value, exists := localeValues.Strings[key]; exists {
-			parseString = value
+		if e, exists := lookupCompiledString(localeValues, key); exists {
+			entry = e
 			found = true
 		}
 	}
 	if !found && locale == discord.LocaleEnglishGB {
 		if localeValues, exists := globalLocales[discord.LocaleEnglishUS]; exists {
-			if value, exists := localeValues.Strings[key]; exists {
-				parseString = value
+			if e, exists := lookupCompiledString(localeValues, key); exists {
+				entry = e
 				found = true
 			}
 		}
 	}
 	if !found {
 		if defaultValues, exists := globalLocales[defaultLocale]; exists {
-			if value, exists := defaultValues.Strings[key]; exists {
-				parseString = value
+			if e, exists := lookupCompiledString(defaultValues, key); exists {
+				entry = e
 				found = true
 			}
 		}
 	}
 	if !found {
-		parseString = key // Fallback to the key itself if no translation is found
 		slog.Warn("TranslateText: no translation found", "key", key, "locale", locale)
+		return key // Fallback to the key itself if no translation is found
 	}
 
-	tmpl := newTemplate("translate")
-	if _, err := tmpl.Parse(parseString); err != nil {
-		slog.Error("TranslateText: failed to parse template", "key", key, "locale", locale, "error", err)
+	if entry.err != nil {
+		slog.Error("TranslateText: failed to parse template", "key", key, "locale", locale, "error", entry.err)
 		return key // Fallback to the key itself if template parsing fails
 	}
 
+	if entry.tmpl == nil {
+		return entry.raw
+	}
+
 	var sb strings.Builder
+	sb.Grow(len(entry.raw))
 	var data any
 	if len(args) == 1 {
 		data = args[0]
 	} else if len(args) > 1 {
 		data = args
 	}
-	if err := tmpl.Execute(&sb, data); err != nil {
+	if err := entry.tmpl.Execute(&sb, data); err != nil {
 		slog.Error("TranslateText: failed to execute template", "key", key, "locale", locale, "error", err)
 		return key // Fallback to the key itself if template execution fails
 	}
@@ -235,6 +269,7 @@ func TranslateLayout(locale discord.Locale, key string) []LayoutComponent {
 // LoadLocales loads all locales from the specified directory.
 func LoadLocales(dir string) error {
 	globalLocales = make(map[discord.Locale]*LocalizedValues, 0)
+	componentTemplateCache.Clear()
 	files, err := os.ReadDir(dir)
 	if err != nil {
 		return err
@@ -297,6 +332,7 @@ func loadLocale(file *os.File) (*LocalizedValues, error) {
 		Locale:     locale.Locale,
 		Components: make(map[string][]Component, len(locale.Components)),
 		Strings:    make(map[string]string, len(locale.Strings)),
+		compiled:   make(map[string]compiledString, len(locale.Strings)),
 	}
 
 	for key, value := range locale.Components {
@@ -308,6 +344,9 @@ func loadLocale(file *os.File) (*LocalizedValues, error) {
 	}
 
 	maps.Copy(result.Strings, locale.Strings)
+	for key, value := range locale.Strings {
+		result.compiled[key] = compileString(value)
+	}
 
 	return result, nil
 }
@@ -316,4 +355,5 @@ type LocalizedValues struct {
 	Locale     discord.Locale
 	Components map[string][]Component
 	Strings    map[string]string
+	compiled   map[string]compiledString
 }

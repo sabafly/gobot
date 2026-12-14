@@ -497,3 +497,350 @@ func TestChinchiro_ConcurrentStartDeductsOnce(t *testing.T) {
 		t.Errorf("expected host points to be 500 (single liability debit of 500), got %d", hostCur.Points)
 	}
 }
+
+func TestChinchiro_ConcurrentKidsRollSettlesOnce(t *testing.T) {
+	origRoll := rollChinchiroDices
+	rollChinchiroDices = func() []int { return []int{3, 3, 5} } // 5の目 (score=5, mult=1)
+	t.Cleanup(func() { rollChinchiroDices = origRoll })
+
+	dbPath := filepath.Join(t.TempDir(), "chinchiro_kids_roll.db")
+	gdb, err := gorm.Open(sqlite.Open(dbPath+"?_journal_mode=WAL&_busy_timeout=5000"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed to open sqlite DB: %v", err)
+	}
+
+	for _, model := range []any{&models.User{}, &models.Guild{}, &models.Currency{}, &models.CurrencyConfig{}, &models.ChinchiroSession{}, &models.ChinchiroPlayer{}, &models.CurrencySeason{}, &models.CurrencySeasonUser{}} {
+		if err := createSQLiteTable(gdb, model); err != nil {
+			t.Fatalf("failed to create table for %T: %v", model, err)
+		}
+	}
+
+	dbWrapper := &database.DB{DB: gdb}
+	c := components.New(context.Background(), components.Config{}, dbWrapper)
+
+	guildID := snowflake.ID(9999)
+	hostID := snowflake.ID(1111)
+	kidID := snowflake.ID(2222)
+	bet := int64(100) // maxLiability = 500, total escrowed = 600
+
+	_ = gdb.Create(&models.Guild{ID: guildID})
+	_ = gdb.Create(&models.User{ID: hostID})
+	_ = gdb.Create(&models.User{ID: kidID})
+	_ = gdb.Create(&models.Currency{UserID: hostID, GuildID: guildID, Points: 0})
+	_ = gdb.Create(&models.Currency{UserID: kidID, GuildID: guildID, Points: 0})
+
+	sessionID := uuid.New()
+	if err := gdb.Create(&models.ChinchiroSession{
+		ID:                 sessionID,
+		GuildID:            guildID,
+		HostUserID:         hostID,
+		Bet:                bet,
+		State:              models.ChinchiroStateKidsRolling,
+		HostDices:          "2,2,4",
+		HostRollCount:      1,
+		HostPoint:          4, // Host has 4, Kid rolls 5 => Kid wins 1x (gets 200), Host gets 400
+		CurrentHostIndex:   1, // Final round with 2 players
+		CurrentPlayerIndex: 0,
+	}).Error; err != nil {
+		t.Fatalf("failed to create session: %v", err)
+	}
+	_ = gdb.Create(&models.ChinchiroPlayer{SessionID: sessionID, UserID: hostID, IsHost: true})
+	_ = gdb.Create(&models.ChinchiroPlayer{SessionID: sessionID, UserID: kidID, IsHost: false})
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(4)
+	for i := 0; i < 4; i++ {
+		ev := makeVerifyButtonEvent(t, guildID, kidID, "play:chinchiro_roll:"+sessionID.String())
+		go func(e *events.ComponentInteractionCreate) {
+			defer wg.Done()
+			<-start
+			_ = ChinchiroRollHandler(c, e)
+		}(ev)
+	}
+	close(start)
+	wg.Wait()
+
+	var hostCur, kidCur models.Currency
+	if err := gdb.Where("user_id = ? AND guild_id = ?", hostID, guildID).First(&hostCur).Error; err != nil {
+		t.Fatalf("failed to fetch host currency: %v", err)
+	}
+	if err := gdb.Where("user_id = ? AND guild_id = ?", kidID, guildID).First(&kidCur).Error; err != nil {
+		t.Fatalf("failed to fetch kid currency: %v", err)
+	}
+	if hostCur.Points+kidCur.Points != 600 {
+		t.Errorf("expected total points to be 600 (single payout of maxLiability + bet), got host=%d kid=%d total=%d",
+			hostCur.Points, kidCur.Points, hostCur.Points+kidCur.Points)
+	}
+	if hostCur.Points != 400 || kidCur.Points != 200 {
+		t.Errorf("expected host=400 and kid=200, got host=%d kid=%d", hostCur.Points, kidCur.Points)
+	}
+
+	var dbSession models.ChinchiroSession
+	if err := gdb.Where("id = ?", sessionID).First(&dbSession).Error; err != nil {
+		t.Fatalf("failed to fetch session: %v", err)
+	}
+	if dbSession.State != models.ChinchiroStateFinished {
+		t.Errorf("expected session state to be FINISHED, got %s", dbSession.State)
+	}
+}
+
+func TestChinchiro_ConcurrentHostInstantRollSettlesOnce(t *testing.T) {
+	tests := []struct {
+		name         string
+		dices        []int
+		wantHostPts  int64
+		wantKidPts   int64
+		wantTotalPts int64
+	}{
+		{
+			name:         "instant win Pinzoro",
+			dices:        []int{1, 1, 1},
+			wantHostPts:  600, // maxLiability (500) + kid bet (100)
+			wantKidPts:   0,
+			wantTotalPts: 600,
+		},
+		{
+			name:         "instant loss Hifumi",
+			dices:        []int{1, 2, 3},
+			wantHostPts:  300, // maxLiability (500) - 2*bet (200)
+			wantKidPts:   300, // bet (100) + 2*bet (200)
+			wantTotalPts: 600,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			origRoll := rollChinchiroDices
+			rollChinchiroDices = func() []int {
+				out := make([]int, len(tt.dices))
+				copy(out, tt.dices)
+				return out
+			}
+			t.Cleanup(func() { rollChinchiroDices = origRoll })
+
+			dbPath := filepath.Join(t.TempDir(), "chinchiro_host_instant.db")
+			gdb, err := gorm.Open(sqlite.Open(dbPath+"?_journal_mode=WAL&_busy_timeout=5000"), &gorm.Config{})
+			if err != nil {
+				t.Fatalf("failed to open sqlite DB: %v", err)
+			}
+
+			for _, model := range []any{&models.User{}, &models.Guild{}, &models.Currency{}, &models.CurrencyConfig{}, &models.ChinchiroSession{}, &models.ChinchiroPlayer{}, &models.CurrencySeason{}, &models.CurrencySeasonUser{}} {
+				if err := createSQLiteTable(gdb, model); err != nil {
+					t.Fatalf("failed to create table for %T: %v", model, err)
+				}
+			}
+
+			dbWrapper := &database.DB{DB: gdb}
+			c := components.New(context.Background(), components.Config{}, dbWrapper)
+
+			guildID := snowflake.ID(9999)
+			hostID := snowflake.ID(1111)
+			kidID := snowflake.ID(2222)
+			bet := int64(100) // maxLiability = 500, total escrowed = 600
+
+			_ = gdb.Create(&models.Guild{ID: guildID})
+			_ = gdb.Create(&models.User{ID: hostID})
+			_ = gdb.Create(&models.User{ID: kidID})
+			_ = gdb.Create(&models.Currency{UserID: hostID, GuildID: guildID, Points: 0})
+			_ = gdb.Create(&models.Currency{UserID: kidID, GuildID: guildID, Points: 0})
+
+			sessionID := uuid.New()
+			if err := gdb.Create(&models.ChinchiroSession{
+				ID:               sessionID,
+				GuildID:          guildID,
+				HostUserID:       hostID,
+				Bet:              bet,
+				State:            models.ChinchiroStateHostRolling,
+				CurrentHostIndex: 1, // Final round with 2 players
+			}).Error; err != nil {
+				t.Fatalf("failed to create session: %v", err)
+			}
+			_ = gdb.Create(&models.ChinchiroPlayer{SessionID: sessionID, UserID: hostID, IsHost: true})
+			_ = gdb.Create(&models.ChinchiroPlayer{SessionID: sessionID, UserID: kidID, IsHost: false})
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(4)
+			for i := 0; i < 4; i++ {
+				ev := makeVerifyButtonEvent(t, guildID, hostID, "play:chinchiro_roll:"+sessionID.String())
+				go func(e *events.ComponentInteractionCreate) {
+					defer wg.Done()
+					<-start
+					_ = ChinchiroRollHandler(c, e)
+				}(ev)
+			}
+			close(start)
+			wg.Wait()
+
+			var hostCur, kidCur models.Currency
+			if err := gdb.Where("user_id = ? AND guild_id = ?", hostID, guildID).First(&hostCur).Error; err != nil {
+				t.Fatalf("failed to fetch host currency: %v", err)
+			}
+			if err := gdb.Where("user_id = ? AND guild_id = ?", kidID, guildID).First(&kidCur).Error; err != nil {
+				t.Fatalf("failed to fetch kid currency: %v", err)
+			}
+			if hostCur.Points+kidCur.Points != tt.wantTotalPts {
+				t.Errorf("expected total points to be %d, got host=%d kid=%d total=%d",
+					tt.wantTotalPts, hostCur.Points, kidCur.Points, hostCur.Points+kidCur.Points)
+			}
+			if hostCur.Points != tt.wantHostPts || kidCur.Points != tt.wantKidPts {
+				t.Errorf("expected host=%d and kid=%d, got host=%d kid=%d",
+					tt.wantHostPts, tt.wantKidPts, hostCur.Points, kidCur.Points)
+			}
+
+			var dbSession models.ChinchiroSession
+			if err := gdb.Where("id = ?", sessionID).First(&dbSession).Error; err != nil {
+				t.Fatalf("failed to fetch session: %v", err)
+			}
+			if dbSession.State != models.ChinchiroStateFinished {
+				t.Errorf("expected session state to be FINISHED, got %s", dbSession.State)
+			}
+		})
+	}
+}
+
+func TestChinchiro_ConcurrentMenashiRollGuarded(t *testing.T) {
+	origRoll := rollChinchiroDices
+	rollChinchiroDices = func() []int { return []int{1, 4, 6} } // 目なし (score=0, mult=0)
+	t.Cleanup(func() { rollChinchiroDices = origRoll })
+
+	t.Run("host menashi roll count bounded", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "chinchiro_host_menashi.db")
+		gdb, err := gorm.Open(sqlite.Open(dbPath+"?_journal_mode=WAL&_busy_timeout=5000"), &gorm.Config{})
+		if err != nil {
+			t.Fatalf("failed to open sqlite DB: %v", err)
+		}
+
+		for _, model := range []any{&models.User{}, &models.Guild{}, &models.Currency{}, &models.CurrencyConfig{}, &models.ChinchiroSession{}, &models.ChinchiroPlayer{}, &models.CurrencySeason{}, &models.CurrencySeasonUser{}} {
+			if err := createSQLiteTable(gdb, model); err != nil {
+				t.Fatalf("failed to create table for %T: %v", model, err)
+			}
+		}
+
+		dbWrapper := &database.DB{DB: gdb}
+		c := components.New(context.Background(), components.Config{}, dbWrapper)
+
+		guildID := snowflake.ID(9999)
+		hostID := snowflake.ID(1111)
+		kidID := snowflake.ID(2222)
+
+		_ = gdb.Create(&models.Guild{ID: guildID})
+		_ = gdb.Create(&models.User{ID: hostID})
+		_ = gdb.Create(&models.User{ID: kidID})
+
+		sessionID := uuid.New()
+		_ = gdb.Create(&models.ChinchiroSession{
+			ID:               sessionID,
+			GuildID:          guildID,
+			HostUserID:       hostID,
+			Bet:              100,
+			State:            models.ChinchiroStateHostRolling,
+			HostRollCount:    2, // Next roll is the 3rd roll -> transitions to KidsRolling
+			CurrentHostIndex: 0,
+		})
+		_ = gdb.Create(&models.ChinchiroPlayer{SessionID: sessionID, UserID: hostID, IsHost: true})
+		_ = gdb.Create(&models.ChinchiroPlayer{SessionID: sessionID, UserID: kidID, IsHost: false})
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(4)
+		for i := 0; i < 4; i++ {
+			ev := makeVerifyButtonEvent(t, guildID, hostID, "play:chinchiro_roll:"+sessionID.String())
+			go func(e *events.ComponentInteractionCreate) {
+				defer wg.Done()
+				<-start
+				_ = ChinchiroRollHandler(c, e)
+			}(ev)
+		}
+		close(start)
+		wg.Wait()
+
+		var dbSession models.ChinchiroSession
+		if err := gdb.Where("id = ?", sessionID).First(&dbSession).Error; err != nil {
+			t.Fatalf("failed to fetch session: %v", err)
+		}
+		if dbSession.HostRollCount != 3 {
+			t.Errorf("expected HostRollCount to be 3, got %d", dbSession.HostRollCount)
+		}
+		if dbSession.State != models.ChinchiroStateKidsRolling {
+			t.Errorf("expected state to be KIDS_ROLLING, got %s", dbSession.State)
+		}
+	})
+
+	t.Run("kid third menashi roll settles once", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "chinchiro_kid_menashi.db")
+		gdb, err := gorm.Open(sqlite.Open(dbPath+"?_journal_mode=WAL&_busy_timeout=5000"), &gorm.Config{})
+		if err != nil {
+			t.Fatalf("failed to open sqlite DB: %v", err)
+		}
+
+		for _, model := range []any{&models.User{}, &models.Guild{}, &models.Currency{}, &models.CurrencyConfig{}, &models.ChinchiroSession{}, &models.ChinchiroPlayer{}, &models.CurrencySeason{}, &models.CurrencySeasonUser{}} {
+			if err := createSQLiteTable(gdb, model); err != nil {
+				t.Fatalf("failed to create table for %T: %v", model, err)
+			}
+		}
+
+		dbWrapper := &database.DB{DB: gdb}
+		c := components.New(context.Background(), components.Config{}, dbWrapper)
+
+		guildID := snowflake.ID(9999)
+		hostID := snowflake.ID(1111)
+		kidID := snowflake.ID(2222)
+
+		_ = gdb.Create(&models.Guild{ID: guildID})
+		_ = gdb.Create(&models.User{ID: hostID})
+		_ = gdb.Create(&models.User{ID: kidID})
+		_ = gdb.Create(&models.Currency{UserID: hostID, GuildID: guildID, Points: 0})
+		_ = gdb.Create(&models.Currency{UserID: kidID, GuildID: guildID, Points: 0})
+
+		sessionID := uuid.New()
+		_ = gdb.Create(&models.ChinchiroSession{
+			ID:                 sessionID,
+			GuildID:            guildID,
+			HostUserID:         hostID,
+			Bet:                100,
+			State:              models.ChinchiroStateKidsRolling,
+			HostPoint:          4,
+			HostRollCount:      1,
+			CurrentHostIndex:   1,
+			CurrentPlayerIndex: 0,
+		})
+		_ = gdb.Create(&models.ChinchiroPlayer{SessionID: sessionID, UserID: hostID, IsHost: true})
+		_ = gdb.Create(&models.ChinchiroPlayer{SessionID: sessionID, UserID: kidID, IsHost: false, RollCount: 2})
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(4)
+		for i := 0; i < 4; i++ {
+			ev := makeVerifyButtonEvent(t, guildID, kidID, "play:chinchiro_roll:"+sessionID.String())
+			go func(e *events.ComponentInteractionCreate) {
+				defer wg.Done()
+				<-start
+				_ = ChinchiroRollHandler(c, e)
+			}(ev)
+		}
+		close(start)
+		wg.Wait()
+
+		var hostCur, kidCur models.Currency
+		_ = gdb.Where("user_id = ? AND guild_id = ?", hostID, guildID).First(&hostCur)
+		_ = gdb.Where("user_id = ? AND guild_id = ?", kidID, guildID).First(&kidCur)
+		if hostCur.Points+kidCur.Points != 600 {
+			t.Errorf("expected total points to be 600, got host=%d kid=%d total=%d",
+				hostCur.Points, kidCur.Points, hostCur.Points+kidCur.Points)
+		}
+		if hostCur.Points != 600 || kidCur.Points != 0 {
+			t.Errorf("expected host=600 and kid=0 (kid Menashi loses to host 4), got host=%d kid=%d",
+				hostCur.Points, kidCur.Points)
+		}
+
+		var dbSession models.ChinchiroSession
+		if err := gdb.Where("id = ?", sessionID).First(&dbSession).Error; err != nil {
+			t.Fatalf("failed to fetch session: %v", err)
+		}
+		if dbSession.State != models.ChinchiroStateFinished {
+			t.Errorf("expected session state to be FINISHED, got %s", dbSession.State)
+		}
+	})
+}
