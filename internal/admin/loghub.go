@@ -41,6 +41,8 @@ type LogHub struct {
 	mu              sync.RWMutex
 	cap             int
 	entries         []LogEntry
+	head            int
+	count           int
 	nextSeq         uint64
 	subs            map[uint64]chan LogEntry
 	nextSub         uint64
@@ -207,10 +209,18 @@ func (h *LogHub) SetCapacity(capacity int) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.cap = capacity
-	if len(h.entries) > capacity {
-		h.entries = append([]LogEntry(nil), h.entries[len(h.entries)-capacity:]...)
+	if h.count > capacity || h.head != 0 {
+		keep := min(h.count, capacity)
+		next := make([]LogEntry, keep)
+		start := h.count - keep
+		for i := range keep {
+			next[i] = h.entries[(h.head+start+i)%len(h.entries)]
+		}
+		h.entries = next
+		h.head = 0
+		h.count = len(h.entries)
 	}
+	h.cap = capacity
 }
 
 // Stats returns the current buffered entry count and configured capacity.
@@ -220,7 +230,7 @@ func (h *LogHub) Stats() (count int, capacity int) {
 	}
 	h.mu.RLock()
 	defer h.mu.RUnlock()
-	return len(h.entries), h.cap
+	return h.count, h.cap
 }
 
 // Append records entry into the ring buffer and delivers it non-blockingly to active subscribers.
@@ -235,10 +245,11 @@ func (h *LogHub) Append(entry LogEntry) LogEntry {
 	entry.Seq = h.nextSeq
 	h.nextSeq++
 	if len(h.entries) >= h.cap {
-		copy(h.entries, h.entries[1:])
-		h.entries[len(h.entries)-1] = entry
+		h.entries[h.head] = entry
+		h.head = (h.head + 1) % h.cap
 	} else {
 		h.entries = append(h.entries, entry)
+		h.count++
 	}
 	for _, ch := range h.subs {
 		select {
@@ -270,7 +281,8 @@ func (h *LogHub) List(filter LogFilter) ([]LogEntry, uint64) {
 	defer h.mu.RUnlock()
 
 	var matched []LogEntry
-	for _, e := range h.entries {
+	for i := range h.count {
+		e := h.entries[(h.head+i)%len(h.entries)]
 		if e.Seq <= filter.AfterSeq {
 			continue
 		}
