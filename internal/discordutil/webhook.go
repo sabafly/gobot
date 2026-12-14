@@ -23,6 +23,8 @@ package discordutil
 import (
 	"errors"
 	"log/slog"
+	"net/http"
+	"sync"
 
 	"github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/discord"
@@ -35,6 +37,129 @@ var (
 	WebhookDefaultAvatar *discord.Icon = nil
 	ErrUnsupportedType                 = errors.New("unsupported channel type")
 )
+
+type webhookCacheKey struct {
+	applicationID snowflake.ID
+	channelID     snowflake.ID
+}
+
+type webhookCall struct {
+	done    chan struct{}
+	webhook discord.IncomingWebhook
+	err     error
+}
+
+type webhookCache struct {
+	mu       sync.Mutex
+	entries  map[webhookCacheKey]discord.IncomingWebhook
+	inFlight map[webhookCacheKey]*webhookCall
+}
+
+var defaultWebhookCache = &webhookCache{
+	entries:  make(map[webhookCacheKey]discord.IncomingWebhook),
+	inFlight: make(map[webhookCacheKey]*webhookCall),
+}
+
+// InvalidateWebhookCache evicts any cached webhook entry for the given
+// application ID and owning channel ID.
+func InvalidateWebhookCache(applicationID, channelID snowflake.ID) {
+	defaultWebhookCache.invalidate(webhookCacheKey{
+		applicationID: applicationID,
+		channelID:     channelID,
+	})
+}
+
+func (c *webhookCache) invalidate(key webhookCacheKey) {
+	c.mu.Lock()
+	delete(c.entries, key)
+	delete(c.inFlight, key)
+	c.mu.Unlock()
+}
+
+func (c *webhookCache) invalidateIfMatch(key webhookCacheKey, stale discord.IncomingWebhook) {
+	c.mu.Lock()
+	if cached, ok := c.entries[key]; ok && cached.ID() == stale.ID() && cached.Token == stale.Token {
+		delete(c.entries, key)
+	}
+	c.mu.Unlock()
+}
+
+func (c *webhookCache) getOrFetch(client *bot.Client, channelID snowflake.ID) (discord.IncomingWebhook, error) {
+	key := webhookCacheKey{
+		applicationID: client.ApplicationID,
+		channelID:     channelID,
+	}
+
+	c.mu.Lock()
+	if wh, ok := c.entries[key]; ok {
+		c.mu.Unlock()
+		return wh, nil
+	}
+	if call, ok := c.inFlight[key]; ok {
+		c.mu.Unlock()
+		<-call.done
+		return call.webhook, call.err
+	}
+	call := &webhookCall{done: make(chan struct{})}
+	c.inFlight[key] = call
+	c.mu.Unlock()
+
+	wh, err := fetchOrCreateWebhook(client, channelID)
+
+	c.mu.Lock()
+	if c.inFlight[key] == call {
+		delete(c.inFlight, key)
+		if err == nil {
+			c.entries[key] = wh
+		}
+	}
+	c.mu.Unlock()
+
+	call.webhook = wh
+	call.err = err
+	close(call.done)
+
+	return wh, err
+}
+
+func fetchOrCreateWebhook(client *bot.Client, channelID snowflake.ID) (discord.IncomingWebhook, error) {
+	webhooks, err := client.Rest.GetWebhooks(channelID)
+	if err != nil {
+		return discord.IncomingWebhook{}, err
+	}
+
+	for _, webhook := range webhooks {
+		if webhook.Type() == discord.WebhookTypeIncoming {
+			if incoming, ok := webhook.(discord.IncomingWebhook); ok && incoming.User.ID == client.ApplicationID {
+				return incoming, nil
+			}
+		}
+	}
+
+	webhook, err := client.Rest.CreateWebhook(channelID, discord.WebhookCreate{
+		Name:   WebhookDefaultName,
+		Avatar: WebhookDefaultAvatar,
+	})
+	if err != nil {
+		return discord.IncomingWebhook{}, err
+	}
+	return *webhook, nil
+}
+
+func isStaleWebhookError(err error) bool {
+	var restErr *rest.Error
+	if !errors.As(err, &restErr) || restErr == nil {
+		return false
+	}
+	switch restErr.Code {
+	case rest.JSONErrorCodeUnknownWebhook, rest.JSONErrorCodeInvalidWebhookToken:
+		return true
+	}
+	if restErr.Code == 0 && restErr.Response != nil {
+		return restErr.Response.StatusCode == http.StatusNotFound || restErr.Response.StatusCode == http.StatusUnauthorized
+	}
+	return false
+}
 
 type Messenger interface {
 	Send(message MessageBuilder) (*discord.Message, error)
@@ -103,136 +228,194 @@ func (w *webhookManagerImpl) GetWebhook(channel discord.Channel) (discord.Webhoo
 }
 
 func NewChannelWebhookMessenger(client *bot.Client, channelID snowflake.ID) (WebhookMessenger, error) {
-	webhooks, err := client.Rest.GetWebhooks(channelID)
+	webhook, err := defaultWebhookCache.getOrFetch(client, channelID)
 	if err != nil {
 		return nil, err
 	}
-
-	for _, webhook := range webhooks {
-		if webhook.Type() == discord.WebhookTypeIncoming && webhook.(discord.IncomingWebhook).User.ID == client.ApplicationID {
-			return channelWebhookMessenger{channelID: channelID, webhook: webhook.(discord.IncomingWebhook), client: client}, nil
-		}
-	}
-
-	webhook, err := client.Rest.CreateWebhook(channelID, discord.WebhookCreate{
-		Name:   WebhookDefaultName,
-		Avatar: WebhookDefaultAvatar,
-	})
-	if err != nil {
-		return nil, err
-	}
-	return channelWebhookMessenger{channelID: channelID, webhook: *webhook, client: client}, nil
+	return &channelWebhookMessenger{channelID: channelID, webhook: webhook, client: client}, nil
 }
 
 type channelWebhookMessenger struct {
+	mu        sync.RWMutex
 	channelID snowflake.ID
 	webhook   discord.IncomingWebhook
 	client    *bot.Client
 }
 
-func (c channelWebhookMessenger) SendWebhook(message MessageBuilder, username, avatarURL, threadName string) (*discord.Message, error) {
-	create := message.BuildWebhookCreate(username, avatarURL, threadName)
-	return c.client.Rest.CreateWebhookMessage(
-		c.webhook.ID(),
-		c.webhook.Token,
-		create,
-		rest.CreateWebhookMessageParams{
-			Wait:           true,
-			WithComponents: create.Flags.Has(discord.MessageFlagIsComponentsV2),
-		},
-	)
-}
-
-func (c channelWebhookMessenger) Webhook() discord.Webhook {
+func (c *channelWebhookMessenger) currentWebhook() discord.IncomingWebhook {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.webhook
 }
 
-func (c channelWebhookMessenger) Send(message MessageBuilder) (*discord.Message, error) {
+func (c *channelWebhookMessenger) refreshWebhook(stale discord.IncomingWebhook) (discord.IncomingWebhook, error) {
+	defaultWebhookCache.invalidateIfMatch(webhookCacheKey{
+		applicationID: c.client.ApplicationID,
+		channelID:     c.channelID,
+	}, stale)
+
+	wh, err := defaultWebhookCache.getOrFetch(c.client, c.channelID)
+	if err != nil {
+		return discord.IncomingWebhook{}, err
+	}
+
+	c.mu.Lock()
+	c.webhook = wh
+	c.mu.Unlock()
+	return wh, nil
+}
+
+func (c *channelWebhookMessenger) SendWebhook(message MessageBuilder, username, avatarURL, threadName string) (*discord.Message, error) {
+	create := message.BuildWebhookCreate(username, avatarURL, threadName)
+	params := rest.CreateWebhookMessageParams{
+		Wait:           true,
+		WithComponents: create.Flags.Has(discord.MessageFlagIsComponentsV2),
+	}
+	wh := c.currentWebhook()
+	msg, err := c.client.Rest.CreateWebhookMessage(wh.ID(), wh.Token, create, params)
+	if err != nil && isStaleWebhookError(err) {
+		wh, refreshErr := c.refreshWebhook(wh)
+		if refreshErr != nil {
+			return nil, refreshErr
+		}
+		return c.client.Rest.CreateWebhookMessage(wh.ID(), wh.Token, create, params)
+	}
+	return msg, err
+}
+
+func (c *channelWebhookMessenger) Webhook() discord.Webhook {
+	return c.currentWebhook()
+}
+
+func (c *channelWebhookMessenger) Send(message MessageBuilder) (*discord.Message, error) {
 	return c.SendWebhook(message, "", "", "")
 }
 
-func (c channelWebhookMessenger) Update(target snowflake.ID, message MessageBuilder) (*discord.Message, error) {
+func (c *channelWebhookMessenger) Update(target snowflake.ID, message MessageBuilder) (*discord.Message, error) {
 	update := message.BuildWebhookUpdate()
-	return c.client.Rest.UpdateWebhookMessage(
-		c.webhook.ID(),
-		c.webhook.Token,
-		target,
-		update,
-		rest.UpdateWebhookMessageParams{
-			WithComponents: update.Flags.Has(discord.MessageFlagIsComponentsV2),
-		},
-	)
+	params := rest.UpdateWebhookMessageParams{
+		WithComponents: update.Flags != nil && update.Flags.Has(discord.MessageFlagIsComponentsV2),
+	}
+	wh := c.currentWebhook()
+	msg, err := c.client.Rest.UpdateWebhookMessage(wh.ID(), wh.Token, target, update, params)
+	if err != nil && isStaleWebhookError(err) {
+		wh, refreshErr := c.refreshWebhook(wh)
+		if refreshErr != nil {
+			return nil, refreshErr
+		}
+		return c.client.Rest.UpdateWebhookMessage(wh.ID(), wh.Token, target, update, params)
+	}
+	return msg, err
 }
 
-func (c channelWebhookMessenger) Delete(message snowflake.ID) error {
-	return c.client.Rest.DeleteWebhookMessage(c.webhook.ID(), c.webhook.Token, message, 0)
+func (c *channelWebhookMessenger) Delete(message snowflake.ID) error {
+	wh := c.currentWebhook()
+	err := c.client.Rest.DeleteWebhookMessage(wh.ID(), wh.Token, message, 0)
+	if err != nil && isStaleWebhookError(err) {
+		wh, refreshErr := c.refreshWebhook(wh)
+		if refreshErr != nil {
+			return refreshErr
+		}
+		return c.client.Rest.DeleteWebhookMessage(wh.ID(), wh.Token, message, 0)
+	}
+	return err
 }
 
 func NewThreadWebhookMessenger(client *bot.Client, parentID, threadID snowflake.ID) (WebhookMessenger, error) {
-	webhooks, err := client.Rest.GetWebhooks(parentID)
+	webhook, err := defaultWebhookCache.getOrFetch(client, parentID)
 	if err != nil {
 		return nil, err
 	}
-
-	for _, webhook := range webhooks {
-		if webhook.Type() == discord.WebhookTypeIncoming && webhook.(discord.IncomingWebhook).User.ID == client.ApplicationID {
-			return threadWebhookMessenger{channelID: parentID, threadID: threadID, webhook: webhook.(discord.IncomingWebhook), client: client}, nil
-		}
-	}
-
-	webhook, err := client.Rest.CreateWebhook(parentID, discord.WebhookCreate{
-		Name:   WebhookDefaultName,
-		Avatar: WebhookDefaultAvatar,
-	})
-	if err != nil {
-		return nil, err
-	}
-	return threadWebhookMessenger{channelID: parentID, threadID: threadID, webhook: *webhook, client: client}, nil
+	return &threadWebhookMessenger{channelID: parentID, threadID: threadID, webhook: webhook, client: client}, nil
 }
 
 type threadWebhookMessenger struct {
+	mu        sync.RWMutex
 	channelID snowflake.ID
 	threadID  snowflake.ID
 	webhook   discord.IncomingWebhook
 	client    *bot.Client
 }
 
-func (t threadWebhookMessenger) SendWebhook(message MessageBuilder, username, avatarURL, threadName string) (*discord.Message, error) {
-	create := message.BuildWebhookCreate(username, avatarURL, threadName)
-	return t.client.Rest.CreateWebhookMessage(
-		t.webhook.ID(),
-		t.webhook.Token,
-		create,
-		rest.CreateWebhookMessageParams{
-			Wait:           true,
-			ThreadID:       t.threadID,
-			WithComponents: create.Flags.Has(discord.MessageFlagIsComponentsV2),
-		})
-}
-
-func (t threadWebhookMessenger) Webhook() discord.Webhook {
+func (t *threadWebhookMessenger) currentWebhook() discord.IncomingWebhook {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
 	return t.webhook
 }
 
-func (t threadWebhookMessenger) Send(message MessageBuilder) (*discord.Message, error) {
+func (t *threadWebhookMessenger) refreshWebhook(stale discord.IncomingWebhook) (discord.IncomingWebhook, error) {
+	defaultWebhookCache.invalidateIfMatch(webhookCacheKey{
+		applicationID: t.client.ApplicationID,
+		channelID:     t.channelID,
+	}, stale)
+
+	wh, err := defaultWebhookCache.getOrFetch(t.client, t.channelID)
+	if err != nil {
+		return discord.IncomingWebhook{}, err
+	}
+
+	t.mu.Lock()
+	t.webhook = wh
+	t.mu.Unlock()
+	return wh, nil
+}
+
+func (t *threadWebhookMessenger) SendWebhook(message MessageBuilder, username, avatarURL, threadName string) (*discord.Message, error) {
+	create := message.BuildWebhookCreate(username, avatarURL, threadName)
+	params := rest.CreateWebhookMessageParams{
+		Wait:           true,
+		ThreadID:       t.threadID,
+		WithComponents: create.Flags.Has(discord.MessageFlagIsComponentsV2),
+	}
+	wh := t.currentWebhook()
+	msg, err := t.client.Rest.CreateWebhookMessage(wh.ID(), wh.Token, create, params)
+	if err != nil && isStaleWebhookError(err) {
+		wh, refreshErr := t.refreshWebhook(wh)
+		if refreshErr != nil {
+			return nil, refreshErr
+		}
+		return t.client.Rest.CreateWebhookMessage(wh.ID(), wh.Token, create, params)
+	}
+	return msg, err
+}
+
+func (t *threadWebhookMessenger) Webhook() discord.Webhook {
+	return t.currentWebhook()
+}
+
+func (t *threadWebhookMessenger) Send(message MessageBuilder) (*discord.Message, error) {
 	return t.SendWebhook(message, "", "", "")
 }
 
-func (t threadWebhookMessenger) Update(target snowflake.ID, message MessageBuilder) (*discord.Message, error) {
+func (t *threadWebhookMessenger) Update(target snowflake.ID, message MessageBuilder) (*discord.Message, error) {
 	update := message.BuildWebhookUpdate()
-	return t.client.Rest.UpdateWebhookMessage(
-		t.webhook.ID(),
-		t.webhook.Token,
-		target,
-		update,
-		rest.UpdateWebhookMessageParams{
-			ThreadID:       t.threadID,
-			WithComponents: update.Flags.Has(discord.MessageFlagIsComponentsV2),
-		})
+	params := rest.UpdateWebhookMessageParams{
+		ThreadID:       t.threadID,
+		WithComponents: update.Flags != nil && update.Flags.Has(discord.MessageFlagIsComponentsV2),
+	}
+	wh := t.currentWebhook()
+	msg, err := t.client.Rest.UpdateWebhookMessage(wh.ID(), wh.Token, target, update, params)
+	if err != nil && isStaleWebhookError(err) {
+		wh, refreshErr := t.refreshWebhook(wh)
+		if refreshErr != nil {
+			return nil, refreshErr
+		}
+		return t.client.Rest.UpdateWebhookMessage(wh.ID(), wh.Token, target, update, params)
+	}
+	return msg, err
 }
 
-func (t threadWebhookMessenger) Delete(message snowflake.ID) error {
-	return t.client.Rest.DeleteWebhookMessage(t.webhook.ID(), t.webhook.Token, message, t.threadID)
+func (t *threadWebhookMessenger) Delete(message snowflake.ID) error {
+	wh := t.currentWebhook()
+	err := t.client.Rest.DeleteWebhookMessage(wh.ID(), wh.Token, message, t.threadID)
+	if err != nil && isStaleWebhookError(err) {
+		wh, refreshErr := t.refreshWebhook(wh)
+		if refreshErr != nil {
+			return refreshErr
+		}
+		return t.client.Rest.DeleteWebhookMessage(wh.ID(), wh.Token, message, t.threadID)
+	}
+	return err
 }
 
 func GetWebhookMessenger(client *bot.Client, channel discord.Channel) (WebhookMessenger, error) {
