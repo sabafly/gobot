@@ -22,11 +22,14 @@ package level
 
 import (
 	"context"
+	"crypto/sha1"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,6 +44,7 @@ import (
 	"github.com/disgoorg/snowflake/v2"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 
 	"github.com/sabafly/gobot/bot/components"
 	"github.com/sabafly/gobot/database"
@@ -667,5 +671,268 @@ func TestRankHandler_DeferredErrorHidesInternalDiagnostics(t *testing.T) {
 	}
 	if strings.Contains(patchedBody, "internal-secret-db-error") || strings.Contains(patchedBody, ".go:") {
 		t.Fatalf("expected no internal diagnostics in public deferred response, got %q", patchedBody)
+	}
+}
+
+type levelSQLCounter struct {
+	mu         sync.Mutex
+	statements []string
+}
+
+func (l *levelSQLCounter) LogMode(logger.LogLevel) logger.Interface { return l }
+func (l *levelSQLCounter) Info(context.Context, string, ...any)     {}
+func (l *levelSQLCounter) Warn(context.Context, string, ...any)     {}
+func (l *levelSQLCounter) Error(context.Context, string, ...any)    {}
+func (l *levelSQLCounter) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
+	sql, _ := fc()
+	l.mu.Lock()
+	l.statements = append(l.statements, sql)
+	l.mu.Unlock()
+}
+
+func (l *levelSQLCounter) reset() {
+	l.mu.Lock()
+	l.statements = nil
+	l.mu.Unlock()
+}
+
+func (l *levelSQLCounter) snapshot() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]string, len(l.statements))
+	copy(out, l.statements)
+	return out
+}
+
+func countSQLMatching(stmts []string, prefix, substr string) int {
+	upperPrefix := strings.ToUpper(prefix)
+	upperSubstr := strings.ToUpper(substr)
+	n := 0
+	for _, s := range stmts {
+		u := strings.ToUpper(strings.TrimSpace(s))
+		if strings.HasPrefix(u, upperPrefix) && strings.Contains(u, upperSubstr) {
+			n++
+		}
+	}
+	return n
+}
+
+func setupLevelEventTestDB(t *testing.T) (*components.Components, *gorm.DB, *levelSQLCounter) {
+	t.Helper()
+	counter := &levelSQLCounter{}
+	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{
+		Logger: counter,
+	})
+	if err != nil {
+		t.Fatalf("failed to open sqlite DB: %v", err)
+	}
+	for _, model := range []any{
+		&models.User{},
+		&models.Guild{},
+		&models.Member{},
+		&models.Currency{},
+		&models.CurrencySeason{},
+		&models.CurrencySeasonUser{},
+	} {
+		if err := createSQLiteTable(gdb, model); err != nil {
+			t.Fatalf("failed to create table for %T: %v", model, err)
+		}
+	}
+	c := components.New(context.Background(), components.Config{}, &database.DB{DB: gdb})
+	return c, gdb, counter
+}
+
+func newGuildMessageCreateEvent(client *bot.Client, guildID, channelID, userID, messageID snowflake.ID, content string) *events.GuildMessageCreate {
+	return &events.GuildMessageCreate{
+		GenericGuildMessage: &events.GenericGuildMessage{
+			GenericEvent: events.NewGenericEvent(client, 0, 0),
+			MessageID:    messageID,
+			Message: discord.Message{
+				ID:        messageID,
+				ChannelID: channelID,
+				Type:      discord.MessageTypeDefault,
+				Content:   content,
+				Author: discord.User{
+					ID:       userID,
+					Username: "tester",
+				},
+			},
+			ChannelID: channelID,
+			GuildID:   guildID,
+		},
+	}
+}
+
+func newTestGuildTextChannel(t *testing.T, guildID, channelID snowflake.ID) discord.GuildTextChannel {
+	t.Helper()
+	var ch discord.GuildTextChannel
+	raw := fmt.Sprintf(`{"id":"%s","guild_id":"%s","type":0}`, channelID, guildID)
+	if err := json.Unmarshal([]byte(raw), &ch); err != nil {
+		t.Fatalf("unmarshal guild text channel: %v", err)
+	}
+	return ch
+}
+
+func messageHash(content string) string {
+	sum := sha1.Sum([]byte(content))
+	return hex.EncodeToString(sum[:])
+}
+
+func TestEventHandler_SingleMemberUpdateAndPersistsHashesAcrossCooldown(t *testing.T) {
+	c, gdb, counter := setupLevelEventTestDB(t)
+
+	guildID := snowflake.ID(80001)
+	channelID := snowflake.ID(80002)
+	userID := snowflake.ID(80003)
+
+	syncedAt := time.Now().Add(-1 * time.Hour)
+	g := &models.Guild{ID: guildID, Name: "EventGuild"}
+	if err := gdb.Create(g).Error; err != nil {
+		t.Fatalf("create guild: %v", err)
+	}
+	if err := gdb.Create(&models.User{ID: userID}).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	m := &models.Member{
+		GuildID:        guildID,
+		UserID:         userID,
+		LastXP:         time.Now().Add(-10 * time.Minute),
+		SearchSyncedAt: &syncedAt,
+	}
+	if err := gdb.Create(m).Error; err != nil {
+		t.Fatalf("create member: %v", err)
+	}
+
+	client := newMockRestClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return jsonResponse(http.StatusOK, `{"id":"1"}`), nil
+	}))
+	client.Caches.AddChannel(newTestGuildTextChannel(t, guildID, channelID))
+
+	// 1. Off-cooldown non-duplicate message: exactly 1 UPDATE on members.
+	counter.reset()
+	ev1 := newGuildMessageCreateEvent(client, guildID, channelID, userID, snowflake.ID(90001), "hello off cooldown")
+	if err := eventHandler(c, ev1); err != nil {
+		t.Fatalf("eventHandler (off cooldown) failed: %v", err)
+	}
+	stmts1 := counter.snapshot()
+	if got := countSQLMatching(stmts1, "UPDATE", "`MEMBERS`"); got != 1 {
+		t.Fatalf("expected exactly 1 UPDATE on members (off cooldown), got %d; stmts=%v", got, stmts1)
+	}
+
+	var stored models.Member
+	if err := gdb.First(&stored, "guild_id = ? AND user_id = ?", guildID, userID).Error; err != nil {
+		t.Fatalf("reload member after msg 1: %v", err)
+	}
+	if stored.MessageCount != 1 {
+		t.Fatalf("expected MessageCount=1, got %d", stored.MessageCount)
+	}
+	if stored.XP == 0 {
+		t.Fatal("expected XP to increase off cooldown")
+	}
+	wantHash1 := messageHash("hello off cooldown")
+	if !slices.Contains(stored.LastMessageHashes, wantHash1) {
+		t.Fatalf("expected LastMessageHashes to contain %q, got %v", wantHash1, stored.LastMessageHashes)
+	}
+	xpAfterMsg1 := stored.XP
+
+	// 2. On-cooldown non-duplicate message: still exactly 1 UPDATE on members, hash persisted, XP unchanged.
+	counter.reset()
+	ev2 := newGuildMessageCreateEvent(client, guildID, channelID, userID, snowflake.ID(90002), "hello during cooldown")
+	if err := eventHandler(c, ev2); err != nil {
+		t.Fatalf("eventHandler (on cooldown) failed: %v", err)
+	}
+	stmts2 := counter.snapshot()
+	if got := countSQLMatching(stmts2, "UPDATE", "`MEMBERS`"); got != 1 {
+		t.Fatalf("expected exactly 1 UPDATE on members (on cooldown), got %d; stmts=%v", got, stmts2)
+	}
+
+	stored = models.Member{}
+	if err := gdb.First(&stored, "guild_id = ? AND user_id = ?", guildID, userID).Error; err != nil {
+		t.Fatalf("reload member after msg 2: %v", err)
+	}
+	if stored.MessageCount != 2 {
+		t.Fatalf("expected MessageCount=2, got %d", stored.MessageCount)
+	}
+	if stored.XP != xpAfterMsg1 {
+		t.Fatalf("expected XP to stay %d during cooldown, got %d", xpAfterMsg1, stored.XP)
+	}
+	wantHash2 := messageHash("hello during cooldown")
+	if !slices.Contains(stored.LastMessageHashes, wantHash1) || !slices.Contains(stored.LastMessageHashes, wantHash2) {
+		t.Fatalf("expected LastMessageHashes to contain both hashes, got %v", stored.LastMessageHashes)
+	}
+
+	// 3. Duplicate message: 0 UPDATE on members and MessageCount unchanged.
+	counter.reset()
+	evDup := newGuildMessageCreateEvent(client, guildID, channelID, userID, snowflake.ID(90003), "hello during cooldown")
+	if err := eventHandler(c, evDup); err != nil {
+		t.Fatalf("eventHandler (duplicate) failed: %v", err)
+	}
+	stmtsDup := counter.snapshot()
+	if got := countSQLMatching(stmtsDup, "UPDATE", "`MEMBERS`"); got != 0 {
+		t.Fatalf("expected 0 UPDATE on members for duplicate message, got %d; stmts=%v", got, stmtsDup)
+	}
+}
+
+func TestEventHandler_PreservesHashesAcrossInitialSearchSyncAndEvictsOldest(t *testing.T) {
+	c, gdb, _ := setupLevelEventTestDB(t)
+
+	guildID := snowflake.ID(81001)
+	channelID := snowflake.ID(81002)
+	userID := snowflake.ID(81003)
+
+	g := &models.Guild{ID: guildID, Name: "SyncEventGuild"}
+	if err := gdb.Create(g).Error; err != nil {
+		t.Fatalf("create guild: %v", err)
+	}
+	if err := gdb.Create(&models.User{ID: userID}).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	initialHashes := make([]string, 10)
+	for i := range 10 {
+		initialHashes[i] = fmt.Sprintf("old-hash-%d", i)
+	}
+	m := &models.Member{
+		GuildID:           guildID,
+		UserID:            userID,
+		LastXP:            time.Now().Add(-10 * time.Minute),
+		LastMessageHashes: initialHashes,
+		SearchSyncedAt:    nil,
+	}
+	if err := gdb.Create(m).Error; err != nil {
+		t.Fatalf("create member: %v", err)
+	}
+
+	client := newMockRestClient(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodGet && strings.Contains(req.URL.Path, "/messages/search") {
+			return jsonResponse(http.StatusOK, `{"total_results":10,"messages":[]}`), nil
+		}
+		return jsonResponse(http.StatusOK, `{"id":"1"}`), nil
+	}))
+	client.Caches.AddChannel(newTestGuildTextChannel(t, guildID, channelID))
+
+	ev := newGuildMessageCreateEvent(client, guildID, channelID, userID, snowflake.ID(91001), "first synced message")
+	if err := eventHandler(c, ev); err != nil {
+		t.Fatalf("eventHandler failed: %v", err)
+	}
+
+	var stored models.Member
+	if err := gdb.First(&stored, "guild_id = ? AND user_id = ?", guildID, userID).Error; err != nil {
+		t.Fatalf("reload member: %v", err)
+	}
+	if stored.SearchSyncedAt == nil {
+		t.Fatal("expected SearchSyncedAt to be set")
+	}
+	if stored.MessageCount != 11 {
+		t.Fatalf("expected MessageCount=11 (10 synced + 1 new), got %d", stored.MessageCount)
+	}
+	wantHash := messageHash("first synced message")
+	if len(stored.LastMessageHashes) != 10 {
+		t.Fatalf("expected LastMessageHashes length 10 after eviction, got %d: %v", len(stored.LastMessageHashes), stored.LastMessageHashes)
+	}
+	if slices.Contains(stored.LastMessageHashes, "old-hash-0") {
+		t.Fatalf("expected oldest hash old-hash-0 to be evicted, got %v", stored.LastMessageHashes)
+	}
+	if stored.LastMessageHashes[9] != wantHash {
+		t.Fatalf("expected newest hash %q at index 9, got %v", wantHash, stored.LastMessageHashes)
 	}
 }
