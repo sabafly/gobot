@@ -2118,3 +2118,179 @@ func BenchmarkHandleOverview(b *testing.B) {
 		}
 	}
 }
+
+func TestLogHub_WrapAroundPaginationStatsAndResize(t *testing.T) {
+	// Nil hub safety.
+	var nilHub *admin.LogHub
+	if entries, nextSeq := nilHub.List(admin.LogFilter{}); len(entries) != 0 || nextSeq != 1 {
+		t.Fatalf("nil hub List = (%v, %d), want (empty, 1)", entries, nextSeq)
+	}
+	if cnt, capVal := nilHub.Stats(); cnt != 0 || capVal != 0 {
+		t.Fatalf("nil hub Stats = (%d, %d), want (0, 0)", cnt, capVal)
+	}
+	nilHub.SetCapacity(10)
+
+	// Empty hub.
+	hub := admin.NewLogHub(4)
+	if cnt, capVal := hub.Stats(); cnt != 0 || capVal != 4 {
+		t.Fatalf("empty hub Stats = (%d, %d), want (0, 4)", cnt, capVal)
+	}
+	if entries, nextSeq := hub.List(admin.LogFilter{}); len(entries) != 0 || nextSeq != 1 {
+		t.Fatalf("empty hub List = (%v, %d), want (empty, 1)", entries, nextSeq)
+	}
+
+	// Append 10 entries into capacity 4 (wraps around multiple times, head != 0).
+	for i := 1; i <= 10; i++ {
+		lvl := "INFO"
+		if i%2 == 0 {
+			lvl = "WARN"
+		}
+		got := hub.Append(admin.LogEntry{
+			Level:   lvl,
+			Message: fmt.Sprintf("entry-%d", i),
+			Attrs:   map[string]any{"idx": i},
+		})
+		if got.Seq != uint64(i) {
+			t.Fatalf("append %d: seq = %d, want %d", i, got.Seq, i)
+		}
+	}
+
+	if cnt, capVal := hub.Stats(); cnt != 4 || capVal != 4 {
+		t.Fatalf("wrapped hub Stats = (%d, %d), want (4, 4)", cnt, capVal)
+	}
+
+	// Verify chronological order after wrap-around: entries 7, 8, 9, 10.
+	entries, nextSeq := hub.List(admin.LogFilter{})
+	if nextSeq != 11 || len(entries) != 4 {
+		t.Fatalf("wrapped List = (len=%d, nextSeq=%d), want (4, 11)", len(entries), nextSeq)
+	}
+	for i, wantSeq := range []uint64{7, 8, 9, 10} {
+		if entries[i].Seq != wantSeq || entries[i].Message != fmt.Sprintf("entry-%d", wantSeq) {
+			t.Fatalf("entries[%d] = (%d, %q), want (%d, entry-%d)", i, entries[i].Seq, entries[i].Message, wantSeq, wantSeq)
+		}
+	}
+
+	// Verify AfterSeq pagination with limit after wrap-around.
+	page1, next1 := hub.List(admin.LogFilter{AfterSeq: 7, Limit: 2})
+	if len(page1) != 2 || page1[0].Seq != 8 || page1[1].Seq != 9 || next1 != 10 {
+		t.Fatalf("page1 = (%+v, next=%d), want seqs [8, 9] next=10", page1, next1)
+	}
+	page2, next2 := hub.List(admin.LogFilter{AfterSeq: next1 - 1, Limit: 2})
+	if len(page2) != 1 || page2[0].Seq != 10 || next2 != 11 {
+		t.Fatalf("page2 = (%+v, next=%d), want seqs [10] next=11", page2, next2)
+	}
+	page3, next3 := hub.List(admin.LogFilter{AfterSeq: 10, Limit: 2})
+	if len(page3) != 0 || next3 != 11 {
+		t.Fatalf("page3 = (%+v, next=%d), want empty next=11", page3, next3)
+	}
+
+	// Verify limit without AfterSeq returns the newest entries in chronological order.
+	tail, tailNext := hub.List(admin.LogFilter{Limit: 2})
+	if len(tail) != 2 || tail[0].Seq != 9 || tail[1].Seq != 10 || tailNext != 11 {
+		t.Fatalf("tail = (%+v, next=%d), want seqs [9, 10] next=11", tail, tailNext)
+	}
+
+	// SetCapacity grow after wrap-around (head > 0): must re-linearize before future appends extend the slice.
+	hub.SetCapacity(6)
+	if cnt, capVal := hub.Stats(); cnt != 4 || capVal != 6 {
+		t.Fatalf("after grow Stats = (%d, %d), want (4, 6)", cnt, capVal)
+	}
+	hub.Append(admin.LogEntry{Level: "INFO", Message: "entry-11"})
+	hub.Append(admin.LogEntry{Level: "INFO", Message: "entry-12"})
+	hub.Append(admin.LogEntry{Level: "INFO", Message: "entry-13"}) // wraps at new capacity 6
+
+	if cnt, capVal := hub.Stats(); cnt != 6 || capVal != 6 {
+		t.Fatalf("after grow+wrap Stats = (%d, %d), want (6, 6)", cnt, capVal)
+	}
+	grownEntries, grownNext := hub.List(admin.LogFilter{})
+	if grownNext != 14 || len(grownEntries) != 6 {
+		t.Fatalf("grown List = (len=%d, nextSeq=%d), want (6, 14)", len(grownEntries), grownNext)
+	}
+	for i, wantSeq := range []uint64{8, 9, 10, 11, 12, 13} {
+		if grownEntries[i].Seq != wantSeq {
+			t.Fatalf("grownEntries[%d].Seq = %d, want %d", i, grownEntries[i].Seq, wantSeq)
+		}
+	}
+
+	// SetCapacity shrink after wrap-around: keeps the most recent 3 entries [11, 12, 13].
+	hub.SetCapacity(3)
+	if cnt, capVal := hub.Stats(); cnt != 3 || capVal != 3 {
+		t.Fatalf("after shrink Stats = (%d, %d), want (3, 3)", cnt, capVal)
+	}
+	shrunkEntries, shrunkNext := hub.List(admin.LogFilter{})
+	if shrunkNext != 14 || len(shrunkEntries) != 3 {
+		t.Fatalf("shrunk List = (len=%d, nextSeq=%d), want (3, 14)", len(shrunkEntries), shrunkNext)
+	}
+	for i, wantSeq := range []uint64{11, 12, 13} {
+		if shrunkEntries[i].Seq != wantSeq {
+			t.Fatalf("shrunkEntries[%d].Seq = %d, want %d", i, shrunkEntries[i].Seq, wantSeq)
+		}
+	}
+
+	// Further append after shrink wraps cleanly at capacity 3: [12, 13, 14].
+	hub.Append(admin.LogEntry{Level: "ERROR", Message: "entry-14"})
+	afterShrinkAppend, nextAfter := hub.List(admin.LogFilter{})
+	if nextAfter != 15 || len(afterShrinkAppend) != 3 {
+		t.Fatalf("after shrink+append List = (len=%d, nextSeq=%d), want (3, 15)", len(afterShrinkAppend), nextAfter)
+	}
+	for i, wantSeq := range []uint64{12, 13, 14} {
+		if afterShrinkAppend[i].Seq != wantSeq {
+			t.Fatalf("afterShrinkAppend[%d].Seq = %d, want %d", i, afterShrinkAppend[i].Seq, wantSeq)
+		}
+	}
+
+	// Non-positive capacity is ignored.
+	hub.SetCapacity(0)
+	hub.SetCapacity(-5)
+	if cnt, capVal := hub.Stats(); cnt != 3 || capVal != 3 {
+		t.Fatalf("after invalid SetCapacity Stats = (%d, %d), want (3, 3)", cnt, capVal)
+	}
+}
+
+func BenchmarkLogHubAppendFull(b *testing.B) {
+	now := time.Now().UTC()
+	entry := admin.LogEntry{
+		Time:    now,
+		Level:   "INFO",
+		Message: "benchmark log message",
+		Source:  "loghub_test.go:1",
+	}
+	for _, capVal := range []int{200, 2000, 10000} {
+		b.Run(fmt.Sprintf("cap=%d", capVal), func(b *testing.B) {
+			hub := admin.NewLogHub(capVal)
+			for range capVal {
+				hub.Append(entry)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				hub.Append(entry)
+			}
+		})
+	}
+}
+
+func BenchmarkLogHubAppendParallelFull(b *testing.B) {
+	now := time.Now().UTC()
+	entry := admin.LogEntry{
+		Time:    now,
+		Level:   "INFO",
+		Message: "benchmark log message",
+		Source:  "loghub_test.go:1",
+	}
+	for _, capVal := range []int{200, 2000, 10000} {
+		b.Run(fmt.Sprintf("cap=%d", capVal), func(b *testing.B) {
+			hub := admin.NewLogHub(capVal)
+			for range capVal {
+				hub.Append(entry)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					hub.Append(entry)
+				}
+			})
+		})
+	}
+}

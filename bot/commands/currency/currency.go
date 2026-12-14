@@ -771,21 +771,24 @@ func updateActiveSeasonPointsTx(tx *gorm.DB, userID snowflake.ID, guildID snowfl
 }
 
 func AddCurrencyTx(tx *gorm.DB, userID snowflake.ID, guildID snowflake.ID, point int64) error {
-	user, err := database.GetOrCreateUser(tx, userID)
-	if err != nil {
-		slog.Error("failed to find or create user", "error", err, "user_id", userID)
-		return errors.NewError(err)
+	if point == 0 {
+		return nil
 	}
 
 	result := tx.Model(&models.Currency{}).
-		Where("user_id = ? AND guild_id = ?", user.ID, guildID).
+		Where("user_id = ? AND guild_id = ?", userID, guildID).
 		Update("points", gorm.Expr("points + ?", point))
 	if result.Error != nil {
 		slog.Error("failed to update user point", "error", result.Error, "user_id", userID, "guild_id", guildID)
 		return errors.NewError(result.Error)
 	}
 
-	if point != 0 && result.RowsAffected == 0 {
+	if result.RowsAffected == 0 {
+		user, err := database.GetOrCreateUser(tx, userID)
+		if err != nil {
+			slog.Error("failed to find or create user", "error", err, "user_id", userID)
+			return errors.NewError(err)
+		}
 		userPoint := models.Currency{
 			UserID:  user.ID,
 			GuildID: guildID,
@@ -797,7 +800,7 @@ func AddCurrencyTx(tx *gorm.DB, userID snowflake.ID, guildID snowflake.ID, point
 		}
 	}
 
-	return updateActiveSeasonPointsTx(tx, user.ID, guildID, point)
+	return updateActiveSeasonPointsTx(tx, userID, guildID, point)
 }
 
 // AddPointTx is an alias for AddCurrencyTx for backward compatibility
@@ -841,6 +844,9 @@ func DeductPointTx(tx *gorm.DB, userID snowflake.ID, guildID snowflake.ID, amoun
 }
 
 func AddCurrency(c *components.Components, userID snowflake.ID, guildID snowflake.ID, point int64) error {
+	if point == 0 {
+		return nil
+	}
 	return c.GormDB().Transaction(func(tx *gorm.DB) error {
 		return AddCurrencyTx(tx, userID, guildID, point)
 	})

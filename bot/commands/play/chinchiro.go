@@ -355,6 +355,13 @@ var (
 	errChinchiroAlreadyJoined = errors.New("chinchiro already joined")
 	errChinchiroNotHost       = errors.New("chinchiro not host")
 	errChinchiroNotEnoughKids = errors.New("chinchiro not enough players")
+	errChinchiroNotRollable   = errors.New("chinchiro session not in rollable state")
+	errChinchiroNotHostTurn   = errors.New("chinchiro not host turn")
+	errChinchiroNotPlayerTurn = errors.New("chinchiro not player turn")
+
+	rollChinchiroDices = func() []int {
+		return []int{rand.IntN(6) + 1, rand.IntN(6) + 1, rand.IntN(6) + 1}
+	}
 )
 
 func ChinchiroJoinHandler(c *components.Components, event *events.ComponentInteractionCreate) errors.Error {
@@ -684,35 +691,250 @@ func ChinchiroRollHandler(c *components.Components, event *events.ComponentInter
 		return errors.NewError(err)
 	}
 
-	var session models.ChinchiroSession
-	if err := c.GormDB().Preload("Players").Where("id = ?", sessionID).First(&session).Error; err != nil {
-		if err == gorm.ErrRecordNotFound {
+	var pendingMessages []string
+	var sessionChannelID snowflake.ID
+	var sessionFinished bool
+	collectMessages := event.Client() != nil
+
+	txErr := c.GormDB().Transaction(func(tx *gorm.DB) error {
+		var session models.ChinchiroSession
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Preload("Players").
+			Where("id = ?", sessionID).
+			First(&session).Error; err != nil {
+			return err
+		}
+		sessionChannelID = session.ChannelID
+
+		// Sort players by CreatedAt to maintain stable display and rotation order
+		sort.SliceStable(session.Players, func(i, j int) bool {
+			return session.Players[i].CreatedAt.Before(session.Players[j].CreatedAt)
+		})
+
+		if session.State != models.ChinchiroStateHostRolling && session.State != models.ChinchiroStateKidsRolling {
+			return errChinchiroNotRollable
+		}
+
+		switch session.State {
+		case models.ChinchiroStateHostRolling:
+			if event.User().ID != session.HostUserID {
+				return errChinchiroNotHostTurn
+			}
+
+			origHostIndex := session.CurrentHostIndex
+			origHostRollCount := session.HostRollCount
+
+			// Host rolls
+			dices := rollChinchiroDices()
+			newHostRollCount := origHostRollCount + 1
+			hostDicesStr := formatDices(dices)
+			_, score, mult := evaluateHand(dices)
+
+			if score != 0 || newHostRollCount >= 3 {
+				if mult != 1 && mult != 0 {
+					// Instant win or instant loss for host: claim state transition atomically before crediting points
+					res := tx.Model(&models.ChinchiroSession{}).
+						Where("id = ? AND state = ? AND current_host_index = ? AND host_roll_count = ?",
+							session.ID, models.ChinchiroStateHostRolling, origHostIndex, origHostRollCount).
+						Updates(map[string]any{
+							"host_roll_count": newHostRollCount,
+							"host_dices":      hostDicesStr,
+							"host_point":      score,
+							"state":           models.ChinchiroStateFinished,
+						})
+					if res.Error != nil {
+						return res.Error
+					}
+					if res.RowsAffected != 1 {
+						return errChinchiroNotRollable
+					}
+
+					session.HostRollCount = newHostRollCount
+					session.HostDices = hostDicesStr
+					session.HostPoint = score
+					session.State = models.ChinchiroStateFinished
+
+					if err := resolveChinchiroInstantResult(tx, &session, mult); err != nil {
+						return err
+					}
+					msgs, fin, err := advanceToNextRoundOrFinishTx(c, tx, &session, collectMessages)
+					if err != nil {
+						return err
+					}
+					pendingMessages = msgs
+					sessionFinished = fin
+					return tx.Omit(clause.Associations).Save(&session).Error
+				}
+
+				// Normal point or Menashi (after 3 rolls): transition to Kids rolling
+				res := tx.Model(&models.ChinchiroSession{}).
+					Where("id = ? AND state = ? AND current_host_index = ? AND host_roll_count = ?",
+						session.ID, models.ChinchiroStateHostRolling, origHostIndex, origHostRollCount).
+					Updates(map[string]any{
+						"host_roll_count":      newHostRollCount,
+						"host_dices":           hostDicesStr,
+						"host_point":           score,
+						"state":                models.ChinchiroStateKidsRolling,
+						"current_player_index": 0,
+					})
+				if res.Error != nil {
+					return res.Error
+				}
+				if res.RowsAffected != 1 {
+					return errChinchiroNotRollable
+				}
+				return nil
+			}
+
+			// Host rolled Menashi, has remaining roll count
+			res := tx.Model(&models.ChinchiroSession{}).
+				Where("id = ? AND state = ? AND current_host_index = ? AND host_roll_count = ?",
+					session.ID, models.ChinchiroStateHostRolling, origHostIndex, origHostRollCount).
+				Updates(map[string]any{
+					"host_roll_count": newHostRollCount,
+					"host_dices":      hostDicesStr,
+				})
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected != 1 {
+				return errChinchiroNotRollable
+			}
+			return nil
+
+		case models.ChinchiroStateKidsRolling:
+			kids := make([]*models.ChinchiroPlayer, 0, len(session.Players))
+			for i := range session.Players {
+				if !session.Players[i].IsHost {
+					kids = append(kids, &session.Players[i])
+				}
+			}
+			if session.CurrentPlayerIndex < 0 || session.CurrentPlayerIndex >= len(kids) {
+				return fmt.Errorf("invalid current player index")
+			}
+			activeKid := kids[session.CurrentPlayerIndex]
+
+			if event.User().ID != activeKid.UserID {
+				return errChinchiroNotPlayerTurn
+			}
+
+			origHostIndex := session.CurrentHostIndex
+			origPlayerIndex := session.CurrentPlayerIndex
+			origRollCount := activeKid.RollCount
+
+			// Active kid rolls
+			dices := rollChinchiroDices()
+			newRollCount := origRollCount + 1
+			kidDicesStr := formatDices(dices)
+			_, score, _ := evaluateHand(dices)
+
+			if score != 0 || newRollCount >= 3 {
+				if origPlayerIndex+1 >= len(kids) {
+					// Last kid finished: claim settlement transition atomically before crediting points
+					sessRes := tx.Model(&models.ChinchiroSession{}).
+						Where("id = ? AND state = ? AND current_host_index = ? AND current_player_index = ?",
+							session.ID, models.ChinchiroStateKidsRolling, origHostIndex, origPlayerIndex).
+						Update("state", models.ChinchiroStateFinished)
+					if sessRes.Error != nil {
+						return sessRes.Error
+					}
+					if sessRes.RowsAffected != 1 {
+						return errChinchiroNotRollable
+					}
+				} else {
+					// Advance to next kid atomically
+					sessRes := tx.Model(&models.ChinchiroSession{}).
+						Where("id = ? AND state = ? AND current_host_index = ? AND current_player_index = ?",
+							session.ID, models.ChinchiroStateKidsRolling, origHostIndex, origPlayerIndex).
+						Update("current_player_index", origPlayerIndex+1)
+					if sessRes.Error != nil {
+						return sessRes.Error
+					}
+					if sessRes.RowsAffected != 1 {
+						return errChinchiroNotRollable
+					}
+				}
+
+				kidRes := tx.Model(&models.ChinchiroPlayer{}).
+					Where("id = ? AND session_id = ? AND roll_count = ?", activeKid.ID, session.ID, origRollCount).
+					Updates(map[string]any{
+						"roll_count": newRollCount,
+						"dices":      kidDicesStr,
+						"point":      score,
+					})
+				if kidRes.Error != nil {
+					return kidRes.Error
+				}
+				if kidRes.RowsAffected != 1 {
+					return errChinchiroNotRollable
+				}
+
+				activeKid.RollCount = newRollCount
+				activeKid.Dices = kidDicesStr
+				activeKid.Point = score
+
+				if origPlayerIndex+1 >= len(kids) {
+					session.State = models.ChinchiroStateFinished
+					if err := resolveChinchiroNormalResults(tx, &session); err != nil {
+						return err
+					}
+					msgs, fin, err := advanceToNextRoundOrFinishTx(c, tx, &session, collectMessages)
+					if err != nil {
+						return err
+					}
+					pendingMessages = msgs
+					sessionFinished = fin
+					return tx.Omit(clause.Associations).Save(&session).Error
+				}
+				return nil
+			}
+
+			// Kid rolled Menashi, has remaining roll count
+			kidRes := tx.Model(&models.ChinchiroPlayer{}).
+				Where("id = ? AND session_id = ? AND roll_count = ?", activeKid.ID, session.ID, origRollCount).
+				Updates(map[string]any{
+					"roll_count": newRollCount,
+					"dices":      kidDicesStr,
+				})
+			if kidRes.Error != nil {
+				return kidRes.Error
+			}
+			if kidRes.RowsAffected != 1 {
+				return errChinchiroNotRollable
+			}
+
+			var sessionMatchCount int64
+			if err := tx.Model(&models.ChinchiroSession{}).
+				Where("id = ? AND state = ? AND current_host_index = ? AND current_player_index = ?",
+					session.ID, models.ChinchiroStateKidsRolling, origHostIndex, origPlayerIndex).
+				Count(&sessionMatchCount).Error; err != nil {
+				return err
+			}
+			if sessionMatchCount != 1 {
+				return errChinchiroNotRollable
+			}
+			return nil
+		}
+
+		return errChinchiroNotRollable
+	})
+	if txErr != nil {
+		if errors.Is(txErr, gorm.ErrRecordNotFound) {
 			return respondSessionNotFound(event)
 		}
-		return errors.NewError(err)
-	}
-
-	// Sort players by CreatedAt to maintain stable display order
-	sort.Slice(session.Players, func(i, j int) bool {
-		return session.Players[i].CreatedAt.Before(session.Players[j].CreatedAt)
-	})
-
-	if session.State == models.ChinchiroStateFinished || session.State == models.ChinchiroStateLobby {
-		builder := discordutil.NewMessageBuilder().
-			SetIsComponentsV2(true).
-			SetComponents(
-				discord.NewContainer(
-					discord.NewTextDisplay("⚠️ ロールできる状態ではありません。"),
-				).WithAccentColor(0xE74C3C),
-			).
-			AddFlags(discord.MessageFlagEphemeral)
-		_ = discordutil.RespondMessage(event, builder)
-		return nil
-	}
-
-	switch session.State {
-	case models.ChinchiroStateHostRolling:
-		if event.User().ID != session.HostUserID {
+		if errors.Is(txErr, errChinchiroNotRollable) {
+			builder := discordutil.NewMessageBuilder().
+				SetIsComponentsV2(true).
+				SetComponents(
+					discord.NewContainer(
+						discord.NewTextDisplay("⚠️ ロールできる状態ではありません。"),
+					).WithAccentColor(0xE74C3C),
+				).
+				AddFlags(discord.MessageFlagEphemeral)
+			_ = discordutil.RespondMessage(event, builder)
+			return nil
+		}
+		if errors.Is(txErr, errChinchiroNotHostTurn) {
 			builder := discordutil.NewMessageBuilder().
 				SetIsComponentsV2(true).
 				SetComponents(
@@ -724,67 +946,7 @@ func ChinchiroRollHandler(c *components.Components, event *events.ComponentInter
 			_ = discordutil.RespondMessage(event, builder)
 			return nil
 		}
-
-		// Host rolls
-		dices := []int{rand.IntN(6) + 1, rand.IntN(6) + 1, rand.IntN(6) + 1}
-		session.HostRollCount++
-		session.HostDices = formatDices(dices)
-		_, score, mult := evaluateHand(dices)
-
-		if score != 0 || session.HostRollCount >= 3 {
-			session.HostPoint = score
-			if mult != 1 && mult != 0 {
-				// Instant win or instant loss for host
-				// Resolve game immediately
-				txErr := c.GormDB().Transaction(func(tx *gorm.DB) error {
-					if err := resolveChinchiroInstantResult(tx, &session, mult); err != nil {
-						return err
-					}
-					// Reload session and players from tx to get updated data
-					if err := tx.Preload("Players").Where("id = ?", session.ID).First(&session).Error; err != nil {
-						return err
-					}
-					// Sort players by CreatedAt to maintain stable rotation order
-					sort.Slice(session.Players, func(i, j int) bool {
-						return session.Players[i].CreatedAt.Before(session.Players[j].CreatedAt)
-					})
-					if err := advanceToNextRoundOrFinish(c, tx, &session, event.Client()); err != nil {
-						return err
-					}
-					return tx.Save(&session).Error
-				})
-				if txErr != nil {
-					return errors.NewError(txErr)
-				}
-			} else {
-				// Normal point or Menashi (after 3 rolls)
-				// Transition to Kids rolling
-				session.State = models.ChinchiroStateKidsRolling
-				session.CurrentPlayerIndex = 0
-				if err := c.GormDB().Save(&session).Error; err != nil {
-					return errors.NewError(err)
-				}
-			}
-		} else {
-			// Host rolled Menashi, has remaining roll count
-			if err := c.GormDB().Save(&session).Error; err != nil {
-				return errors.NewError(err)
-			}
-		}
-	case models.ChinchiroStateKidsRolling:
-		kids := make([]models.ChinchiroPlayer, 0)
-		var activeKid *models.ChinchiroPlayer
-		for i := range session.Players {
-			if !session.Players[i].IsHost {
-				kids = append(kids, session.Players[i])
-			}
-		}
-		if session.CurrentPlayerIndex >= len(kids) {
-			return errors.NewError(fmt.Errorf("invalid current player index"))
-		}
-		activeKid = &kids[session.CurrentPlayerIndex]
-
-		if event.User().ID != activeKid.UserID {
+		if errors.Is(txErr, errChinchiroNotPlayerTurn) {
 			builder := discordutil.NewMessageBuilder().
 				SetIsComponentsV2(true).
 				SetComponents(
@@ -796,54 +958,25 @@ func ChinchiroRollHandler(c *components.Components, event *events.ComponentInter
 			_ = discordutil.RespondMessage(event, builder)
 			return nil
 		}
+		return errors.NewError(txErr)
+	}
 
-		// Active kid rolls
-		dices := []int{rand.IntN(6) + 1, rand.IntN(6) + 1, rand.IntN(6) + 1}
-		activeKid.RollCount++
-		activeKid.Dices = formatDices(dices)
-		_, score, _ := evaluateHand(dices)
+	if sessionFinished {
+		chinchiro_sessions.Delete(sessionID)
+	}
 
-		if score != 0 || activeKid.RollCount >= 3 {
-			activeKid.Point = score
-			// Move to next player or finish game
-			txErr := c.GormDB().Transaction(func(tx *gorm.DB) error {
-				if err := tx.Save(activeKid).Error; err != nil {
-					return err
-				}
-				if session.CurrentPlayerIndex+1 >= len(kids) {
-					// Reload session and players from tx first to get updated roll points
-					if err := tx.Preload("Players").Where("id = ?", session.ID).First(&session).Error; err != nil {
-						return err
-					}
-					// Sort players by CreatedAt to maintain stable rotation order
-					sort.Slice(session.Players, func(i, j int) bool {
-						return session.Players[i].CreatedAt.Before(session.Players[j].CreatedAt)
-					})
-					if err := resolveChinchiroNormalResults(tx, &session); err != nil {
-						return err
-					}
-					if err := advanceToNextRoundOrFinish(c, tx, &session, event.Client()); err != nil {
-						return err
-					}
-				} else {
-					session.CurrentPlayerIndex++
-				}
-				return tx.Save(&session).Error
-			})
-			if txErr != nil {
-				return errors.NewError(txErr)
-			}
-		} else {
-			// Save active kid roll state
-			if err := c.GormDB().Save(activeKid).Error; err != nil {
-				return errors.NewError(err)
-			}
+	// Send round summary and host-skip messages after the transaction commits
+	if event.Client() != nil {
+		for _, msg := range pendingMessages {
+			_, _ = event.Client().Rest.CreateMessage(sessionChannelID, discordutil.NewMessageBuilder().
+				SetContent(msg).
+				BuildCreate())
 		}
 	}
 
 	// Fetch updated session
 	var dbSession models.ChinchiroSession
-	if err := c.GormDB().Preload("Players").Where("id = ?", session.ID).First(&dbSession).Error; err != nil {
+	if err := c.GormDB().Preload("Players").Where("id = ?", sessionID).First(&dbSession).Error; err != nil {
 		return errors.NewError(err)
 	}
 
@@ -1038,13 +1171,29 @@ func buildRoundSummaryText(c *components.Components, session *models.ChinchiroSe
 }
 
 func advanceToNextRoundOrFinish(c *components.Components, tx *gorm.DB, session *models.ChinchiroSession, client *bot.Client) error {
-	cName := currency.GetCurrencyName(c, session.GuildID)
-	// Post summary of the completed round to the channel
+	messages, finished, err := advanceToNextRoundOrFinishTx(c, tx, session, client != nil)
+	if err != nil {
+		return err
+	}
+	if finished {
+		chinchiro_sessions.Delete(session.ID)
+	}
 	if client != nil {
-		roundSummaryText := buildRoundSummaryText(c, session)
-		_, _ = client.Rest.CreateMessage(session.ChannelID, discordutil.NewMessageBuilder().
-			SetContent(roundSummaryText).
-			BuildCreate())
+		for _, msg := range messages {
+			_, _ = client.Rest.CreateMessage(session.ChannelID, discordutil.NewMessageBuilder().
+				SetContent(msg).
+				BuildCreate())
+		}
+	}
+	return nil
+}
+
+func advanceToNextRoundOrFinishTx(c *components.Components, tx *gorm.DB, session *models.ChinchiroSession, collectMessages bool) ([]string, bool, error) {
+	var messages []string
+	var cName string
+	if collectMessages {
+		cName = currency.GetCurrencyName(c, session.GuildID)
+		messages = append(messages, buildRoundSummaryText(c, session))
 	}
 
 	numPlayers := len(session.Players)
@@ -1053,8 +1202,7 @@ func advanceToNextRoundOrFinish(c *components.Components, tx *gorm.DB, session *
 		if session.CurrentHostIndex >= numPlayers {
 			// All players have been Host once! The game is completely finished.
 			session.State = models.ChinchiroStateFinished
-			chinchiro_sessions.Delete(session.ID)
-			return nil
+			return messages, true, nil
 		}
 
 		nextHost := &session.Players[session.CurrentHostIndex]
@@ -1068,19 +1216,17 @@ func advanceToNextRoundOrFinish(c *components.Components, tx *gorm.DB, session *
 		}
 
 		if points < maxLiability {
-			// Skip this host due to insufficient points, and post a message
-			if client != nil {
+			// Skip this host due to insufficient points, and record a message
+			if collectMessages {
 				skipMsg := fmt.Sprintf("⚠️ <@%s> は%s不足のため、親の番をスキップします。（必要: %d %s, 現在: %d %s）", nextHost.UserID.String(), cName, maxLiability, cName, points, cName)
-				_, _ = client.Rest.CreateMessage(session.ChannelID, discordutil.NewMessageBuilder().
-					SetContent(skipMsg).
-					BuildCreate())
+				messages = append(messages, skipMsg)
 			}
 			continue
 		}
 
 		// Deduct/lock max liability from the new Host
 		if err := currency.AddPointTx(tx, nextHost.UserID, session.GuildID, -maxLiability); err != nil {
-			return err
+			return nil, false, err
 		}
 
 		// Escrow session.Bet from each kid player based on the new host's UserID
@@ -1088,7 +1234,7 @@ func advanceToNextRoundOrFinish(c *components.Components, tx *gorm.DB, session *
 			p := &session.Players[i]
 			if p.UserID != nextHost.UserID {
 				if err := currency.AddPointTx(tx, p.UserID, session.GuildID, -session.Bet); err != nil {
-					return err
+					return nil, false, err
 				}
 			}
 		}
@@ -1109,10 +1255,10 @@ func advanceToNextRoundOrFinish(c *components.Components, tx *gorm.DB, session *
 			p.Point = 0
 			p.IsHost = (p.UserID == nextHost.UserID)
 			if err := tx.Save(p).Error; err != nil {
-				return err
+				return nil, false, err
 			}
 		}
 
-		return nil
+		return messages, false, nil
 	}
 }
