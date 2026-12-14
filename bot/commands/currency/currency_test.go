@@ -124,12 +124,12 @@ func TestAddPointTx_SeasonPoints(t *testing.T) {
 		t.Errorf("expected PointsEarned to be 100, got %d", su.PointsEarned)
 	}
 
-	// 2. Pay negative points (deduction)
+	// 2. Deduct points using DeductPointTx
 	err = gdb.Transaction(func(tx *gorm.DB) error {
-		return AddPointTx(tx, userID, guildID, -30)
+		return DeductPointTx(tx, userID, guildID, 30)
 	})
 	if err != nil {
-		t.Fatalf("failed to AddPointTx with negative points: %v", err)
+		t.Fatalf("failed to DeductPointTx: %v", err)
 	}
 
 	// Verify points in GoPoint (should be 70) and GoPointSeasonUser (should be 70: 100 - 30)
@@ -145,6 +145,95 @@ func TestAddPointTx_SeasonPoints(t *testing.T) {
 	}
 	if su.PointsEarned != 70 {
 		t.Errorf("expected PointsEarned to be 70, got %d", su.PointsEarned)
+	}
+}
+
+func TestAddCurrencyTx_RejectsNegativePoints(t *testing.T) {
+	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed to open sqlite DB: %v", err)
+	}
+
+	for _, model := range []any{&models.User{}, &models.Guild{}, &models.Currency{}, &models.CurrencySeason{}, &models.CurrencySeasonUser{}} {
+		if err := createSQLiteTable(gdb, model); err != nil {
+			t.Fatalf("failed to create table for %T: %v", model, err)
+		}
+	}
+
+	dbWrapper := &database.DB{DB: gdb}
+	comp := components.New(context.Background(), components.Config{}, dbWrapper)
+
+	guildID := snowflake.ID(5678)
+	existingUserID := snowflake.ID(1234)
+	missingUserID := snowflake.ID(4321)
+
+	_ = gdb.Create(&models.Guild{ID: guildID})
+	_ = gdb.Create(&models.User{ID: existingUserID})
+	_ = gdb.Create(&models.Currency{UserID: existingUserID, GuildID: guildID, Points: 50})
+
+	activeSeason := models.CurrencySeason{
+		ID:        uuid.New(),
+		GuildID:   guildID,
+		Name:      "Negative Guard Season",
+		StartTime: time.Now().Add(-1 * time.Hour),
+		EndTime:   time.Now().Add(1 * time.Hour),
+		IsActive:  true,
+		Criteria:  "earned",
+	}
+	if err := gdb.Create(&activeSeason).Error; err != nil {
+		t.Fatalf("failed to create active season: %v", err)
+	}
+
+	// Reject negative delta for existing user via AddCurrencyTx and AddPointTx
+	if err := gdb.Transaction(func(tx *gorm.DB) error {
+		return AddCurrencyTx(tx, existingUserID, guildID, -10)
+	}); err == nil {
+		t.Fatal("expected AddCurrencyTx(-10) to return an error, got nil")
+	}
+	if err := gdb.Transaction(func(tx *gorm.DB) error {
+		return AddPointTx(tx, existingUserID, guildID, -1)
+	}); err == nil {
+		t.Fatal("expected AddPointTx(-1) to return an error, got nil")
+	}
+
+	// Reject negative delta via AddCurrency and AddPoint
+	if err := AddCurrency(comp, existingUserID, guildID, -5); err == nil {
+		t.Fatal("expected AddCurrency(-5) to return an error, got nil")
+	}
+	if err := AddPoint(comp, existingUserID, guildID, -5); err == nil {
+		t.Fatal("expected AddPoint(-5) to return an error, got nil")
+	}
+
+	// Existing balance must remain untouched
+	var cur models.Currency
+	if err := gdb.Where("user_id = ? AND guild_id = ?", existingUserID, guildID).First(&cur).Error; err != nil {
+		t.Fatalf("failed to fetch existing currency: %v", err)
+	}
+	if cur.Points != 50 {
+		t.Errorf("expected balance to remain 50, got %d", cur.Points)
+	}
+
+	// Reject negative delta for user without a currency row (must not insert negative row)
+	if err := gdb.Transaction(func(tx *gorm.DB) error {
+		return AddCurrencyTx(tx, missingUserID, guildID, -25)
+	}); err == nil {
+		t.Fatal("expected AddCurrencyTx(-25) for missing user to return an error, got nil")
+	}
+	var count int64
+	if err := gdb.Model(&models.Currency{}).Where("user_id = ? AND guild_id = ?", missingUserID, guildID).Count(&count).Error; err != nil {
+		t.Fatalf("failed to count missing user currency rows: %v", err)
+	}
+	if count != 0 {
+		t.Errorf("expected 0 currency rows for missing user, got %d", count)
+	}
+
+	// Active season user table must remain untouched
+	var seasonCount int64
+	if err := gdb.Model(&models.CurrencySeasonUser{}).Where("season_id = ?", activeSeason.ID).Count(&seasonCount).Error; err != nil {
+		t.Fatalf("failed to count season user rows: %v", err)
+	}
+	if seasonCount != 0 {
+		t.Errorf("expected 0 season user rows, got %d", seasonCount)
 	}
 }
 
