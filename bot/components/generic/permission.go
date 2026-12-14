@@ -67,32 +67,27 @@ func PermissionCheck(ctx context.Context, c *components.Components, g *models.Gu
 		return true
 	}
 
+	remainingPerms := perms
 	var member models.Member
 	if err := c.GormDB().Where("guild_id = ? AND user_id = ?", guildID, m.User.ID).First(&member).Error; err == nil {
+		remainingPerms = make([]Permission, 0, len(perms))
 		for _, p := range perms {
-			var r bool
-			if p.Default() {
-				if member.Permission.Disabled(p.PermString()) {
-					return false
-				} else {
-					r = true
-				}
-			} else {
-				if member.Permission.Enabled(p.PermString()) {
-					r = true
-				} else if member.Permission.Disabled(p.PermString()) {
-					return false
-				}
+			if member.Permission.Enabled(p.PermString()) {
+				return true
 			}
-			if r {
-				return r
+			if member.Permission.Disabled(p.PermString()) {
+				continue
 			}
+			remainingPerms = append(remainingPerms, p)
+		}
+		if len(remainingPerms) == 0 {
+			return false
 		}
 	}
 
 	m.RoleIDs = append(m.RoleIDs, guildID)
 
-	return RolePermissionCheck(g, guildID, client, m.RoleIDs, perms)
+	return RolePermissionCheck(g, guildID, client, m.RoleIDs, remainingPerms)
 }
 
 func RolePermissionCheck(g *models.Guild, guildID snowflake.ID, client *bot.Client, roleIds []snowflake.ID, perms []Permission) bool {
