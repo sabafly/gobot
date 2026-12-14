@@ -14,6 +14,7 @@ import (
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/snowflake/v2"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/sabafly/gobot/bot/components"
 	"github.com/sabafly/gobot/bot/components/generic"
@@ -848,45 +849,58 @@ func GiveCurrency(c *components.Components, userID snowflake.ID, targetUserID sn
 	if userID == targetUserID {
 		return errors.NewError(fmt.Errorf("cannot give currency to yourself"))
 	}
-	user, err := database.GetOrCreateUser(c.GormDB(), userID)
-	if err != nil {
-		slog.Error("failed to find or create user", "error", err, "user_id", userID)
-		return errors.NewError(err)
+	if point <= 0 {
+		return errors.NewError(fmt.Errorf("point must be positive"))
 	}
-	targetUser, err := database.GetOrCreateUser(c.GormDB(), targetUserID)
-	if err != nil {
-		slog.Error("failed to find or create target user", "error", err, "target_user_id", targetUserID)
-		return errors.NewError(err)
-	}
-	userPoint := models.Currency{
-		UserID:  user.ID,
-		GuildID: guildID,
-	}
-	if err := c.GormDB().Where(userPoint).FirstOrInit(&userPoint).Error; err != nil {
-		slog.Error("failed to find user point", "error", err, "user_id", userID, "guild_id", guildID)
-		return errors.NewError(err)
-	}
-	if userPoint.Points < point {
-		slog.Error("not enough points to give", "user_id", userID, "target_user_id", targetUser.ID, "guild_id", guildID, "points", point)
-		return errors.NewError(fmt.Errorf("not enough points to give"))
-	}
-	userPoint.Points -= point
-	if err := c.GormDB().Save(&userPoint).Error; err != nil {
-		slog.Error("failed to update user point", "error", err, "user_id", userID, "guild_id", guildID)
-		return errors.NewError(err)
-	}
-	targetUserPoint := models.Currency{
-		UserID:  targetUserID,
-		GuildID: guildID,
-	}
-	if err := c.GormDB().Where(targetUserPoint).FirstOrInit(&targetUserPoint).Error; err != nil {
-		slog.Error("failed to find target user point", "error", err, "target_user_id", targetUserID, "guild_id", guildID)
-		return errors.NewError(err)
-	}
-	targetUserPoint.Points += point
-	if err := c.GormDB().Save(&targetUserPoint).Error; err != nil {
-		slog.Error("failed to update target user point", "error", err, "target_user_id", targetUserID, "guild_id", guildID)
-		return errors.NewError(err)
+	if err := c.GormDB().Transaction(func(tx *gorm.DB) error {
+		user, err := database.GetOrCreateUser(tx, userID)
+		if err != nil {
+			slog.Error("failed to find or create user", "error", err, "user_id", userID)
+			return errors.NewError(err)
+		}
+		targetUser, err := database.GetOrCreateUser(tx, targetUserID)
+		if err != nil {
+			slog.Error("failed to find or create target user", "error", err, "target_user_id", targetUserID)
+			return errors.NewError(err)
+		}
+
+		debitResult := tx.Model(&models.Currency{}).
+			Where("user_id = ? AND guild_id = ? AND points >= ?", user.ID, guildID, point).
+			Update("points", gorm.Expr("points - ?", point))
+		if debitResult.Error != nil {
+			slog.Error("failed to update user point", "error", debitResult.Error, "user_id", userID, "guild_id", guildID)
+			return errors.NewError(debitResult.Error)
+		}
+		if debitResult.RowsAffected == 0 {
+			slog.Error("not enough points to give", "user_id", userID, "target_user_id", targetUser.ID, "guild_id", guildID, "points", point)
+			return errors.NewError(fmt.Errorf("not enough points to give"))
+		}
+
+		creditResult := tx.Model(&models.Currency{}).
+			Where("user_id = ? AND guild_id = ?", targetUser.ID, guildID).
+			Update("points", gorm.Expr("points + ?", point))
+		if creditResult.Error != nil {
+			slog.Error("failed to update target user point", "error", creditResult.Error, "target_user_id", targetUserID, "guild_id", guildID)
+			return errors.NewError(creditResult.Error)
+		}
+		if creditResult.RowsAffected == 0 {
+			targetUserPoint := models.Currency{
+				UserID:  targetUser.ID,
+				GuildID: guildID,
+				Points:  point,
+			}
+			if err := tx.Clauses(clause.OnConflict{
+				Columns:   []clause.Column{{Name: "user_id"}, {Name: "guild_id"}},
+				DoUpdates: clause.Assignments(map[string]any{"points": gorm.Expr("points + ?", point)}),
+			}).Create(&targetUserPoint).Error; err != nil {
+				slog.Error("failed to create target user point", "error", err, "target_user_id", targetUserID, "guild_id", guildID)
+				return errors.NewError(err)
+			}
+		}
+
+		return nil
+	}); err != nil {
+		return err
 	}
 	slog.Info("points given successfully", "user_id", userID, "target_user_id", targetUserID, "guild_id", guildID, "points", point)
 	return nil
