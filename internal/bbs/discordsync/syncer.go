@@ -21,7 +21,6 @@ package discordsync
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -74,6 +73,11 @@ type guildLocaleRefreshState struct {
 	timer     *time.Timer
 }
 
+type mountThreadKey struct {
+	mountID  uuid.UUID
+	threadID uuid.UUID
+}
+
 // Syncer bridges BBS domain state with Discord channels, threads, and multi-guild mirrors.
 type Syncer struct {
 	Service               *bbs.Service
@@ -87,30 +91,13 @@ type Syncer struct {
 	LocaleRefreshDebounce time.Duration
 	LocaleRefreshTimeout  time.Duration
 
-	anchorMu         sync.Mutex
-	anchorQ          map[snowflake.ID]*anchorQueue
-	localeRefreshMu  sync.Mutex
-	localeRefresh    map[snowflake.ID]*guildLocaleRefreshState
-	threadEditLocks  [64]sync.Mutex
-	mountThreadLocks [128]sync.Mutex
-}
-
-func (s *Syncer) threadEditMutex(discordThreadID snowflake.ID) *sync.Mutex {
-	v := uint64(discordThreadID)
-	v ^= v >> 22
-	idx := v % uint64(len(s.threadEditLocks))
-	return &s.threadEditLocks[idx]
-}
-
-func (s *Syncer) mountThreadMutex(mountID, threadID uuid.UUID) *sync.Mutex {
-	var buf [32]byte
-	copy(buf[:16], mountID[:])
-	copy(buf[16:], threadID[:])
-	var acc uint64
-	for i := range 4 {
-		acc ^= binary.LittleEndian.Uint64(buf[i*8 : (i+1)*8])
-	}
-	return &s.mountThreadLocks[acc%uint64(len(s.mountThreadLocks))]
+	anchorMu          sync.Mutex
+	anchorQ           map[snowflake.ID]*anchorQueue
+	localeRefreshMu   sync.Mutex
+	localeRefresh     map[snowflake.ID]*guildLocaleRefreshState
+	threadEditLocks   bbs.KeyedMutex[snowflake.ID]
+	channelGuideLocks bbs.KeyedMutex[snowflake.ID]
+	mountThreadLocks  bbs.KeyedMutex[mountThreadKey]
 }
 
 func (s *Syncer) boardGuideOptions(board bbs.Board) BoardGuideOptions {
@@ -568,100 +555,122 @@ func (s *Syncer) mirrorNewThreadToMountLocked(
 	locale discord.Locale,
 	probeSeq uint64,
 ) (snowflake.ID, snowflake.ID, error) {
-	mtLock := s.mountThreadMutex(mount.ID, thread.ID)
-	mtLock.Lock()
-	defer mtLock.Unlock()
+	mtKey := mountThreadKey{mountID: mount.ID, threadID: thread.ID}
+	var (
+		discordThreadID   snowflake.ID
+		firstMsgID        snowflake.ID
+		mirror            *bbs.ThreadMirror
+		mountLocale       discord.Locale
+		createdTextThread bool
+		reusedExisting    bool
+		mirrorErr         error
+	)
+	func() {
+		s.mountThreadLocks.Lock(mtKey)
+		defer s.mountThreadLocks.Unlock(mtKey)
 
-	if existing, err := s.Service.Store.GetThreadMirrorByMountAndThread(ctx, mount.ID, thread.ID); err == nil && existing != nil {
-		var firstMsgID snowflake.ID
-		if pm, pErr := s.Service.Store.GetPostMirrorByPostAndGuild(ctx, firstPost.ID, mount.GuildID); pErr == nil && pm != nil {
-			firstMsgID = pm.DiscordMessageID
-		}
-		return existing.DiscordThreadID, firstMsgID, nil
-	}
-
-	mountLocale := s.resolveMountLocaleWithFallback(ctx, client, mount, locale)
-
-	msgCreate := RenderPostMessageCreate(firstPost, thread, nil, mountLocale)
-	if err := s.Validator.ValidateMessageCreate(msgCreate); err != nil {
-		return 0, 0, err
-	}
-	title := TruncateRunes(thread.Title, MaxChannelNameRunes)
-
-	var discordThreadID, firstMsgID snowflake.ID
-	var createdTextThread bool
-	if mount.IsForum {
-		var tags []snowflake.ID
-		if fc, ok := client.Caches.GuildForumChannel(mount.ChannelID); ok {
-			var tErr error
-			tags, tErr = ResolveForumTags(fc)
-			if tErr != nil {
-				return 0, 0, tErr
+		if existing, err := s.Service.Store.GetThreadMirrorByMountAndThread(ctx, mount.ID, thread.ID); err == nil && existing != nil {
+			discordThreadID = existing.DiscordThreadID
+			if pm, pErr := s.Service.Store.GetPostMirrorByPostAndGuild(ctx, firstPost.ID, mount.GuildID); pErr == nil && pm != nil {
+				firstMsgID = pm.DiscordMessageID
 			}
+			reusedExisting = true
+			return
 		}
-		tp, err := client.Rest.CreatePostInThreadChannel(mount.ChannelID, discord.ThreadChannelPostCreate{
-			Name:                title,
-			AutoArchiveDuration: discord.AutoArchiveDuration24h,
-			Message:             msgCreate,
-			AppliedTags:         tags,
-		})
-		if err != nil {
-			s.handleMountRESTError(ctx, mount.ID, probeSeq, err)
-			return 0, 0, err
+
+		mountLocale = s.resolveMountLocaleWithFallback(ctx, client, mount, locale)
+
+		msgCreate := RenderPostMessageCreate(firstPost, thread, nil, mountLocale)
+		if err := s.Validator.ValidateMessageCreate(msgCreate); err != nil {
+			mirrorErr = err
+			return
 		}
-		discordThreadID = tp.ID()
-		firstMsgID = tp.Message.ID
-		if firstMsgID == 0 {
-			firstMsgID = tp.ID()
+		title := TruncateRunes(thread.Title, MaxChannelNameRunes)
+
+		if mount.IsForum {
+			var tags []snowflake.ID
+			if fc, ok := client.Caches.GuildForumChannel(mount.ChannelID); ok {
+				var tErr error
+				tags, tErr = ResolveForumTags(fc)
+				if tErr != nil {
+					mirrorErr = tErr
+					return
+				}
+			}
+			tp, err := client.Rest.CreatePostInThreadChannel(mount.ChannelID, discord.ThreadChannelPostCreate{
+				Name:                title,
+				AutoArchiveDuration: discord.AutoArchiveDuration24h,
+				Message:             msgCreate,
+				AppliedTags:         tags,
+			})
+			if err != nil {
+				s.handleMountRESTError(ctx, mount.ID, probeSeq, err)
+				mirrorErr = err
+				return
+			}
+			discordThreadID = tp.ID()
+			firstMsgID = tp.Message.ID
+			if firstMsgID == 0 {
+				firstMsgID = tp.ID()
+			}
+		} else {
+			gt, err := client.Rest.CreateThread(mount.ChannelID, discord.GuildPublicThreadCreate{
+				Name:                title,
+				AutoArchiveDuration: discord.AutoArchiveDuration24h,
+			})
+			if err != nil {
+				s.handleMountRESTError(ctx, mount.ID, probeSeq, err)
+				mirrorErr = err
+				return
+			}
+			discordThreadID = gt.ID()
+			m, err := client.Rest.CreateMessage(discordThreadID, msgCreate)
+			if err != nil {
+				s.Guard.RecordError(uuid.Nil, err, time.Now())
+				if delErr := client.Rest.DeleteChannel(discordThreadID); delErr != nil {
+					slog.Warn("bbs failed to cleanup orphan discord thread after OP send failure", "discord_thread_id", discordThreadID, "err", delErr)
+				}
+				mirrorErr = err
+				return
+			}
+			firstMsgID = m.ID
+			createdTextThread = true
 		}
-	} else {
-		gt, err := client.Rest.CreateThread(mount.ChannelID, discord.GuildPublicThreadCreate{
-			Name:                title,
-			AutoArchiveDuration: discord.AutoArchiveDuration24h,
-		})
-		if err != nil {
-			s.handleMountRESTError(ctx, mount.ID, probeSeq, err)
-			return 0, 0, err
+
+		s.Guard.RecordMountSuccess(mount.ID)
+
+		mirror = &bbs.ThreadMirror{
+			ID:              uuidv7.New(),
+			ThreadID:        thread.ID,
+			BoardMountID:    mount.ID,
+			GuildID:         mount.GuildID,
+			DiscordThreadID: discordThreadID,
+			SyncedUpToRes:   firstPost.ResNumber,
+			CreatedAt:       time.Now(),
 		}
-		discordThreadID = gt.ID()
-		m, err := client.Rest.CreateMessage(discordThreadID, msgCreate)
-		if err != nil {
-			s.Guard.RecordError(uuid.Nil, err, time.Now())
+		postMirror := &bbs.PostMirror{
+			ID:               uuidv7.New(),
+			PostID:           firstPost.ID,
+			ThreadID:         thread.ID,
+			ResNumber:        firstPost.ResNumber,
+			ThreadMirrorID:   mirror.ID,
+			GuildID:          mount.GuildID,
+			DiscordMessageID: firstMsgID,
+			CreatedAt:        time.Now(),
+		}
+		if err := s.Service.Store.CreateThreadAndPostMirror(ctx, mirror, postMirror); err != nil {
 			if delErr := client.Rest.DeleteChannel(discordThreadID); delErr != nil {
-				slog.Warn("bbs failed to cleanup orphan discord thread after OP send failure", "discord_thread_id", discordThreadID, "err", delErr)
+				slog.Warn("bbs failed to cleanup orphan discord thread after mirror save error", "discord_thread_id", discordThreadID, "err", delErr)
 			}
-			return 0, 0, err
+			mirrorErr = err
+			return
 		}
-		firstMsgID = m.ID
-		createdTextThread = true
+	}()
+	if mirrorErr != nil {
+		return 0, 0, mirrorErr
 	}
-
-	s.Guard.RecordMountSuccess(mount.ID)
-
-	mirror := &bbs.ThreadMirror{
-		ID:              uuidv7.New(),
-		ThreadID:        thread.ID,
-		BoardMountID:    mount.ID,
-		GuildID:         mount.GuildID,
-		DiscordThreadID: discordThreadID,
-		SyncedUpToRes:   firstPost.ResNumber,
-		CreatedAt:       time.Now(),
-	}
-	postMirror := &bbs.PostMirror{
-		ID:               uuidv7.New(),
-		PostID:           firstPost.ID,
-		ThreadID:         thread.ID,
-		ResNumber:        firstPost.ResNumber,
-		ThreadMirrorID:   mirror.ID,
-		GuildID:          mount.GuildID,
-		DiscordMessageID: firstMsgID,
-		CreatedAt:        time.Now(),
-	}
-	if err := s.Service.Store.CreateThreadAndPostMirror(ctx, mirror, postMirror); err != nil {
-		if delErr := client.Rest.DeleteChannel(discordThreadID); delErr != nil {
-			slog.Warn("bbs failed to cleanup orphan discord thread after mirror save error", "discord_thread_id", discordThreadID, "err", delErr)
-		}
-		return 0, 0, err
+	if reusedExisting {
+		return discordThreadID, firstMsgID, nil
 	}
 
 	if createdTextThread {
@@ -884,9 +893,8 @@ func (s *Syncer) mirrorPostToMount(
 	var sendMirrorErr error
 	var alreadyMirrored bool
 	func() {
-		muLock := s.threadEditMutex(mirror.DiscordThreadID)
-		muLock.Lock()
-		defer muLock.Unlock()
+		s.threadEditLocks.Lock(mirror.DiscordThreadID)
+		defer s.threadEditLocks.Unlock(mirror.DiscordThreadID)
 
 		if existingPM, pmErr := s.Service.Store.GetPostMirrorByPostAndGuild(ctx, post.ID, mount.GuildID); pmErr == nil && existingPM != nil {
 			alreadyMirrored = true
@@ -966,9 +974,8 @@ func (s *Syncer) scheduleControlPanel(client *bot.Client, mirror *bbs.ThreadMirr
 		if s.Guard.IsThrottled(time.Now()) {
 			return
 		}
-		muLock := s.threadEditMutex(mirrorCopy.DiscordThreadID)
-		muLock.Lock()
-		defer muLock.Unlock()
+		s.threadEditLocks.Lock(mirrorCopy.DiscordThreadID)
+		defer s.threadEditLocks.Unlock(mirrorCopy.DiscordThreadID)
 
 		latestMirror, err := s.Service.Store.GetThreadMirror(ctx, mirrorCopy.ID)
 		if err != nil {
@@ -1075,11 +1082,10 @@ func (s *Syncer) processAnchorJob(discordThreadID snowflake.ID, job anchorItem) 
 		return
 	}
 	resolveURL := s.guildURLResolver(ctx, job.thread.ID, job.guildID, discordThreadID)
-	muLock := s.threadEditMutex(discordThreadID)
 	for _, resNum := range job.resNums {
 		func() {
-			muLock.Lock()
-			defer muLock.Unlock()
+			s.threadEditLocks.Lock(discordThreadID)
+			defer s.threadEditLocks.Unlock(discordThreadID)
 			if s.Guard.IsThrottled(time.Now()) {
 				return
 			}
@@ -1156,8 +1162,7 @@ func (s *Syncer) SyncAbone(ctx context.Context, client *bot.Client, post bbs.Pos
 			continue
 		}
 
-		muLock := s.threadEditMutex(tm.DiscordThreadID)
-		muLock.Lock()
+		s.threadEditLocks.Lock(tm.DiscordThreadID)
 		wasArchived, editErr := WithUnarchiveRetryState(client, tm.DiscordThreadID, func() error {
 			_, uErr := client.Rest.UpdateMessage(tm.DiscordThreadID, pm.DiscordMessageID, mu)
 			return uErr
@@ -1184,7 +1189,7 @@ func (s *Syncer) SyncAbone(ctx context.Context, client *bot.Client, post bbs.Pos
 				}
 			}
 		}
-		muLock.Unlock()
+		s.threadEditLocks.Unlock(tm.DiscordThreadID)
 	}
 	return errors.Join(errs...)
 }
@@ -1214,8 +1219,7 @@ func (s *Syncer) SyncArchive(ctx context.Context, client *bot.Client, board bbs.
 			mountLocale = s.ResolveGuildLocale(ctx, client, mirror.GuildID, i18n.DefaultLocale())
 		}
 
-		muLock := s.threadEditMutex(mirror.DiscordThreadID)
-		muLock.Lock()
+		s.threadEditLocks.Lock(mirror.DiscordThreadID)
 		latestMirror := mirror
 		if fresh, gErr := s.Service.Store.GetThreadMirror(ctx, mirror.ID); gErr == nil && fresh != nil {
 			latestMirror = *fresh
@@ -1258,7 +1262,7 @@ func (s *Syncer) SyncArchive(ctx context.Context, client *bot.Client, board bbs.
 		if err := ArchiveAndLockThread(client, latestMirror.DiscordThreadID, isForum); err != nil {
 			slog.Warn("bbs failed to archive/lock discord thread", "discord_thread_id", latestMirror.DiscordThreadID, "err", err)
 		}
-		muLock.Unlock()
+		s.threadEditLocks.Unlock(mirror.DiscordThreadID)
 	}
 }
 
@@ -1352,9 +1356,8 @@ func (s *Syncer) RefreshBoardGuide(ctx context.Context, client *bot.Client, guil
 	if err != nil || !mount.Active {
 		return
 	}
-	muLock := s.threadEditMutex(mount.ChannelID)
-	muLock.Lock()
-	defer muLock.Unlock()
+	s.channelGuideLocks.Lock(mount.ChannelID)
+	defer s.channelGuideLocks.Unlock(mount.ChannelID)
 
 	latestMount, err := s.Service.Store.GetBoardMount(ctx, mount.ID)
 	if err != nil || !latestMount.Active {
@@ -1401,9 +1404,8 @@ func (s *Syncer) repositionBoardTextGuide(ctx context.Context, client *bot.Clien
 	if client == nil || s.Guard.IsThrottled(time.Now()) {
 		return
 	}
-	muLock := s.threadEditMutex(mount.ChannelID)
-	muLock.Lock()
-	defer muLock.Unlock()
+	s.channelGuideLocks.Lock(mount.ChannelID)
+	defer s.channelGuideLocks.Unlock(mount.ChannelID)
 
 	latestMount, err := s.Service.Store.GetBoardMount(ctx, mount.ID)
 	if err != nil || !latestMount.Active {
