@@ -43,9 +43,11 @@ import (
 )
 
 const (
-	minReconnectBackoff = 1 * time.Second
-	maxReconnectBackoff = 60 * time.Second
-	maxSSETokenBytes    = 4 * 1024 * 1024
+	minReconnectBackoff      = 1 * time.Second
+	maxReconnectBackoff      = 60 * time.Second
+	maxSSETokenBytes         = 4 * 1024 * 1024
+	defaultEventQueueSize    = 512
+	defaultResyncConcurrency = 4
 )
 
 // Subscriber maintains a persistent SSE event stream against Origin and drives idempotent catch-up
@@ -54,6 +56,10 @@ type Subscriber struct {
 	provider *RemoteProvider
 	svc      *bbs.Service
 	syncer   *discordsync.Syncer
+
+	eventQueueSize    int
+	resyncConcurrency int
+	eventHandler      func(ctx context.Context, client *bot.Client, we WireEvent)
 
 	mu        sync.Mutex
 	lastSeq   uint64
@@ -152,6 +158,50 @@ func (sub *Subscriber) connectOnce(ctx context.Context, client *bot.Client) bool
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	queueCap := sub.eventQueueSize
+	if queueCap <= 0 {
+		queueCap = defaultEventQueueSize
+	}
+
+	workerCtx, cancelWorker := context.WithCancel(ctx)
+	eventCh := make(chan WireEvent, queueCap)
+	var workerWG sync.WaitGroup
+	// Safety net ensuring the worker always exits before connectOnce returns.
+	defer func() {
+		cancelWorker()
+		workerWG.Wait()
+	}()
+
+	workerWG.Add(1)
+	go func() {
+		defer workerWG.Done()
+		for {
+			select {
+			case <-workerCtx.Done():
+				return
+			case we, ok := <-eventCh:
+				if !ok {
+					return
+				}
+				if workerCtx.Err() != nil {
+					return
+				}
+				sub.dispatchWireEvent(workerCtx, client, we)
+				if workerCtx.Err() != nil {
+					return
+				}
+				sub.mu.Lock()
+				if we.Epoch != "" {
+					sub.lastEpoch = we.Epoch
+				}
+				if we.Seq > sub.lastSeq {
+					sub.lastSeq = we.Seq
+				}
+				sub.mu.Unlock()
+			}
+		}
+	}()
+
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxSSETokenBytes)
 
@@ -174,9 +224,10 @@ func (sub *Subscriber) connectOnce(ctx context.Context, client *bot.Client) bool
 
 		switch name {
 		case "resync":
-			// Close the current stream and let the next connectOnce run resyncMountedBoards
-			// before subscribing to avoid overflowing the SSE buffer during catch-up.
+			// Close the current stream, cancel pending worker work, and let the next connectOnce
+			// run resyncMountedBoards before subscribing to avoid overflowing the SSE buffer.
 			resyncRequested = true
+			cancelWorker()
 			sub.mu.Lock()
 			sub.needSync = true
 			sub.mu.Unlock()
@@ -210,17 +261,19 @@ func (sub *Subscriber) connectOnce(ctx context.Context, client *bot.Client) bool
 			}
 		}
 
-		sub.handleWireEvent(ctx, client, we)
-
-		sub.mu.Lock()
-		if we.Epoch != "" {
-			sub.lastEpoch = we.Epoch
+		select {
+		case eventCh <- we:
+			return true
+		default:
+			slog.Warn("bbs federation SSE worker queue full; closing stream for resync",
+				"remote", sub.provider.RemoteKey(), "queue_cap", queueCap, "seq", we.Seq)
+			resyncRequested = true
+			cancelWorker()
+			sub.mu.Lock()
+			sub.needSync = true
+			sub.mu.Unlock()
+			return false
 		}
-		if we.Seq > sub.lastSeq {
-			sub.lastSeq = we.Seq
-		}
-		sub.mu.Unlock()
-		return true
 	}
 
 	for scanner.Scan() {
@@ -255,10 +308,25 @@ func (sub *Subscriber) connectOnce(ctx context.Context, client *bot.Client) bool
 			evData.WriteString(val)
 		}
 	}
-	if err := scanner.Err(); err != nil && ctx.Err() == nil {
+	if err := scanner.Err(); err != nil && ctx.Err() == nil && !resyncRequested {
 		slog.Warn("bbs federation SSE stream ended with error", "remote", sub.provider.RemoteKey(), "err", err)
 	}
+	_ = resp.Body.Close()
+	if resyncRequested {
+		cancelWorker()
+	}
+	close(eventCh)
+	workerWG.Wait()
+	cancelWorker()
 	return !resyncRequested
+}
+
+func (sub *Subscriber) dispatchWireEvent(ctx context.Context, client *bot.Client, we WireEvent) {
+	if sub.eventHandler != nil {
+		sub.eventHandler(ctx, client, we)
+		return
+	}
+	sub.handleWireEvent(ctx, client, we)
 }
 
 func (sub *Subscriber) hasActiveMountsForBoard(ctx context.Context, boardID uuid.UUID) bool {
@@ -350,6 +418,49 @@ func (sub *Subscriber) refreshBoardMountsGuides(ctx context.Context, client *bot
 	}
 }
 
+func runBoundedPool(ctx context.Context, concurrency int, total int, fn func(idx int)) {
+	if total <= 0 {
+		return
+	}
+	if concurrency <= 0 {
+		concurrency = defaultResyncConcurrency
+	}
+	workers := min(concurrency, total)
+	if workers <= 1 {
+		for i := range total {
+			if ctx.Err() != nil {
+				return
+			}
+			fn(i)
+		}
+		return
+	}
+
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if ctx.Err() != nil {
+					continue
+				}
+				fn(idx)
+			}
+		}()
+	}
+
+	for i := range total {
+		if ctx.Err() != nil {
+			break
+		}
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
+}
+
 func (sub *Subscriber) resyncMountedBoards(ctx context.Context, client *bot.Client, allowedBoardIDs []uuid.UUID) {
 	if sub.svc == nil || sub.svc.Store == nil {
 		return
@@ -362,6 +473,18 @@ func (sub *Subscriber) resyncMountedBoards(ctx context.Context, client *bot.Clie
 		return
 	}
 
+	type boardGroup struct {
+		boardID uuid.UUID
+		mounts  []bbs.BoardMount
+
+		board         *bbs.Board
+		boardErr      error
+		activeThreads []bbs.Thread
+		threadsErr    error
+	}
+
+	groupIndex := make(map[uuid.UUID]int)
+	groups := make([]*boardGroup, 0)
 	for _, m := range mounts {
 		if ctx.Err() != nil {
 			return
@@ -374,80 +497,205 @@ func (sub *Subscriber) resyncMountedBoards(ctx context.Context, client *bot.Clie
 				"remote", sub.provider.RemoteKey(), "board_id", m.BoardID, "mount_id", m.ID)
 			continue
 		}
-		board, bErr := sub.provider.GetBoard(ctx, m.BoardID)
-		if bErr != nil {
-			if errors.Is(bErr, bbs.ErrNotFound) {
-				_ = sub.svc.Store.DeactivateBoardMount(ctx, m.ID)
-			}
-			continue
+		idx, ok := groupIndex[m.BoardID]
+		if !ok {
+			idx = len(groups)
+			groupIndex[m.BoardID] = idx
+			groups = append(groups, &boardGroup{boardID: m.BoardID})
 		}
-		if sub.syncer != nil && client != nil {
-			sub.syncer.RefreshBoardGuide(ctx, client, m.GuildID, m.BoardID, discord.Locale(m.Locale))
-		}
+		groups[idx].mounts = append(groups[idx].mounts, m)
+	}
+	if len(groups) == 0 {
+		return
+	}
 
-		mirrors, tmErr := sub.svc.Store.ListThreadMirrorsByMount(ctx, m.ID)
-		if tmErr != nil {
-			continue
-		}
-		mirroredThreadIDs := make(map[uuid.UUID]struct{}, len(mirrors))
-		for _, mirror := range mirrors {
-			mirroredThreadIDs[mirror.ThreadID] = struct{}{}
-			if ctx.Err() != nil {
-				return
-			}
-			thread, tErr := sub.provider.GetThread(ctx, mirror.ThreadID)
-			if tErr != nil {
-				continue
-			}
-			posts, pErr := sub.provider.Client().ListPostsAfterRes(ctx, mirror.ThreadID, mirror.SyncedUpToRes)
-			if pErr != nil {
-				slog.Warn("bbs federation resync posts failed", "thread_id", mirror.ThreadID, "err", pErr)
-				continue
-			}
-			if sub.syncer != nil && client != nil {
-				for _, post := range posts {
-					sub.syncer.FanoutPost(ctx, client, *board, *thread, post, nil, discord.Locale(m.Locale))
-				}
-				if thread.Status == bbs.ThreadStatusArchived && !mirror.ArchivedSynced {
-					sub.syncer.SyncArchive(ctx, client, *board, *thread, thread.ResCount >= thread.Rules.Normalize().MaxRes)
-				}
-			}
-		}
+	concurrency := sub.resyncConcurrency
+	if concurrency <= 0 {
+		concurrency = defaultResyncConcurrency
+	}
 
+	// Phase 1: Deduplicated GetBoard and active ListThreads per unique BoardID with bounded concurrency.
+	runBoundedPool(ctx, concurrency, len(groups), func(i int) {
+		g := groups[i]
+		board, bErr := sub.provider.GetBoard(ctx, g.boardID)
+		g.board = board
+		g.boardErr = bErr
+		if bErr != nil || ctx.Err() != nil {
+			return
+		}
 		activeStatus := bbs.ThreadStatusActive
-		activeThreads, ltErr := sub.provider.ListThreads(ctx, bbs.ThreadFilter{
-			BoardID: m.BoardID,
+		threads, ltErr := sub.provider.ListThreads(ctx, bbs.ThreadFilter{
+			BoardID: g.boardID,
 			Status:  &activeStatus,
 			Limit:   50,
 		})
-		if ltErr != nil {
-			slog.Warn("bbs federation resync active threads failed", "board_id", m.BoardID, "err", ltErr)
+		g.activeThreads = threads
+		g.threadsErr = ltErr
+	})
+	if ctx.Err() != nil {
+		return
+	}
+
+	// Prepare mount guide refreshes and deduplicated per-thread resync tasks on the main goroutine
+	// so local store reads/deactivations remain sequential and each ThreadID is processed by at most
+	// one worker (preserving strict per-thread sequential post fanout).
+	type threadResyncTask struct {
+		board          bbs.Board
+		threadID       uuid.UUID
+		locale         discord.Locale
+		hasMirror      bool
+		minSyncedRes   uint32
+		needsArchive   bool
+		needsNewThread bool
+		activeThread   bbs.Thread
+	}
+
+	var guideMounts []bbs.BoardMount
+	tasks := make([]*threadResyncTask, 0)
+	taskByThread := make(map[uuid.UUID]*threadResyncTask)
+
+	for _, g := range groups {
+		if ctx.Err() != nil {
+			return
+		}
+		if g.boardErr != nil {
+			if errors.Is(g.boardErr, bbs.ErrNotFound) {
+				for _, m := range g.mounts {
+					_ = sub.svc.Store.DeactivateBoardMount(ctx, m.ID)
+				}
+			}
 			continue
 		}
-		for _, th := range activeThreads {
+		if g.board == nil {
+			continue
+		}
+		if g.threadsErr != nil {
+			slog.Warn("bbs federation resync active threads failed", "board_id", g.boardID, "err", g.threadsErr)
+		}
+
+		for _, m := range g.mounts {
 			if ctx.Err() != nil {
 				return
 			}
-			if _, ok := mirroredThreadIDs[th.ID]; ok {
-				continue
-			}
-			if th.CreatedAt.Before(m.CreatedAt) {
-				continue
-			}
-			posts, pErr := sub.provider.Client().ListPostsAfterRes(ctx, th.ID, 0)
-			if pErr != nil {
-				slog.Warn("bbs federation resync new thread posts failed", "thread_id", th.ID, "err", pErr)
-				continue
-			}
-			if len(posts) == 0 {
-				continue
-			}
 			if sub.syncer != nil && client != nil {
-				sub.syncer.FanoutThread(ctx, client, *board, th, posts[0], discord.Locale(m.Locale))
-				for _, post := range posts[1:] {
-					sub.syncer.FanoutPost(ctx, client, *board, th, post, nil, discord.Locale(m.Locale))
+				guideMounts = append(guideMounts, m)
+			}
+
+			mirrors, tmErr := sub.svc.Store.ListThreadMirrorsByMount(ctx, m.ID)
+			if tmErr != nil {
+				continue
+			}
+			mirroredThreadIDs := make(map[uuid.UUID]struct{}, len(mirrors))
+			for _, mirror := range mirrors {
+				mirroredThreadIDs[mirror.ThreadID] = struct{}{}
+				task, exists := taskByThread[mirror.ThreadID]
+				if !exists {
+					task = &threadResyncTask{
+						board:        *g.board,
+						threadID:     mirror.ThreadID,
+						locale:       discord.Locale(m.Locale),
+						hasMirror:    true,
+						minSyncedRes: mirror.SyncedUpToRes,
+						needsArchive: !mirror.ArchivedSynced,
+					}
+					taskByThread[mirror.ThreadID] = task
+					tasks = append(tasks, task)
+				} else {
+					if !task.hasMirror || mirror.SyncedUpToRes < task.minSyncedRes {
+						task.minSyncedRes = mirror.SyncedUpToRes
+					}
+					task.hasMirror = true
+					if !mirror.ArchivedSynced {
+						task.needsArchive = true
+					}
+				}
+			}
+
+			if g.threadsErr != nil {
+				continue
+			}
+			for _, th := range g.activeThreads {
+				if _, ok := mirroredThreadIDs[th.ID]; ok {
+					continue
+				}
+				if th.CreatedAt.Before(m.CreatedAt) {
+					continue
+				}
+				task, exists := taskByThread[th.ID]
+				if !exists {
+					task = &threadResyncTask{
+						board:          *g.board,
+						threadID:       th.ID,
+						locale:         discord.Locale(m.Locale),
+						needsNewThread: true,
+						activeThread:   th,
+					}
+					taskByThread[th.ID] = task
+					tasks = append(tasks, task)
+				} else {
+					task.needsNewThread = true
+					task.activeThread = th
 				}
 			}
 		}
 	}
+
+	// Phase 2: Execute board guide refreshes and per-thread resync tasks with bounded concurrency.
+	if len(guideMounts) > 0 {
+		runBoundedPool(ctx, concurrency, len(guideMounts), func(i int) {
+			m := guideMounts[i]
+			sub.syncer.RefreshBoardGuide(ctx, client, m.GuildID, m.BoardID, discord.Locale(m.Locale))
+		})
+	}
+	if ctx.Err() != nil {
+		return
+	}
+
+	runBoundedPool(ctx, concurrency, len(tasks), func(i int) {
+		task := tasks[i]
+		if ctx.Err() != nil {
+			return
+		}
+		if task.needsNewThread {
+			posts, pErr := sub.provider.Client().ListPostsAfterRes(ctx, task.threadID, 0)
+			if pErr != nil {
+				slog.Warn("bbs federation resync new thread posts failed", "thread_id", task.threadID, "err", pErr)
+				return
+			}
+			if len(posts) == 0 {
+				return
+			}
+			if sub.syncer != nil && client != nil {
+				sub.syncer.FanoutThread(ctx, client, task.board, task.activeThread, posts[0], task.locale)
+				for _, post := range posts[1:] {
+					if ctx.Err() != nil {
+						return
+					}
+					sub.syncer.FanoutPost(ctx, client, task.board, task.activeThread, post, nil, task.locale)
+				}
+			}
+			return
+		}
+
+		thread, tErr := sub.provider.GetThread(ctx, task.threadID)
+		if tErr != nil {
+			return
+		}
+		posts, pErr := sub.provider.Client().ListPostsAfterRes(ctx, task.threadID, task.minSyncedRes)
+		if pErr != nil {
+			slog.Warn("bbs federation resync posts failed", "thread_id", task.threadID, "err", pErr)
+			return
+		}
+		if sub.syncer != nil && client != nil {
+			for _, post := range posts {
+				if ctx.Err() != nil {
+					return
+				}
+				sub.syncer.FanoutPost(ctx, client, task.board, *thread, post, nil, task.locale)
+			}
+			if thread.Status == bbs.ThreadStatusArchived && task.needsArchive {
+				sub.syncer.SyncArchive(ctx, client, task.board, *thread, thread.ResCount >= thread.Rules.Normalize().MaxRes)
+			}
+		}
+	})
 }

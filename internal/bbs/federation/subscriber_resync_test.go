@@ -37,14 +37,14 @@ import (
 	"github.com/sabafly/gobot/internal/bbs/gormstore"
 )
 
-func newSubscriberTestStore(t *testing.T) *gormstore.Provider {
-	t.Helper()
+func newSubscriberTestStore(tb testing.TB) *gormstore.Provider {
+	tb.Helper()
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	if err != nil {
-		t.Fatalf("open sqlite failed: %v", err)
+		tb.Fatalf("open sqlite failed: %v", err)
 	}
 	if err := db.AutoMigrate(gormstore.Models()...); err != nil {
-		t.Fatalf("automigrate failed: %v", err)
+		tb.Fatalf("automigrate failed: %v", err)
 	}
 	return gormstore.New(db)
 }
