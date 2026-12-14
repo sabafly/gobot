@@ -29,6 +29,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -177,7 +179,7 @@ func TestClient_EndToEnd_REST_And_SSE(t *testing.T) {
 	if err != nil || poll.Status != "approved" || poll.SessionToken == "" {
 		t.Fatalf("PollDiscordLogin failed: poll=%+v err=%v", poll, err)
 	}
-	c.Token = poll.SessionToken
+	c.SetToken(poll.SessionToken)
 
 	me, err := c.Me(ctx)
 	if err != nil || me.UserID != "1001" || me.Role != admin.RoleSuperAdmin {
@@ -394,7 +396,7 @@ func TestClient_EndToEnd_WithBasePath(t *testing.T) {
 	if err != nil || poll.Status != "approved" || poll.SessionToken == "" {
 		t.Fatalf("PollDiscordLogin failed: poll=%+v err=%v", poll, err)
 	}
-	c.Token = poll.SessionToken
+	c.SetToken(poll.SessionToken)
 
 	if me, err := c.Me(ctx); err != nil || me.Username != "opbp" {
 		t.Fatalf("Me failed: me=%+v err=%v", me, err)
@@ -439,4 +441,179 @@ func TestClient_EndToEnd_WithBasePath(t *testing.T) {
 	if err := c.Logout(ctx); err != nil {
 		t.Fatalf("Logout failed: %v", err)
 	}
+}
+
+func TestClient_TokenAndNilReceiver(t *testing.T) {
+	var nilClient *adminclient.Client
+	if got := nilClient.Token(); got != "" {
+		t.Fatalf("expected empty token on nil client, got %q", got)
+	}
+	nilClient.SetToken("ignored")
+	nilClient.CancelInFlight()
+
+	c := adminclient.New("http://127.0.0.1:8080", "  init-token \t")
+	if got := c.Token(); got != "init-token" {
+		t.Fatalf("expected trimmed initial token, got %q", got)
+	}
+	c.SetToken("\n  updated-token  ")
+	if got := c.Token(); got != "updated-token" {
+		t.Fatalf("expected trimmed updated token, got %q", got)
+	}
+}
+
+func TestClient_CancelInFlight_AndReuse(t *testing.T) {
+	var blockOverview atomic.Bool
+	blockOverview.Store(true)
+
+	overviewStarted := make(chan struct{})
+	streamStarted := make(chan struct{})
+	var overviewOnce, streamOnce sync.Once
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/overview":
+			if blockOverview.Load() {
+				overviewOnce.Do(func() { close(overviewStarted) })
+				<-r.Context().Done()
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(admin.OverviewResponse{Version: "reused-ok"})
+		case "/api/v1/logs/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprint(w, ": connected\n\n")
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			streamOnce.Do(func() { close(streamStarted) })
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	c := adminclient.New(ts.URL, "tok-1")
+
+	overviewErrCh := make(chan error, 1)
+	go func() {
+		_, err := c.Overview(context.Background())
+		overviewErrCh <- err
+	}()
+
+	streamErrCh := make(chan error, 1)
+	go func() {
+		streamErrCh <- c.StreamLogs(context.Background(), admin.LogFilter{}, nil)
+	}()
+
+	select {
+	case <-overviewStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Overview request to reach server")
+	}
+	select {
+	case <-streamStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for StreamLogs request to reach server")
+	}
+
+	c.CancelInFlight()
+
+	select {
+	case err := <-overviewErrCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected Overview to fail with context.Canceled, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Overview cancellation")
+	}
+
+	select {
+	case err := <-streamErrCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected StreamLogs to fail with context.Canceled, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for StreamLogs cancellation")
+	}
+
+	// Client must remain usable after CancelInFlight rotates its internal context.
+	blockOverview.Store(false)
+	ov, err := c.Overview(context.Background())
+	if err != nil || ov.Version != "reused-ok" {
+		t.Fatalf("expected Overview after CancelInFlight to succeed, ov=%+v err=%v", ov, err)
+	}
+}
+
+func TestClient_ConcurrentTokenAndCancelInFlight_Race(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/overview":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(admin.OverviewResponse{Version: "race-ok"})
+		case "/api/v1/logs/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprint(w, "event: log\ndata: {\"seq\":1,\"level\":\"INFO\",\"message\":\"hi\"}\n\n")
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+			case <-time.After(20 * time.Millisecond):
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	c := adminclient.New(ts.URL, "tok-0")
+
+	var wg sync.WaitGroup
+	// Concurrent doJSON callers.
+	for i := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for range 25 {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				_, _ = c.Overview(ctx)
+				cancel()
+			}
+		}(i)
+	}
+	// Concurrent StreamLogs callers.
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 15 {
+				ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+				_ = c.StreamLogs(ctx, admin.LogFilter{}, func(admin.LogEntry) error { return nil })
+				cancel()
+			}
+		}()
+	}
+	// Concurrent SetToken / Token callers.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range 100 {
+			c.SetToken(fmt.Sprintf(" tok-%d ", i))
+			_ = c.Token()
+		}
+	}()
+	// Concurrent CancelInFlight callers.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for range 20 {
+			time.Sleep(2 * time.Millisecond)
+			c.CancelInFlight()
+		}
+	}()
+
+	wg.Wait()
 }

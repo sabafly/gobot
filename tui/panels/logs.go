@@ -25,6 +25,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"charm.land/bubbles/v2/key"
@@ -147,6 +148,7 @@ type LogsPanel struct {
 	streamGen    uint64
 	streamCancel context.CancelFunc
 	streamCh     chan logStreamEvent
+	streamWG     sync.WaitGroup
 
 	width  int
 	height int
@@ -546,6 +548,7 @@ func (p *LogsPanel) stopStream() {
 		p.streamCancel()
 		p.streamCancel = nil
 	}
+	p.streamWG.Wait()
 	p.streamCh = nil
 }
 
@@ -553,6 +556,11 @@ func (p *LogsPanel) startStreamCmd(client *adminclient.Client, gen uint64) tea.C
 	if client == nil || gen != p.streamGen {
 		return nil
 	}
+	if p.streamCancel != nil {
+		p.streamCancel()
+		p.streamCancel = nil
+	}
+	p.streamWG.Wait()
 	streamCtx, cancel := context.WithCancel(context.Background())
 	ch := make(chan logStreamEvent, 64)
 	p.streamCancel = cancel
@@ -562,7 +570,9 @@ func (p *LogsPanel) startStreamCmd(client *adminclient.Client, gen uint64) tea.C
 	filter := p.currentFilter()
 	filter.AfterSeq = p.lastSeq
 
+	p.streamWG.Add(1)
 	go func() {
+		defer p.streamWG.Done()
 		defer close(ch)
 		err := client.StreamLogs(streamCtx, filter, func(entry admin.LogEntry) error {
 			eCopy := entry

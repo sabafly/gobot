@@ -111,7 +111,7 @@ func NewApp(opts AppOptions) *App {
 	}
 
 	startMode := modeLogin
-	if strings.TrimSpace(client.Token) != "" {
+	if client.Token() != "" {
 		startMode = modeChecking
 	}
 
@@ -153,8 +153,9 @@ func (a *App) RegisterPanel(p ui.Panel) {
 	}
 }
 
-// Close releases background resources (such as SSE streams) owned by registered panels.
+// Close cancels in-flight admin requests and releases background resources (such as SSE streams) owned by registered panels.
 func (a *App) Close() {
+	a.client.CancelInFlight()
 	for _, p := range a.allPanels {
 		p.Close()
 	}
@@ -227,7 +228,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if a.store != nil {
 			_ = a.store.Delete(a.baseURL)
 		}
-		a.client.Token = ""
+		a.client.SetToken("")
 		a.principal = admin.PrincipalInfo{}
 		a.visiblePanels = nil
 		a.activeIdx = 0
@@ -246,7 +247,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.Err != nil {
 			if a.store != nil && adminclient.IsUnauthorized(m.Err) {
 				_ = a.store.Delete(a.baseURL)
-				a.client.Token = ""
+				a.client.SetToken("")
 			}
 			a.mode = modeLogin
 			a.login.notice = "Existing session check failed (" + m.Err.Error() + "). Please log in."
@@ -260,7 +261,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case LoginSuccessMsg:
 		a.principal = m.Principal
-		a.client.Token = m.Token
+		a.client.SetToken(m.Token)
 		a.mode = modeDashboard
 		a.initialized = make(map[string]bool)
 		return a, tea.Batch(
@@ -274,7 +275,7 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if a.store != nil {
 			_ = a.store.Delete(a.baseURL)
 		}
-		a.client.Token = ""
+		a.client.SetToken("")
 		a.principal = admin.PrincipalInfo{}
 		a.visiblePanels = nil
 		a.activeIdx = 0
