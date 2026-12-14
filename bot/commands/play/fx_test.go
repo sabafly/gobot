@@ -1,17 +1,22 @@
 package play
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
-
-	"math"
 	"time"
 
+	"github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/disgo/rest"
@@ -1458,4 +1463,533 @@ func TestFX_ConcurrentOrderModalDebitNoOverdraft(t *testing.T) {
 	if cur.Points != 200 {
 		t.Errorf("expected remaining points to be 200, got %d", cur.Points)
 	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func newMockFXDiscordClient(rt http.RoundTripper) *bot.Client {
+	httpClient := &http.Client{Transport: rt}
+	restClient := rest.NewClient(
+		"Bot test-token",
+		rest.WithHTTPClient(httpClient),
+		rest.WithRateLimiter(rest.NewNoopRateLimiter()),
+	)
+	return &bot.Client{
+		Rest: rest.New(restClient),
+	}
+}
+
+func swapFXDMDispatcher(d *fxDMDispatcher) *fxDMDispatcher {
+	fxDMDispatcherMu.Lock()
+	prev := fxDMDispatcherVal
+	fxDMDispatcherVal = d
+	fxDMDispatcherMu.Unlock()
+	return prev
+}
+
+func TestFX_IdleTickSkipsTickerFetch(t *testing.T) {
+	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed to open sqlite DB: %v", err)
+	}
+	for _, model := range []any{&models.User{}, &models.Guild{}, &models.Currency{}, &models.FXPosition{}, &models.FXOrder{}, &models.CurrencySeason{}, &models.CurrencySeasonUser{}} {
+		if err := createSQLiteTable(gdb, model); err != nil {
+			t.Fatalf("failed to create table for %T: %v", model, err)
+		}
+	}
+
+	var httpCalls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":0,"responsetime":"2026-01-01T00:00:00Z","data":[]}`))
+	}))
+	defer srv.Close()
+
+	origForexURL := fxForexTickerURL
+	origCryptoURL := fxCryptoTickerURL
+	origClient := fxTickerHTTPClient
+	fxForexTickerURL = srv.URL
+	fxCryptoTickerURL = srv.URL
+	fxTickerHTTPClient = srv.Client()
+	t.Cleanup(func() {
+		fxForexTickerURL = origForexURL
+		fxCryptoTickerURL = origCryptoURL
+		fxTickerHTTPClient = origClient
+	})
+
+	tickerCacheMu.Lock()
+	tickerCache = nil
+	lastFetchTime = time.Time{}
+	tickerCacheMu.Unlock()
+
+	c := components.New(context.Background(), components.Config{}, &database.DB{DB: gdb})
+	if err := CheckAllPositionsLiquidation(c, nil); err != nil {
+		t.Fatalf("CheckAllPositionsLiquidation failed: %v", err)
+	}
+	if got := httpCalls.Load(); got != 0 {
+		t.Errorf("expected 0 HTTP calls on idle tick, got %d", got)
+	}
+}
+
+func TestFX_FetchTickerDataParallelAndOrder(t *testing.T) {
+	entered := make(chan string, 2)
+	release := make(chan struct{})
+
+	forexSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entered <- "forex"
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":0,"responsetime":"2026-01-01T00:00:00Z","data":[{"symbol":"USD_JPY","ask":"150.100","bid":"150.000","status":"OPEN"}]}`))
+	}))
+	defer forexSrv.Close()
+
+	cryptoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		entered <- "crypto"
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":0,"responsetime":"2026-01-01T00:00:01Z","data":[{"symbol":"BTC_JPY","ask":"10000000","bid":"9999000","status":"OPEN"}]}`))
+	}))
+	defer cryptoSrv.Close()
+
+	origForexURL := fxForexTickerURL
+	origCryptoURL := fxCryptoTickerURL
+	origClient := fxTickerHTTPClient
+	fxForexTickerURL = forexSrv.URL
+	fxCryptoTickerURL = cryptoSrv.URL
+	fxTickerHTTPClient = &http.Client{Timeout: 5 * time.Second}
+	t.Cleanup(func() {
+		fxForexTickerURL = origForexURL
+		fxCryptoTickerURL = origCryptoURL
+		fxTickerHTTPClient = origClient
+	})
+
+	tickerCacheMu.Lock()
+	tickerCache = nil
+	lastFetchTime = time.Time{}
+	tickerCacheMu.Unlock()
+
+	done := make(chan struct{})
+	var (
+		gotResp *TickerResponse
+		gotErr  error
+	)
+	go func() {
+		defer close(done)
+		gotResp, gotErr = fetchTickerData()
+	}()
+
+	// Both endpoints must be reached concurrently before either responds.
+	for range 2 {
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			close(release)
+			t.Fatal("timed out waiting for forex and crypto ticker fetches to run concurrently")
+		}
+	}
+	close(release)
+	<-done
+
+	if gotErr != nil {
+		t.Fatalf("fetchTickerData failed: %v", gotErr)
+	}
+	if len(gotResp.Data) != 2 {
+		t.Fatalf("expected 2 ticker items, got %d", len(gotResp.Data))
+	}
+	if gotResp.Data[0].Symbol != "USD_JPY" || gotResp.Data[1].Symbol != "BTC_JPY" {
+		t.Errorf("expected [USD_JPY, BTC_JPY], got [%s, %s]", gotResp.Data[0].Symbol, gotResp.Data[1].Symbol)
+	}
+	if gotResp.ResponseTime != "2026-01-01T00:00:00Z" {
+		t.Errorf("expected response time from forex ticker, got %q", gotResp.ResponseTime)
+	}
+}
+
+func TestFX_AsyncDMDispatchNonBlockingAndMarginCallPersisted(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "fx_async_dm.db")
+	gdb, err := gorm.Open(sqlite.Open(dbPath+"?_journal_mode=WAL&_busy_timeout=5000"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed to open sqlite DB: %v", err)
+	}
+	for _, model := range []any{&models.User{}, &models.Guild{}, &models.Currency{}, &models.CurrencyConfig{}, &models.FXPosition{}, &models.FXOrder{}, &models.CurrencySeason{}, &models.CurrencySeasonUser{}} {
+		if err := createSQLiteTable(gdb, model); err != nil {
+			t.Fatalf("failed to create table for %T: %v", model, err)
+		}
+	}
+
+	c := components.New(context.Background(), components.Config{}, &database.DB{DB: gdb})
+
+	userID := snowflake.ID(11111)
+	guildID := snowflake.ID(22222)
+	_ = gdb.Create(&models.User{ID: userID, Name: "tester", DMEnabled: true})
+	_ = gdb.Create(&models.Guild{ID: guildID, Name: "Test Guild"})
+	_ = gdb.Create(&models.Currency{UserID: userID, GuildID: guildID, Points: 1000})
+
+	// Leverage 25 -> MarginCallRatio 50%, LiquidationRatio 20%.
+	// Entry 150.0, Bid 146.4 -> PnL = 100 * 25 * (146.4/150 - 1) = -60 -> Ratio = 40% (margin call, not liquidated).
+	posID := uuid.New()
+	if err := gdb.Create(&models.FXPosition{
+		ID:            posID,
+		UserID:        userID,
+		GuildID:       guildID,
+		Symbol:        "USD_JPY",
+		Direction:     models.FXPositionDirectionBuy,
+		EntryPrice:    150.0,
+		Margin:        100,
+		InitialMargin: 100,
+		Leverage:      25,
+	}).Error; err != nil {
+		t.Fatalf("failed to create position: %v", err)
+	}
+
+	tickerCacheMu.Lock()
+	tickerCache = &TickerResponse{
+		Status: 0,
+		Data:   []TickerData{{Symbol: "USD_JPY", Ask: "146.4", Bid: "146.4", Status: "OPEN"}},
+	}
+	lastFetchTime = time.Now().Add(time.Hour)
+	tickerCacheMu.Unlock()
+
+	releaseDM := make(chan struct{})
+	var dmChannels atomic.Int64
+	var dmMessages atomic.Int64
+	mockClient := newMockFXDiscordClient(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		<-releaseDM
+		var body string
+		if strings.HasSuffix(req.URL.Path, "/users/@me/channels") {
+			dmChannels.Add(1)
+			body = `{"id":"900001","type":1}`
+		} else {
+			dmMessages.Add(1)
+			body = `{"id":"900002","channel_id":"900001"}`
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(bytes.NewBufferString(body)),
+		}, nil
+	}))
+
+	testDispatcher := newFXDMDispatcher(16, 2)
+	prevDispatcher := swapFXDMDispatcher(testDispatcher)
+	t.Cleanup(func() {
+		swapFXDMDispatcher(prevDispatcher)
+	})
+
+	// First tick must return without waiting for releaseDM and must persist MarginCallNotified immediately.
+	tickDone := make(chan error, 1)
+	go func() {
+		tickDone <- CheckAllPositionsLiquidation(c, mockClient)
+	}()
+	select {
+	case err := <-tickDone:
+		if err != nil {
+			t.Fatalf("CheckAllPositionsLiquidation failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(releaseDM)
+		t.Fatal("CheckAllPositionsLiquidation blocked on slow Discord DM REST call")
+	}
+
+	var updatedPos models.FXPosition
+	if err := gdb.Where("id = ?", posID).First(&updatedPos).Error; err != nil {
+		t.Fatalf("failed to query position: %v", err)
+	}
+	if !updatedPos.MarginCallNotified {
+		t.Fatal("expected MarginCallNotified to be persisted synchronously immediately after tick")
+	}
+
+	// Second tick while DM is still in flight must NOT duplicate the margin call alert.
+	if err := CheckAllPositionsLiquidation(c, mockClient); err != nil {
+		t.Fatalf("second CheckAllPositionsLiquidation failed: %v", err)
+	}
+
+	close(releaseDM)
+	swapFXDMDispatcher(prevDispatcher)
+	testDispatcher.closeAndWait()
+
+	if got := dmChannels.Load(); got != 1 {
+		t.Errorf("expected 1 CreateDMChannel call, got %d", got)
+	}
+	if got := dmMessages.Load(); got != 1 {
+		t.Errorf("expected 1 CreateMessage call, got %d", got)
+	}
+}
+
+func TestFX_DMDispatcherQueueFullDropsAndWorkerRecoversPanic(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "fx_dm_dispatcher.db")
+	gdb, err := gorm.Open(sqlite.Open(dbPath+"?_journal_mode=WAL&_busy_timeout=5000"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed to open sqlite DB: %v", err)
+	}
+	for _, model := range []any{&models.User{}, &models.Guild{}} {
+		if err := createSQLiteTable(gdb, model); err != nil {
+			t.Fatalf("failed to create table for %T: %v", model, err)
+		}
+	}
+
+	c := components.New(context.Background(), components.Config{}, &database.DB{DB: gdb})
+	userID := snowflake.ID(33333)
+	guildID := snowflake.ID(44444)
+	_ = gdb.Create(&models.User{ID: userID, Name: "tester", DMEnabled: true})
+	_ = gdb.Create(&models.Guild{ID: guildID, Name: "Test Guild"})
+
+	var dmMessages atomic.Int64
+	mockClient := newMockFXDiscordClient(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		var body string
+		if strings.HasSuffix(req.URL.Path, "/users/@me/channels") {
+			body = `{"id":"900001","type":1}`
+		} else {
+			dmMessages.Add(1)
+			body = `{"id":"900002","channel_id":"900001"}`
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(bytes.NewBufferString(body)),
+		}, nil
+	}))
+
+	d := newFXDMDispatcher(1, 1)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	// Job 1 occupies the single worker.
+	if ok := d.enqueue(fxDMJob{
+		c: c, client: mockClient, userID: userID, guildID: guildID, defaultGuildName: "G",
+		build: func(string) discord.MessageCreate {
+			close(started)
+			<-release
+			return discord.MessageCreate{Content: "job1"}
+		},
+	}); !ok {
+		t.Fatal("expected job 1 to be enqueued")
+	}
+	<-started
+
+	// Job 2 fills the buffer of size 1 and panics when processed.
+	if ok := d.enqueue(fxDMJob{
+		c: c, client: mockClient, userID: userID, guildID: guildID, defaultGuildName: "G",
+		build: func(string) discord.MessageCreate {
+			panic("simulated DM build panic")
+		},
+	}); !ok {
+		t.Fatal("expected job 2 to be enqueued into buffer")
+	}
+
+	// Job 3 must be dropped immediately because worker is busy and buffer is full.
+	if ok := d.enqueue(fxDMJob{
+		c: c, client: mockClient, userID: userID, guildID: guildID, defaultGuildName: "G",
+		build: func(string) discord.MessageCreate {
+			return discord.MessageCreate{Content: "dropped"}
+		},
+	}); ok {
+		t.Fatal("expected job 3 to be dropped when queue is full")
+	}
+
+	close(release)
+
+	// Wait briefly for worker to recover from job 2's panic, then verify worker still processes job 4.
+	enqueuedJob4 := false
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if d.enqueue(fxDMJob{
+			c: c, client: mockClient, userID: userID, guildID: guildID, defaultGuildName: "G",
+			build: func(string) discord.MessageCreate {
+				return discord.MessageCreate{Content: "job4"}
+			},
+		}) {
+			enqueuedJob4 = true
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !enqueuedJob4 {
+		t.Fatal("expected job 4 to be enqueued after queue drained")
+	}
+
+	d.closeAndWait()
+
+	if got := dmMessages.Load(); got != 2 {
+		t.Errorf("expected 2 DM messages delivered (job1 + job4 after panic recovery), got %d", got)
+	}
+}
+
+func BenchmarkFX_IdleTick(b *testing.B) {
+	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		b.Fatalf("failed to open sqlite DB: %v", err)
+	}
+	for _, model := range []any{&models.User{}, &models.Guild{}, &models.Currency{}, &models.FXPosition{}, &models.FXOrder{}, &models.CurrencySeason{}, &models.CurrencySeasonUser{}} {
+		if err := createSQLiteTable(gdb, model); err != nil {
+			b.Fatalf("failed to create table for %T: %v", model, err)
+		}
+	}
+
+	var httpCalls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":0,"responsetime":"2026-01-01T00:00:00Z","data":[]}`))
+	}))
+	defer srv.Close()
+
+	origForexURL := fxForexTickerURL
+	origCryptoURL := fxCryptoTickerURL
+	origClient := fxTickerHTTPClient
+	fxForexTickerURL = srv.URL
+	fxCryptoTickerURL = srv.URL
+	fxTickerHTTPClient = srv.Client()
+	b.Cleanup(func() {
+		fxForexTickerURL = origForexURL
+		fxCryptoTickerURL = origCryptoURL
+		fxTickerHTTPClient = origClient
+	})
+
+	c := components.New(context.Background(), components.Config{}, &database.DB{DB: gdb})
+
+	b.ResetTimer()
+	for b.Loop() {
+		tickerCacheMu.Lock()
+		tickerCache = nil
+		lastFetchTime = time.Time{}
+		tickerCacheMu.Unlock()
+		if err := CheckAllPositionsLiquidation(c, nil); err != nil {
+			b.Fatalf("CheckAllPositionsLiquidation failed: %v", err)
+		}
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(httpCalls.Load())/float64(b.N), "http_reqs/op")
+}
+
+func BenchmarkFX_FetchTickerDataParallel(b *testing.B) {
+	const simulatedLatency = 20 * time.Millisecond
+
+	forexSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(simulatedLatency)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":0,"responsetime":"2026-01-01T00:00:00Z","data":[{"symbol":"USD_JPY","ask":"150.100","bid":"150.000","status":"OPEN"}]}`))
+	}))
+	defer forexSrv.Close()
+
+	cryptoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(simulatedLatency)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":0,"responsetime":"2026-01-01T00:00:01Z","data":[{"symbol":"BTC_JPY","ask":"10000000","bid":"9999000","status":"OPEN"}]}`))
+	}))
+	defer cryptoSrv.Close()
+
+	origForexURL := fxForexTickerURL
+	origCryptoURL := fxCryptoTickerURL
+	origClient := fxTickerHTTPClient
+	fxForexTickerURL = forexSrv.URL
+	fxCryptoTickerURL = cryptoSrv.URL
+	fxTickerHTTPClient = &http.Client{Timeout: 5 * time.Second}
+	b.Cleanup(func() {
+		fxForexTickerURL = origForexURL
+		fxCryptoTickerURL = origCryptoURL
+		fxTickerHTTPClient = origClient
+	})
+
+	b.ResetTimer()
+	for b.Loop() {
+		tickerCacheMu.Lock()
+		tickerCache = nil
+		lastFetchTime = time.Time{}
+		tickerCacheMu.Unlock()
+		if _, err := fetchTickerData(); err != nil {
+			b.Fatalf("fetchTickerData failed: %v", err)
+		}
+	}
+}
+
+func BenchmarkFX_CheckAllPositionsLiquidationWithNotifications(b *testing.B) {
+	const numPositions = 10
+	const restLatency = 20 * time.Millisecond
+
+	dbPath := filepath.Join(b.TempDir(), "fx_bench_dm.db")
+	gdb, err := gorm.Open(sqlite.Open(dbPath+"?_journal_mode=WAL&_busy_timeout=5000"), &gorm.Config{})
+	if err != nil {
+		b.Fatalf("failed to open sqlite DB: %v", err)
+	}
+	for _, model := range []any{&models.User{}, &models.Guild{}, &models.Currency{}, &models.CurrencyConfig{}, &models.FXPosition{}, &models.FXOrder{}, &models.CurrencySeason{}, &models.CurrencySeasonUser{}} {
+		if err := createSQLiteTable(gdb, model); err != nil {
+			b.Fatalf("failed to create table for %T: %v", model, err)
+		}
+	}
+
+	c := components.New(context.Background(), components.Config{}, &database.DB{DB: gdb})
+	guildID := snowflake.ID(55555)
+	_ = gdb.Create(&models.Guild{ID: guildID, Name: "Bench Guild"})
+
+	posIDs := make([]uuid.UUID, 0, numPositions)
+	for i := range numPositions {
+		uid := snowflake.ID(60000 + i)
+		_ = gdb.Create(&models.User{ID: uid, Name: "bench", DMEnabled: true})
+		_ = gdb.Create(&models.Currency{UserID: uid, GuildID: guildID, Points: 1000})
+		pid := uuid.New()
+		posIDs = append(posIDs, pid)
+		if err := gdb.Create(&models.FXPosition{
+			ID:            pid,
+			UserID:        uid,
+			GuildID:       guildID,
+			Symbol:        "USD_JPY",
+			Direction:     models.FXPositionDirectionBuy,
+			EntryPrice:    150.0,
+			Margin:        100,
+			InitialMargin: 100,
+			Leverage:      25,
+		}).Error; err != nil {
+			b.Fatalf("failed to create position: %v", err)
+		}
+	}
+
+	mockClient := newMockFXDiscordClient(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		time.Sleep(restLatency)
+		var body string
+		if strings.HasSuffix(req.URL.Path, "/users/@me/channels") {
+			body = `{"id":"900001","type":1}`
+		} else {
+			body = `{"id":"900002","channel_id":"900001"}`
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(bytes.NewBufferString(body)),
+		}, nil
+	}))
+
+	benchDispatcher := newFXDMDispatcher(fxDMQueueSize, fxDMWorkerCount)
+	prevDispatcher := swapFXDMDispatcher(benchDispatcher)
+	b.Cleanup(func() {
+		swapFXDMDispatcher(prevDispatcher)
+		benchDispatcher.closeAndWait()
+	})
+
+	tickerCacheMu.Lock()
+	tickerCache = &TickerResponse{
+		Status: 0,
+		Data:   []TickerData{{Symbol: "USD_JPY", Ask: "146.4", Bid: "146.4", Status: "OPEN"}},
+	}
+	lastFetchTime = time.Now().Add(time.Hour)
+	tickerCacheMu.Unlock()
+
+	b.ResetTimer()
+	for b.Loop() {
+		b.StopTimer()
+		if err := gdb.Model(&models.FXPosition{}).Where("id IN ?", posIDs).Update("margin_call_notified", false).Error; err != nil {
+			b.Fatalf("failed to reset margin_call_notified: %v", err)
+		}
+		b.StartTimer()
+
+		if err := CheckAllPositionsLiquidation(c, mockClient); err != nil {
+			b.Fatalf("CheckAllPositionsLiquidation failed: %v", err)
+		}
+	}
+	b.StopTimer()
 }
