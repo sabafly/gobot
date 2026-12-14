@@ -407,7 +407,7 @@ func TestMessageHandlers_SuppressEveryoneMentions(t *testing.T) {
 			},
 		}
 
-		if err := cmd.ModalHandlers["message:pin_create_modal"](comp, ev); err != nil {
+		if err := cmd.ModalHandlers["message:pin_create_modal"].Handler()(comp, ev); err != nil {
 			t.Fatalf("message:pin_create_modal failed: %v", err)
 		}
 
