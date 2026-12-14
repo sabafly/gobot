@@ -2112,3 +2112,201 @@ func TestAnnounceSeasonResults_CacheParallelOrderAndFallback(t *testing.T) {
 		t.Errorf("expected warm cache announcement to contain cached winner name, got:\n%s", postedContents[1])
 	}
 }
+
+type currencySQLCounter struct {
+	mu         sync.Mutex
+	statements []string
+}
+
+func (l *currencySQLCounter) LogMode(logger.LogLevel) logger.Interface { return l }
+func (l *currencySQLCounter) Info(context.Context, string, ...any)     {}
+func (l *currencySQLCounter) Warn(context.Context, string, ...any)     {}
+func (l *currencySQLCounter) Error(context.Context, string, ...any)    {}
+func (l *currencySQLCounter) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
+	sql, _ := fc()
+	l.mu.Lock()
+	l.statements = append(l.statements, sql)
+	l.mu.Unlock()
+}
+
+func (l *currencySQLCounter) reset() {
+	l.mu.Lock()
+	l.statements = nil
+	l.mu.Unlock()
+}
+
+func (l *currencySQLCounter) snapshot() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]string, len(l.statements))
+	copy(out, l.statements)
+	return out
+}
+
+func setupCurrencyQueryCountDB(t *testing.T) (*components.Components, *gorm.DB, *currencySQLCounter) {
+	t.Helper()
+	counter := &currencySQLCounter{}
+	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{
+		Logger: counter,
+	})
+	if err != nil {
+		t.Fatalf("failed to open sqlite DB: %v", err)
+	}
+	for _, model := range []any{
+		&models.User{},
+		&models.Guild{},
+		&models.Currency{},
+		&models.CurrencySeason{},
+		&models.CurrencySeasonUser{},
+	} {
+		if err := createSQLiteTable(gdb, model); err != nil {
+			t.Fatalf("failed to create table for %T: %v", model, err)
+		}
+	}
+	comp := components.New(context.Background(), components.Config{}, &database.DB{DB: gdb})
+	return comp, gdb, counter
+}
+
+func TestAddCurrency_ZeroPointSkipsAllQueries(t *testing.T) {
+	comp, gdb, counter := setupCurrencyQueryCountDB(t)
+
+	guildID := snowflake.ID(9100)
+	userID := snowflake.ID(9101)
+	if err := gdb.Create(&models.Guild{ID: guildID}).Error; err != nil {
+		t.Fatalf("create guild: %v", err)
+	}
+
+	counter.reset()
+	if err := AddCurrency(comp, userID, guildID, 0); err != nil {
+		t.Fatalf("AddCurrency(0) returned error: %v", err)
+	}
+	if err := AddPoint(comp, userID, guildID, 0); err != nil {
+		t.Fatalf("AddPoint(0) returned error: %v", err)
+	}
+	if stmts := counter.snapshot(); len(stmts) != 0 {
+		t.Fatalf("expected 0 SQL statements for zero-point AddCurrency/AddPoint, got %d: %v", len(stmts), stmts)
+	}
+
+	counter.reset()
+	err := gdb.Transaction(func(tx *gorm.DB) error {
+		if err := AddCurrencyTx(tx, userID, guildID, 0); err != nil {
+			return err
+		}
+		return AddPointTx(tx, userID, guildID, 0)
+	})
+	if err != nil {
+		t.Fatalf("AddCurrencyTx/AddPointTx(0) returned error: %v", err)
+	}
+	if stmts := counter.snapshot(); len(stmts) != 0 {
+		t.Fatalf("expected 0 SQL statements for zero-point AddCurrencyTx/AddPointTx, got %d: %v", len(stmts), stmts)
+	}
+
+	var userCount int64
+	if err := gdb.Model(&models.User{}).Count(&userCount).Error; err != nil {
+		t.Fatalf("count users: %v", err)
+	}
+	if userCount != 0 {
+		t.Fatalf("expected 0 users created on zero-point calls, got %d", userCount)
+	}
+}
+
+func TestAddCurrencyTx_SkipsGetOrCreateUserWhenCurrencyExists(t *testing.T) {
+	_, gdb, counter := setupCurrencyQueryCountDB(t)
+
+	guildID := snowflake.ID(9200)
+	userID := snowflake.ID(9201)
+	if err := gdb.Create(&models.Guild{ID: guildID}).Error; err != nil {
+		t.Fatalf("create guild: %v", err)
+	}
+	if err := gdb.Create(&models.User{ID: userID}).Error; err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	if err := gdb.Create(&models.Currency{UserID: userID, GuildID: guildID, Points: 100}).Error; err != nil {
+		t.Fatalf("create currency: %v", err)
+	}
+
+	counter.reset()
+	err := gdb.Transaction(func(tx *gorm.DB) error {
+		return AddCurrencyTx(tx, userID, guildID, 50)
+	})
+	if err != nil {
+		t.Fatalf("AddCurrencyTx failed: %v", err)
+	}
+
+	stmts := counter.snapshot()
+	var userQueries, currencyUpdates, currencyInserts int
+	for _, s := range stmts {
+		u := strings.ToUpper(strings.TrimSpace(s))
+		if strings.Contains(u, "`USERS`") {
+			userQueries++
+		}
+		if strings.HasPrefix(u, "UPDATE") && strings.Contains(u, "`CURRENCIES`") {
+			currencyUpdates++
+		}
+		if strings.HasPrefix(u, "INSERT") && strings.Contains(u, "`CURRENCIES`") {
+			currencyInserts++
+		}
+	}
+	if userQueries != 0 {
+		t.Fatalf("expected 0 queries on users when currency row exists, got %d; stmts=%v", userQueries, stmts)
+	}
+	if currencyUpdates != 1 || currencyInserts != 0 {
+		t.Fatalf("expected 1 UPDATE and 0 INSERT on currencies, got updates=%d inserts=%d; stmts=%v", currencyUpdates, currencyInserts, stmts)
+	}
+
+	var cur models.Currency
+	if err := gdb.Where("user_id = ? AND guild_id = ?", userID, guildID).First(&cur).Error; err != nil {
+		t.Fatalf("query currency: %v", err)
+	}
+	if cur.Points != 150 {
+		t.Fatalf("expected balance 150, got %d", cur.Points)
+	}
+}
+
+func TestAddCurrencyTx_CreatesMissingUserAndCurrencyWhenRowsAffectedZero(t *testing.T) {
+	_, gdb, counter := setupCurrencyQueryCountDB(t)
+
+	guildID := snowflake.ID(9300)
+	userID := snowflake.ID(9301)
+	if err := gdb.Create(&models.Guild{ID: guildID}).Error; err != nil {
+		t.Fatalf("create guild: %v", err)
+	}
+
+	counter.reset()
+	err := gdb.Transaction(func(tx *gorm.DB) error {
+		return AddCurrencyTx(tx, userID, guildID, 75)
+	})
+	if err != nil {
+		t.Fatalf("AddCurrencyTx failed for new user: %v", err)
+	}
+
+	var user models.User
+	if err := gdb.Where("id = ?", userID).First(&user).Error; err != nil {
+		t.Fatalf("expected user row to be created, got error: %v", err)
+	}
+	var cur models.Currency
+	if err := gdb.Where("user_id = ? AND guild_id = ?", userID, guildID).First(&cur).Error; err != nil {
+		t.Fatalf("expected currency row to be created, got error: %v", err)
+	}
+	if cur.Points != 75 {
+		t.Fatalf("expected balance 75, got %d", cur.Points)
+	}
+
+	stmts := counter.snapshot()
+	var sawCurrencyUpdate, sawUserInsert, sawCurrencyInsert bool
+	for _, s := range stmts {
+		u := strings.ToUpper(strings.TrimSpace(s))
+		if strings.HasPrefix(u, "UPDATE") && strings.Contains(u, "`CURRENCIES`") {
+			sawCurrencyUpdate = true
+		}
+		if strings.HasPrefix(u, "INSERT") && strings.Contains(u, "`USERS`") {
+			sawUserInsert = true
+		}
+		if strings.HasPrefix(u, "INSERT") && strings.Contains(u, "`CURRENCIES`") {
+			sawCurrencyInsert = true
+		}
+	}
+	if !sawCurrencyUpdate || !sawUserInsert || !sawCurrencyInsert {
+		t.Fatalf("expected currency UPDATE, users INSERT, and currencies INSERT, got stmts=%v", stmts)
+	}
+}

@@ -1836,7 +1836,52 @@ func FXOrderModalHandler(c *components.Components, event *events.ModalSubmitInte
 	}
 
 	targetPrice, err := strconv.ParseFloat(strings.TrimSpace(priceStr), 64)
-	if err != nil || targetPrice <= 0 || (dirStr != "BUY" && dirStr != "SELL") || (typeStr != "LIMIT" && typeStr != "STOP") {
+	if err != nil || math.IsNaN(targetPrice) || math.IsInf(targetPrice, 0) || targetPrice <= 0 || (dirStr != "BUY" && dirStr != "SELL") || (typeStr != "LIMIT" && typeStr != "STOP") {
+		builder := discordutil.NewMessageBuilder().
+			SetIsComponentsV2(true).
+			SetComponents(
+				discord.NewContainer(
+					discord.NewTextDisplay(i18n.TranslateText(event.Locale(), "components.play.fx.err_invalid_order_inputs")),
+				).WithAccentColor(0xE74C3C),
+			).
+			AddFlags(discord.MessageFlagEphemeral)
+		_ = discordutil.RespondMessage(event, builder)
+		return nil
+	}
+
+	ticker, err := fetchTickerData()
+	if err != nil {
+		return errors.NewError(err)
+	}
+	symbolData, ok := ticker.GetSymbolData(session.SelectedSymbol)
+	if !ok {
+		return errors.NewError(fmt.Errorf("symbol not found in ticker data"))
+	}
+	ask, err := strconv.ParseFloat(symbolData.Ask, 64)
+	if err != nil || math.IsNaN(ask) || math.IsInf(ask, 0) || ask <= 0 {
+		return errors.NewError(fmt.Errorf("invalid ask price for %s", session.SelectedSymbol))
+	}
+	bid, err := strconv.ParseFloat(symbolData.Bid, 64)
+	if err != nil || math.IsNaN(bid) || math.IsInf(bid, 0) || bid <= 0 {
+		return errors.NewError(fmt.Errorf("invalid bid price for %s", session.SelectedSymbol))
+	}
+
+	validPrice := false
+	switch typeStr {
+	case "LIMIT":
+		if dirStr == "BUY" {
+			validPrice = targetPrice < ask
+		} else {
+			validPrice = targetPrice > bid
+		}
+	case "STOP":
+		if dirStr == "BUY" {
+			validPrice = targetPrice > ask
+		} else {
+			validPrice = targetPrice < bid
+		}
+	}
+	if !validPrice {
 		builder := discordutil.NewMessageBuilder().
 			SetIsComponentsV2(true).
 			SetComponents(
@@ -1920,10 +1965,6 @@ func FXOrderModalHandler(c *components.Components, event *events.ModalSubmitInte
 
 	points, _, _ := currency.GetPoint(c, event.User().ID, *event.GuildID())
 	positions, _ := getFXPositions(c, event.User().ID, *event.GuildID())
-	ticker, err := fetchTickerData()
-	if err != nil {
-		return errors.NewError(err)
-	}
 
 	if err := discordutil.UpdateMessage(event, discordutil.NewMessageBuilder().
 		SetIsComponentsV2(true).
@@ -2157,7 +2198,7 @@ func FXTPSLModalHandler(c *components.Components, event *events.ModalSubmitInter
 	var tp *float64
 	if tpStr != "" {
 		val, err := strconv.ParseFloat(tpStr, 64)
-		if err != nil || val <= 0 {
+		if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val <= 0 {
 			builder := discordutil.NewMessageBuilder().
 				SetIsComponentsV2(true).
 				SetComponents(
@@ -2175,7 +2216,7 @@ func FXTPSLModalHandler(c *components.Components, event *events.ModalSubmitInter
 	var sl *float64
 	if slStr != "" {
 		val, err := strconv.ParseFloat(slStr, 64)
-		if err != nil || val <= 0 {
+		if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val <= 0 {
 			builder := discordutil.NewMessageBuilder().
 				SetIsComponentsV2(true).
 				SetComponents(
@@ -2190,8 +2231,25 @@ func FXTPSLModalHandler(c *components.Components, event *events.ModalSubmitInter
 		sl = &val
 	}
 
+	ticker, err := fetchTickerData()
+	if err != nil {
+		return errors.NewError(err)
+	}
+	symbolData, ok := ticker.GetSymbolData(pos.Symbol)
+	if !ok {
+		return errors.NewError(fmt.Errorf("symbol not found in ticker data"))
+	}
+	ask, err := strconv.ParseFloat(symbolData.Ask, 64)
+	if err != nil || math.IsNaN(ask) || math.IsInf(ask, 0) || ask <= 0 {
+		return errors.NewError(fmt.Errorf("invalid ask price for %s", pos.Symbol))
+	}
+	bid, err := strconv.ParseFloat(symbolData.Bid, 64)
+	if err != nil || math.IsNaN(bid) || math.IsInf(bid, 0) || bid <= 0 {
+		return errors.NewError(fmt.Errorf("invalid bid price for %s", pos.Symbol))
+	}
+
 	if pos.Direction == models.FXPositionDirectionBuy {
-		if tp != nil && *tp <= pos.EntryPrice {
+		if tp != nil && (*tp <= pos.EntryPrice || *tp <= bid) {
 			builder := discordutil.NewMessageBuilder().
 				SetIsComponentsV2(true).
 				SetComponents(
@@ -2203,7 +2261,7 @@ func FXTPSLModalHandler(c *components.Components, event *events.ModalSubmitInter
 			_ = discordutil.RespondMessage(event, builder)
 			return nil
 		}
-		if sl != nil && *sl >= pos.EntryPrice {
+		if sl != nil && (*sl >= pos.EntryPrice || *sl >= bid) {
 			builder := discordutil.NewMessageBuilder().
 				SetIsComponentsV2(true).
 				SetComponents(
@@ -2216,7 +2274,7 @@ func FXTPSLModalHandler(c *components.Components, event *events.ModalSubmitInter
 			return nil
 		}
 	} else {
-		if tp != nil && *tp >= pos.EntryPrice {
+		if tp != nil && (*tp >= pos.EntryPrice || *tp >= ask) {
 			builder := discordutil.NewMessageBuilder().
 				SetIsComponentsV2(true).
 				SetComponents(
@@ -2228,7 +2286,7 @@ func FXTPSLModalHandler(c *components.Components, event *events.ModalSubmitInter
 			_ = discordutil.RespondMessage(event, builder)
 			return nil
 		}
-		if sl != nil && *sl <= pos.EntryPrice {
+		if sl != nil && (*sl <= pos.EntryPrice || *sl <= ask) {
 			builder := discordutil.NewMessageBuilder().
 				SetIsComponentsV2(true).
 				SetComponents(
@@ -2254,10 +2312,6 @@ func FXTPSLModalHandler(c *components.Components, event *events.ModalSubmitInter
 		return errors.NewError(err)
 	}
 	positions, err := getFXPositions(c, event.User().ID, *event.GuildID())
-	if err != nil {
-		return errors.NewError(err)
-	}
-	ticker, err := fetchTickerData()
 	if err != nil {
 		return errors.NewError(err)
 	}
@@ -2600,18 +2654,18 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 			if posCopy.Direction == models.FXPositionDirectionBuy {
 				if posCopy.TakeProfitPrice != nil && bid >= *posCopy.TakeProfitPrice {
 					tpTriggered = true
-					triggerPrice = *posCopy.TakeProfitPrice
+					triggerPrice = bid
 				} else if posCopy.StopLossPrice != nil && bid <= *posCopy.StopLossPrice {
 					slTriggered = true
-					triggerPrice = *posCopy.StopLossPrice
+					triggerPrice = bid
 				}
 			} else {
 				if posCopy.TakeProfitPrice != nil && ask <= *posCopy.TakeProfitPrice {
 					tpTriggered = true
-					triggerPrice = *posCopy.TakeProfitPrice
+					triggerPrice = ask
 				} else if posCopy.StopLossPrice != nil && ask >= *posCopy.StopLossPrice {
 					slTriggered = true
-					triggerPrice = *posCopy.StopLossPrice
+					triggerPrice = ask
 				}
 			}
 
@@ -2767,8 +2821,11 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 			if !ok {
 				continue
 			}
-			ask, _ := strconv.ParseFloat(tickerData.Ask, 64)
-			bid, _ := strconv.ParseFloat(tickerData.Bid, 64)
+			ask, errAsk := strconv.ParseFloat(tickerData.Ask, 64)
+			bid, errBid := strconv.ParseFloat(tickerData.Bid, 64)
+			if errAsk != nil || errBid != nil || math.IsNaN(ask) || math.IsInf(ask, 0) || ask <= 0 || math.IsNaN(bid) || math.IsInf(bid, 0) || bid <= 0 {
+				continue
+			}
 
 			var currentPrice float64
 			if ordCopy.OrderType == "MARKET_CLOSE" {
@@ -2796,14 +2853,14 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 				} else {
 					triggered = currentPrice >= ordCopy.TargetPrice
 				}
-				executionPrice = ordCopy.TargetPrice
+				executionPrice = currentPrice
 			case "STOP":
 				if ordCopy.Direction == models.FXPositionDirectionBuy {
 					triggered = currentPrice >= ordCopy.TargetPrice
 				} else {
 					triggered = currentPrice <= ordCopy.TargetPrice
 				}
-				executionPrice = ordCopy.TargetPrice
+				executionPrice = currentPrice
 			case "MARKET":
 				if time.Now().Before(ordCopy.ExecuteAt) {
 					continue
