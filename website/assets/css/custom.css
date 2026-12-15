@@ -63,3 +63,16 @@
     display: none;
   }
 }
+
+/* Keep closed mobile sidebar out of tab order before JS hydration or when scripts fail,
+   while preserving Hextra's 0.4s transform slide transition. */
+@media not all and (min-width: 48rem) {
+  .hextra-sidebar-container {
+    transition: transform 0.4s cubic-bezier(0.52, 0.16, 0.04, 1), visibility 0s linear 0s;
+  }
+
+  .hextra-sidebar-container.hx\:max-md\:\[transform\:translate3d\(0\,-100\%\,0\)\] {
+    visibility: hidden;
+    transition: transform 0.4s cubic-bezier(0.52, 0.16, 0.04, 1), visibility 0s linear 0.4s;
+  }
+}
