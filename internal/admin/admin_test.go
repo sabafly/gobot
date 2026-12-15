@@ -32,6 +32,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -44,6 +45,7 @@ import (
 	"github.com/google/uuid"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
 
 	"github.com/sabafly/gobot/bot/components"
 	"github.com/sabafly/gobot/database"
@@ -55,7 +57,7 @@ import (
 	"github.com/sabafly/gobot/internal/i18n"
 )
 
-func createSQLiteModelTable(t *testing.T, db *gorm.DB, model any) {
+func createSQLiteModelTable(t testing.TB, db *gorm.DB, model any) {
 	t.Helper()
 	stmt := &gorm.Statement{DB: db}
 	if err := stmt.Parse(model); err != nil {
@@ -81,7 +83,7 @@ func createSQLiteModelTable(t *testing.T, db *gorm.DB, model any) {
 	}
 }
 
-func newTestAdminDB(t *testing.T) *database.DB {
+func newTestAdminDB(t testing.TB) *database.DB {
 	t.Helper()
 	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	if err != nil {
@@ -1727,6 +1729,393 @@ func TestAdminServer_NameResolution_CacheDBAndRestFallback(t *testing.T) {
 	st, _ = doJSONReq(t, http.MethodGet, ts.URL+"/api/v1/bbs/config/caps", tok, nil)
 	if st != http.StatusOK || unknownCalls.Load() != 1 {
 		t.Fatalf("expected cached negative lookup (count=1), got status=%d calls=%d", st, unknownCalls.Load())
+	}
+}
+
+type sqlQueryCounter struct {
+	mu      sync.Mutex
+	queries []string
+}
+
+func (c *sqlQueryCounter) LogMode(gormlogger.LogLevel) gormlogger.Interface { return c }
+func (c *sqlQueryCounter) Info(context.Context, string, ...any)             {}
+func (c *sqlQueryCounter) Warn(context.Context, string, ...any)             {}
+func (c *sqlQueryCounter) Error(context.Context, string, ...any)            {}
+func (c *sqlQueryCounter) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
+	sql, _ := fc()
+	c.mu.Lock()
+	c.queries = append(c.queries, sql)
+	c.mu.Unlock()
+}
+
+func (c *sqlQueryCounter) Reset() {
+	c.mu.Lock()
+	c.queries = nil
+	c.mu.Unlock()
+}
+
+func (c *sqlQueryCounter) HandlerQueries() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]string, 0, len(c.queries))
+	for _, q := range c.queries {
+		// Exclude withAuth middleware session authentication & last_used_at touch queries.
+		if strings.Contains(q, "token_hash =") || strings.Contains(q, "last_used_at") {
+			continue
+		}
+		out = append(out, q)
+	}
+	return out
+}
+
+func seedOverviewFixture(tb testing.TB, db *database.DB) (string, *bbs.Service) {
+	tb.Helper()
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	for i := range 2 {
+		if err := db.DB.Create(&models.Guild{
+			ID:   snowflake.ID(910001 + i),
+			Name: fmt.Sprintf("OverviewGuild-%d", i+1),
+		}).Error; err != nil {
+			tb.Fatalf("create guild %d failed: %v", i, err)
+		}
+	}
+	for i := range 3 {
+		if err := db.DB.Create(&models.User{
+			ID:   snowflake.ID(920001 + i),
+			Name: fmt.Sprintf("OverviewUser-%d", i+1),
+		}).Error; err != nil {
+			tb.Fatalf("create user %d failed: %v", i, err)
+		}
+	}
+
+	sessions := admin.NewSessionStore(db.DB)
+	tok, _, err := sessions.Create(ctx, snowflake.ID(1001), "superop", "Super Op", admin.RoleSuperAdmin, "overview-test", time.Hour)
+	if err != nil {
+		tb.Fatalf("create active session 1 failed: %v", err)
+	}
+	if _, _, err := sessions.Create(ctx, snowflake.ID(1003), "viewop", "View Op", admin.RoleViewer, "overview-test", time.Hour); err != nil {
+		tb.Fatalf("create active session 2 failed: %v", err)
+	}
+	revokedAt := now.Add(-time.Minute)
+	if err := db.DB.Create(&models.AdminSession{
+		ID:          uuid.New(),
+		TokenHash:   admin.HashToken("revoked-token"),
+		UserID:      snowflake.ID(1003),
+		Username:    "revokedop",
+		DisplayName: "Revoked Op",
+		Role:        admin.RoleViewer,
+		ExpiresAt:   now.Add(time.Hour),
+		LastUsedAt:  now,
+		RevokedAt:   &revokedAt,
+		CreatedAt:   now,
+	}).Error; err != nil {
+		tb.Fatalf("create revoked session failed: %v", err)
+	}
+	if err := db.DB.Create(&models.AdminSession{
+		ID:          uuid.New(),
+		TokenHash:   admin.HashToken("expired-token"),
+		UserID:      snowflake.ID(1003),
+		Username:    "expiredop",
+		DisplayName: "Expired Op",
+		Role:        admin.RoleViewer,
+		ExpiresAt:   now.Add(-time.Hour),
+		LastUsedAt:  now.Add(-2 * time.Hour),
+		CreatedAt:   now.Add(-2 * time.Hour),
+	}).Error; err != nil {
+		tb.Fatalf("create expired session failed: %v", err)
+	}
+
+	catIDs := []uuid.UUID{uuid.New(), uuid.New()}
+	for i, cid := range catIDs {
+		if err := db.DB.Create(&gormstore.BBSCategory{
+			ID:          cid,
+			Scope:       string(bbs.ScopeGlobal),
+			ProviderKey: bbs.DefaultProviderKey,
+			Slug:        fmt.Sprintf("cat-%d", i+1),
+			Name:        fmt.Sprintf("Category %d", i+1),
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}).Error; err != nil {
+			tb.Fatalf("create category %d failed: %v", i, err)
+		}
+	}
+
+	boardIDs := []uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
+	for i, bid := range boardIDs {
+		if err := db.DB.Create(&gormstore.BBSBoard{
+			ID:          bid,
+			CategoryID:  catIDs[i%len(catIDs)],
+			Scope:       string(bbs.ScopeGlobal),
+			ProviderKey: bbs.DefaultProviderKey,
+			Slug:        fmt.Sprintf("board-%d", i+1),
+			Name:        fmt.Sprintf("Board %d", i+1),
+			DefaultName: "anon",
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}).Error; err != nil {
+			tb.Fatalf("create board %d failed: %v", i, err)
+		}
+	}
+
+	for i, active := range []bool{true, true, false} {
+		if err := db.DB.Create(&gormstore.BBSBoardMount{
+			ID:          uuid.New(),
+			BoardID:     boardIDs[i%len(boardIDs)],
+			ProviderKey: bbs.DefaultProviderKey,
+			GuildID:     snowflake.ID(910001),
+			ChannelID:   snowflake.ID(930001 + i),
+			Locale:      "ja",
+			Active:      active,
+			CreatedAt:   now,
+		}).Error; err != nil {
+			tb.Fatalf("create mount %d failed: %v", i, err)
+		}
+	}
+
+	threadIDs := []uuid.UUID{uuid.New(), uuid.New()}
+	for i, tid := range threadIDs {
+		if err := db.DB.Create(&gormstore.BBSThread{
+			ID:          tid,
+			BoardID:     boardIDs[0],
+			ProviderKey: bbs.DefaultProviderKey,
+			Title:       fmt.Sprintf("Thread %d", i+1),
+			Status:      string(bbs.ThreadStatusActive),
+			DefaultName: "anon",
+			BumpedAt:    now,
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}).Error; err != nil {
+			tb.Fatalf("create thread %d failed: %v", i, err)
+		}
+	}
+
+	postIDs := make([]uuid.UUID, 4)
+	for i := range postIDs {
+		postIDs[i] = uuid.New()
+		if err := db.DB.Create(&gormstore.BBSPost{
+			ID:           postIDs[i],
+			ThreadID:     threadIDs[i%len(threadIDs)],
+			ResNumber:    uint32(i + 1),
+			Name:         "anon",
+			PosterHash:   fmt.Sprintf("hash-%d", i),
+			Body:         fmt.Sprintf("body %d", i),
+			AuthorUserID: snowflake.ID(920001),
+			CreatedAt:    now,
+		}).Error; err != nil {
+			tb.Fatalf("create post %d failed: %v", i, err)
+		}
+	}
+
+	for i, status := range []bbs.ReportStatus{bbs.ReportStatusOpen, bbs.ReportStatusOpen, bbs.ReportStatusResolved} {
+		if err := db.DB.Create(&gormstore.BBSReport{
+			ID:             uuid.New(),
+			Scope:          string(bbs.ScopeGlobal),
+			GuildID:        snowflake.ID(910001),
+			PostID:         postIDs[i],
+			ThreadID:       threadIDs[0],
+			BoardID:        boardIDs[0],
+			ReporterUserID: snowflake.ID(920001),
+			Reason:         fmt.Sprintf("reason %d", i),
+			Status:         string(status),
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		}).Error; err != nil {
+			tb.Fatalf("create report %d failed: %v", i, err)
+		}
+	}
+
+	futureExp := now.Add(time.Hour)
+	pastExp := now.Add(-time.Hour)
+	for i, exp := range []*time.Time{nil, &futureExp, &pastExp} {
+		if err := db.DB.Create(&gormstore.BBSBan{
+			ID:         uuid.New(),
+			Scope:      string(bbs.ScopeGlobal),
+			PosterHash: fmt.Sprintf("banhash-%d", i),
+			Reason:     fmt.Sprintf("ban %d", i),
+			CreatedBy:  snowflake.ID(1001),
+			ExpiresAt:  exp,
+			CreatedAt:  now,
+		}).Error; err != nil {
+			tb.Fatalf("create ban %d failed: %v", i, err)
+		}
+	}
+
+	store := gormstore.New(db.DB)
+	reg := bbs.NewProviderRegistry(bbs.DefaultProviderKey)
+	reg.Register(store)
+	bbsSvc := bbs.NewService(reg, store, bbs.NewIdentityGenerator([]byte("overview-test-secret-32-bytes!!!")), bbs.NewPolicyManager(bbs.PolicyConfig{Version: "2026-01"}), []snowflake.ID{snowflake.ID(1001)})
+	return tok, bbsSvc
+}
+
+func newOverviewTestServer(tb testing.TB, db *database.DB, bbsSvc *bbs.Service) *admin.Server {
+	tb.Helper()
+	srv, err := admin.NewServer(admin.ServerDeps{
+		AdminConfig: components.ConfigAdmin{
+			Enabled:   true,
+			PublicURL: "http://127.0.0.1:8080",
+			OAuth: components.ConfigAdminOAuth{
+				ClientID:     "999000",
+				ClientSecret: "oauth-test-secret",
+			},
+			Users: []components.ConfigAdminUser{
+				{UserID: snowflake.ID(1001), Role: admin.RoleSuperAdmin},
+				{UserID: snowflake.ID(1003), Role: admin.RoleViewer},
+			},
+		},
+		DB:         db,
+		BBSService: bbsSvc,
+		LogHub:     admin.NewLogHub(16),
+		Version:    "vtest",
+	})
+	if err != nil {
+		tb.Fatalf("NewServer failed: %v", err)
+	}
+	return srv
+}
+
+func fetchOverviewDirect(tb testing.TB, handler http.Handler, tok string) admin.OverviewResponse {
+	tb.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/overview", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		tb.Fatalf("GET /api/v1/overview returned %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp admin.OverviewResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		tb.Fatalf("unmarshal overview response failed: %v", err)
+	}
+	return resp
+}
+
+func TestHandleOverview_BatchedCountsAndFallback(t *testing.T) {
+	t.Setenv("ADMIN_DISCORD_CLIENT_SECRET", "")
+	t.Setenv("DISCORD_CLIENT_SECRET", "")
+	t.Setenv("ADMIN_PUBLIC_URL", "")
+	t.Setenv("ADMIN_BASE_PATH", "")
+
+	db := newTestAdminDB(t)
+	tok, bbsSvc := seedOverviewFixture(t, db)
+	counter := &sqlQueryCounter{}
+	db.DB.Logger = counter
+
+	t.Run("full_schema_with_bbs", func(t *testing.T) {
+		srv := newOverviewTestServer(t, db, bbsSvc)
+		counter.Reset()
+
+		ov := fetchOverviewDirect(t, srv.Handler(), tok)
+		if !ov.DBConnected {
+			t.Fatalf("expected DBConnected=true, got %+v", ov)
+		}
+		if ov.DBGuilds != 2 || ov.DBUsers != 3 || ov.ActiveSessions != 2 {
+			t.Fatalf("unexpected core counts: guilds=%d users=%d sessions=%d", ov.DBGuilds, ov.DBUsers, ov.ActiveSessions)
+		}
+		wantBBS := admin.BBSSummary{
+			Available:    true,
+			Categories:   2,
+			Boards:       3,
+			ActiveMounts: 2,
+			Threads:      2,
+			Posts:        4,
+			OpenReports:  2,
+			ActiveBans:   2,
+		}
+		if ov.BBS != wantBBS {
+			t.Fatalf("unexpected BBS summary: got %+v want %+v", ov.BBS, wantBBS)
+		}
+
+		queries := counter.HandlerQueries()
+		if len(queries) != 1 {
+			t.Fatalf("expected 1 handler SQL query on full schema, got %d: %v", len(queries), queries)
+		}
+		for _, tbl := range []string{"guilds", "users", "admin_sessions", "bbs_categories", "bbs_boards", "bbs_board_mounts", "bbs_threads", "bbs_posts", "bbs_reports", "bbs_bans"} {
+			if !strings.Contains(queries[0], tbl) {
+				t.Fatalf("expected batched query to reference %q, got: %s", tbl, queries[0])
+			}
+		}
+	})
+
+	t.Run("full_schema_without_bbs", func(t *testing.T) {
+		srv := newOverviewTestServer(t, db, nil)
+		counter.Reset()
+
+		ov := fetchOverviewDirect(t, srv.Handler(), tok)
+		if ov.DBGuilds != 2 || ov.DBUsers != 3 || ov.ActiveSessions != 2 {
+			t.Fatalf("unexpected core counts without BBS: guilds=%d users=%d sessions=%d", ov.DBGuilds, ov.DBUsers, ov.ActiveSessions)
+		}
+		if ov.BBS != (admin.BBSSummary{}) {
+			t.Fatalf("expected empty unavailable BBS summary, got %+v", ov.BBS)
+		}
+
+		queries := counter.HandlerQueries()
+		if len(queries) != 1 {
+			t.Fatalf("expected 1 handler SQL query when bbsSvc is nil, got %d: %v", len(queries), queries)
+		}
+		if strings.Contains(queries[0], "bbs_") {
+			t.Fatalf("expected no BBS subqueries when bbsSvc is nil, got: %s", queries[0])
+		}
+	})
+
+	t.Run("partial_schema_fallback", func(t *testing.T) {
+		for _, tbl := range []string{"users", "bbs_posts", "bbs_reports", "bbs_bans"} {
+			if err := db.DB.Exec("DROP TABLE " + tbl).Error; err != nil {
+				t.Fatalf("drop table %s failed: %v", tbl, err)
+			}
+		}
+
+		srv := newOverviewTestServer(t, db, bbsSvc)
+		counter.Reset()
+
+		ov := fetchOverviewDirect(t, srv.Handler(), tok)
+		if ov.DBGuilds != 2 || ov.DBUsers != 0 || ov.ActiveSessions != 2 {
+			t.Fatalf("unexpected partial-schema core counts: guilds=%d users=%d sessions=%d", ov.DBGuilds, ov.DBUsers, ov.ActiveSessions)
+		}
+		wantBBS := admin.BBSSummary{
+			Available:    true,
+			Categories:   2,
+			Boards:       3,
+			ActiveMounts: 2,
+			Threads:      2,
+			Posts:        0,
+			OpenReports:  0,
+			ActiveBans:   0,
+		}
+		if ov.BBS != wantBBS {
+			t.Fatalf("unexpected partial-schema BBS summary: got %+v want %+v", ov.BBS, wantBBS)
+		}
+
+		queries := counter.HandlerQueries()
+		if len(queries) > 3 {
+			t.Fatalf("expected at most 3 handler SQL queries on partial schema, got %d: %v", len(queries), queries)
+		}
+	})
+}
+
+func BenchmarkHandleOverview(b *testing.B) {
+	b.Setenv("ADMIN_DISCORD_CLIENT_SECRET", "")
+	b.Setenv("DISCORD_CLIENT_SECRET", "")
+	b.Setenv("ADMIN_PUBLIC_URL", "")
+	b.Setenv("ADMIN_BASE_PATH", "")
+
+	db := newTestAdminDB(b)
+	db.DB.Logger = gormlogger.Discard
+	tok, bbsSvc := seedOverviewFixture(b, db)
+	srv := newOverviewTestServer(b, db, bbsSvc)
+	handler := srv.Handler()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/overview", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("unexpected status %d: %s", rec.Code, rec.Body.String())
+		}
 	}
 }
 

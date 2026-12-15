@@ -206,6 +206,7 @@ type Store interface {
 	ListThreadMirrorsByMount(ctx context.Context, mountID uuid.UUID) ([]ThreadMirror, error)
 	UpdateThreadMirror(ctx context.Context, mirror *ThreadMirror) error
 	AdvanceThreadMirrorSync(ctx context.Context, id uuid.UUID, syncedUpTo uint32) error
+	AdvanceThreadMirrorSyncContiguous(ctx context.Context, id uuid.UUID, resNumber uint32) (uint32, error)
 	UpdateThreadMirrorControl(ctx context.Context, id uuid.UUID, controlMsgID *snowflake.ID) error
 	MarkThreadMirrorArchivedSynced(ctx context.Context, id uuid.UUID) (bool, error)
 	DeleteThreadMirror(ctx context.Context, id uuid.UUID) error

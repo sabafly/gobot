@@ -235,7 +235,7 @@ func (m LoginModel) Update(msg tea.Msg) (LoginModel, tea.Cmd) {
 			return m, nil
 		case "approved":
 			if m.client != nil {
-				m.client.Token = msg.Resp.SessionToken
+				m.client.SetToken(msg.Resp.SessionToken)
 			}
 			var principal admin.PrincipalInfo
 			if msg.Resp.Principal != nil {

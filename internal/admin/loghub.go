@@ -46,6 +46,7 @@ type LogHub struct {
 	nextSeq         uint64
 	subs            map[uint64]chan LogEntry
 	nextSub         uint64
+	closed          bool
 	captureMode     string
 	captureLevel    slog.Level
 	captureExplicit bool
@@ -251,11 +252,13 @@ func (h *LogHub) Append(entry LogEntry) LogEntry {
 		h.entries = append(h.entries, entry)
 		h.count++
 	}
-	for _, ch := range h.subs {
-		select {
-		case ch <- entry:
-		default:
-			// Never block slog emitters because of slow stream readers.
+	if !h.closed {
+		for _, ch := range h.subs {
+			select {
+			case ch <- entry:
+			default:
+				// Never block slog emitters because of slow stream readers.
+			}
 		}
 	}
 	h.mu.Unlock()
@@ -339,12 +342,24 @@ func MatchLogQuery(entry LogEntry, lowerQuery string) bool {
 }
 
 // Subscribe registers a live log stream listener and returns the channel plus an unsubscribe func.
+// If the hub is nil or already closed, it returns an already-closed channel and a no-op unsubscribe func.
 func (h *LogHub) Subscribe(bufSize int) (<-chan LogEntry, func()) {
 	if bufSize <= 0 {
 		bufSize = 128
 	}
-	ch := make(chan LogEntry, bufSize)
+	if h == nil {
+		ch := make(chan LogEntry)
+		close(ch)
+		return ch, func() {}
+	}
 	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		ch := make(chan LogEntry)
+		close(ch)
+		return ch, func() {}
+	}
+	ch := make(chan LogEntry, bufSize)
 	id := h.nextSub
 	h.nextSub++
 	h.subs[id] = ch
@@ -360,6 +375,24 @@ func (h *LogHub) Subscribe(bufSize int) (<-chan LogEntry, func()) {
 			}
 			h.mu.Unlock()
 		})
+	}
+}
+
+// Close closes all active subscriber channels and marks the hub closed.
+// It is idempotent and leaves Append safe for subsequent slog calls.
+func (h *LogHub) Close() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return
+	}
+	h.closed = true
+	for id, ch := range h.subs {
+		delete(h.subs, id)
+		close(ch)
 	}
 }
 

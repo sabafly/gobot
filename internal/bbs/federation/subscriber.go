@@ -26,7 +26,9 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -138,7 +140,13 @@ func (sub *Subscriber) connectOnce(ctx context.Context, client *bot.Client) bool
 	if needResync {
 		// Perform catch-up BEFORE opening the SSE stream so slow HTTP resyncs cannot
 		// overflow the Origin subscriber buffer and trigger a reconnect/resync loop.
-		sub.resyncMountedBoards(ctx, client, caps.AllowedBoardIDs)
+		if err := sub.resyncMountedBoards(ctx, client, caps.AllowedBoardIDs); err != nil {
+			if ctx.Err() == nil {
+				slog.Warn("bbs federation resync failed; retaining cursor for retry",
+					"remote", sub.provider.RemoteKey(), "err", err)
+			}
+			return false
+		}
 		if ctx.Err() != nil {
 			return false
 		}
@@ -461,16 +469,29 @@ func runBoundedPool(ctx context.Context, concurrency int, total int, fn func(idx
 	wg.Wait()
 }
 
-func (sub *Subscriber) resyncMountedBoards(ctx context.Context, client *bot.Client, allowedBoardIDs []uuid.UUID) {
+func isPermanentNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, bbs.ErrNotFound) {
+		return true
+	}
+	if apiErr, ok := asAPIError(err); ok {
+		return apiErr.StatusCode == http.StatusNotFound || apiErr.Code == CodeNotFound
+	}
+	return false
+}
+
+func (sub *Subscriber) resyncMountedBoards(ctx context.Context, client *bot.Client, allowedBoardIDs []uuid.UUID) error {
 	if sub.svc == nil || sub.svc.Store == nil {
-		return
+		return nil
 	}
 	sub.provider.InvalidateMetadataCache()
 	active := true
 	mounts, err := sub.svc.Store.ListBoardMounts(ctx, bbs.BoardMountFilter{Active: &active})
 	if err != nil {
 		slog.Warn("bbs federation resync failed to list mounts", "remote", sub.provider.RemoteKey(), "err", err)
-		return
+		return fmt.Errorf("list board mounts: %w", err)
 	}
 
 	type boardGroup struct {
@@ -487,7 +508,7 @@ func (sub *Subscriber) resyncMountedBoards(ctx context.Context, client *bot.Clie
 	groups := make([]*boardGroup, 0)
 	for _, m := range mounts {
 		if ctx.Err() != nil {
-			return
+			return ctx.Err()
 		}
 		if m.ProviderKey != sub.provider.Key() {
 			continue
@@ -506,7 +527,7 @@ func (sub *Subscriber) resyncMountedBoards(ctx context.Context, client *bot.Clie
 		groups[idx].mounts = append(groups[idx].mounts, m)
 	}
 	if len(groups) == 0 {
-		return
+		return nil
 	}
 
 	concurrency := sub.resyncConcurrency
@@ -533,7 +554,7 @@ func (sub *Subscriber) resyncMountedBoards(ctx context.Context, client *bot.Clie
 		g.threadsErr = ltErr
 	})
 	if ctx.Err() != nil {
-		return
+		return ctx.Err()
 	}
 
 	// Prepare mount guide refreshes and deduplicated per-thread resync tasks on the main goroutine
@@ -551,19 +572,34 @@ func (sub *Subscriber) resyncMountedBoards(ctx context.Context, client *bot.Clie
 		activeThread   bbs.Thread
 	}
 
-	var guideMounts []bbs.BoardMount
+	var (
+		resyncErrs  []error
+		guideMounts []bbs.BoardMount
+	)
 	tasks := make([]*threadResyncTask, 0)
 	taskByThread := make(map[uuid.UUID]*threadResyncTask)
 
+	deactivateBoardMounts := func(boardID uuid.UUID, boardMounts []bbs.BoardMount) {
+		for _, m := range boardMounts {
+			if dErr := sub.svc.Store.DeactivateBoardMount(ctx, m.ID); dErr != nil {
+				slog.Warn("bbs federation resync failed to deactivate deleted board mount",
+					"remote", sub.provider.RemoteKey(), "board_id", boardID, "mount_id", m.ID, "err", dErr)
+				resyncErrs = append(resyncErrs, fmt.Errorf("deactivate board mount %s: %w", m.ID, dErr))
+			}
+		}
+	}
+
 	for _, g := range groups {
 		if ctx.Err() != nil {
-			return
+			return ctx.Err()
 		}
 		if g.boardErr != nil {
-			if errors.Is(g.boardErr, bbs.ErrNotFound) {
-				for _, m := range g.mounts {
-					_ = sub.svc.Store.DeactivateBoardMount(ctx, m.ID)
-				}
+			if isPermanentNotFound(g.boardErr) {
+				deactivateBoardMounts(g.boardID, g.mounts)
+			} else {
+				slog.Warn("bbs federation resync board lookup failed",
+					"remote", sub.provider.RemoteKey(), "board_id", g.boardID, "err", g.boardErr)
+				resyncErrs = append(resyncErrs, fmt.Errorf("get board %s: %w", g.boardID, g.boardErr))
 			}
 			continue
 		}
@@ -571,12 +607,20 @@ func (sub *Subscriber) resyncMountedBoards(ctx context.Context, client *bot.Clie
 			continue
 		}
 		if g.threadsErr != nil {
-			slog.Warn("bbs federation resync active threads failed", "board_id", g.boardID, "err", g.threadsErr)
+			if isPermanentNotFound(g.threadsErr) {
+				slog.Warn("bbs federation resync board not found while listing threads; deactivating mounts",
+					"remote", sub.provider.RemoteKey(), "board_id", g.boardID, "err", g.threadsErr)
+				deactivateBoardMounts(g.boardID, g.mounts)
+				continue
+			}
+			slog.Warn("bbs federation resync active threads failed",
+				"remote", sub.provider.RemoteKey(), "board_id", g.boardID, "err", g.threadsErr)
+			resyncErrs = append(resyncErrs, fmt.Errorf("list active threads for board %s: %w", g.boardID, g.threadsErr))
 		}
 
 		for _, m := range g.mounts {
 			if ctx.Err() != nil {
-				return
+				return ctx.Err()
 			}
 			if sub.syncer != nil && client != nil {
 				guideMounts = append(guideMounts, m)
@@ -584,6 +628,9 @@ func (sub *Subscriber) resyncMountedBoards(ctx context.Context, client *bot.Clie
 
 			mirrors, tmErr := sub.svc.Store.ListThreadMirrorsByMount(ctx, m.ID)
 			if tmErr != nil {
+				slog.Warn("bbs federation resync failed to list thread mirrors",
+					"remote", sub.provider.RemoteKey(), "mount_id", m.ID, "err", tmErr)
+				resyncErrs = append(resyncErrs, fmt.Errorf("list thread mirrors for mount %s: %w", m.ID, tmErr))
 				continue
 			}
 			mirroredThreadIDs := make(map[uuid.UUID]struct{}, len(mirrors))
@@ -653,7 +700,14 @@ func (sub *Subscriber) resyncMountedBoards(ctx context.Context, client *bot.Clie
 		})
 	}
 	if ctx.Err() != nil {
-		return
+		return ctx.Err()
+	}
+
+	var taskErrMu sync.Mutex
+	appendTaskErr := func(err error) {
+		taskErrMu.Lock()
+		resyncErrs = append(resyncErrs, err)
+		taskErrMu.Unlock()
 	}
 
 	runBoundedPool(ctx, concurrency, len(tasks), func(i int) {
@@ -664,7 +718,14 @@ func (sub *Subscriber) resyncMountedBoards(ctx context.Context, client *bot.Clie
 		if task.needsNewThread {
 			posts, pErr := sub.provider.Client().ListPostsAfterRes(ctx, task.threadID, 0)
 			if pErr != nil {
-				slog.Warn("bbs federation resync new thread posts failed", "thread_id", task.threadID, "err", pErr)
+				if isPermanentNotFound(pErr) {
+					slog.Warn("bbs federation resync new thread not found; skipping",
+						"remote", sub.provider.RemoteKey(), "thread_id", task.threadID, "err", pErr)
+					return
+				}
+				slog.Warn("bbs federation resync new thread posts failed",
+					"remote", sub.provider.RemoteKey(), "thread_id", task.threadID, "err", pErr)
+				appendTaskErr(fmt.Errorf("list posts for new thread %s: %w", task.threadID, pErr))
 				return
 			}
 			if len(posts) == 0 {
@@ -694,11 +755,26 @@ func (sub *Subscriber) resyncMountedBoards(ctx context.Context, client *bot.Clie
 
 		thread, tErr := sub.provider.GetThread(ctx, task.threadID)
 		if tErr != nil {
+			if isPermanentNotFound(tErr) {
+				slog.Warn("bbs federation resync mirrored thread not found; skipping",
+					"remote", sub.provider.RemoteKey(), "thread_id", task.threadID, "err", tErr)
+				return
+			}
+			slog.Warn("bbs federation resync thread lookup failed",
+				"remote", sub.provider.RemoteKey(), "thread_id", task.threadID, "err", tErr)
+			appendTaskErr(fmt.Errorf("get thread %s: %w", task.threadID, tErr))
 			return
 		}
 		posts, pErr := sub.provider.Client().ListPostsAfterRes(ctx, task.threadID, task.minSyncedRes)
 		if pErr != nil {
-			slog.Warn("bbs federation resync posts failed", "thread_id", task.threadID, "err", pErr)
+			if isPermanentNotFound(pErr) {
+				slog.Warn("bbs federation resync mirrored thread posts not found; skipping",
+					"remote", sub.provider.RemoteKey(), "thread_id", task.threadID, "err", pErr)
+				return
+			}
+			slog.Warn("bbs federation resync posts failed",
+				"remote", sub.provider.RemoteKey(), "thread_id", task.threadID, "err", pErr)
+			appendTaskErr(fmt.Errorf("list posts for thread %s: %w", task.threadID, pErr))
 			return
 		}
 		if sub.syncer != nil && client != nil {
@@ -712,30 +788,43 @@ func (sub *Subscriber) resyncMountedBoards(ctx context.Context, client *bot.Clie
 				sub.syncer.SyncArchive(ctx, client, task.board, *thread, thread.ResCount >= thread.Rules.Normalize().MaxRes)
 			}
 			if task.maxSyncedRes > 0 {
-				sub.reconcileThreadAbones(ctx, client, *thread, task.maxSyncedRes)
+				if err := sub.reconcileThreadAbones(ctx, client, *thread, task.maxSyncedRes); err != nil {
+					appendTaskErr(err)
+				}
 			}
 		}
 	})
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return errors.Join(resyncErrs...)
 }
 
-func (sub *Subscriber) reconcileThreadAbones(ctx context.Context, client *bot.Client, thread bbs.Thread, upToRes uint32) {
+func (sub *Subscriber) reconcileThreadAbones(ctx context.Context, client *bot.Client, thread bbs.Thread, upToRes uint32) error {
 	if sub.syncer == nil || client == nil || upToRes == 0 {
-		return
+		return nil
 	}
 	abonedPosts, err := sub.provider.Client().ListAbonedPostsUpToRes(ctx, thread.ID, upToRes)
 	if err != nil {
-		slog.Warn("bbs federation resync aboned posts failed", "thread_id", thread.ID, "err", err)
-		return
+		if isPermanentNotFound(err) {
+			slog.Warn("bbs federation resync aboned posts thread not found; skipping",
+				"remote", sub.provider.RemoteKey(), "thread_id", thread.ID, "err", err)
+			return nil
+		}
+		slog.Warn("bbs federation resync aboned posts failed",
+			"remote", sub.provider.RemoteKey(), "thread_id", thread.ID, "err", err)
+		return fmt.Errorf("list aboned posts for thread %s: %w", thread.ID, err)
 	}
 	for _, post := range abonedPosts {
 		if ctx.Err() != nil {
-			return
+			return ctx.Err()
 		}
 		if !post.Abone || post.ResNumber > upToRes {
 			continue
 		}
 		sub.reconcileAbonedPost(ctx, client, post, thread)
 	}
+	return nil
 }
 
 func (sub *Subscriber) reconcileAbonedPost(ctx context.Context, client *bot.Client, post bbs.Post, thread bbs.Thread) {

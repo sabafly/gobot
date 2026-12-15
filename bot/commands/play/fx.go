@@ -105,7 +105,139 @@ var (
 	tickerCache   *TickerResponse
 	lastFetchTime time.Time
 	tickerCacheMu sync.Mutex
+
+	fxTickerHTTPClient = &http.Client{Timeout: 5 * time.Second}
+	fxForexTickerURL   = "https://forex-api.coin.z.com/public/v1/ticker"
+	fxCryptoTickerURL  = "https://api.coin.z.com/public/v1/ticker"
 )
+
+const (
+	fxDMQueueSize   = 256
+	fxDMWorkerCount = 4
+)
+
+type fxDMJob struct {
+	c                *components.Components
+	client           *bot.Client
+	userID           snowflake.ID
+	guildID          snowflake.ID
+	defaultGuildName string
+	build            func(guildName string) discord.MessageCreate
+}
+
+type fxDMDispatcher struct {
+	queue chan fxDMJob
+	wg    sync.WaitGroup
+}
+
+func newFXDMDispatcher(queueSize, workerCount int) *fxDMDispatcher {
+	d := &fxDMDispatcher{
+		queue: make(chan fxDMJob, queueSize),
+	}
+	for range workerCount {
+		d.wg.Add(1)
+		go d.worker()
+	}
+	return d
+}
+
+func (d *fxDMDispatcher) worker() {
+	defer d.wg.Done()
+	for job := range d.queue {
+		d.processJob(job)
+	}
+}
+
+func (d *fxDMDispatcher) processJob(job fxDMJob) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("recovered from panic in FX DM worker", "user_id", job.userID, "guild_id", job.guildID, "panic", r)
+		}
+	}()
+
+	var dbUser models.User
+	if err := job.c.GormDB().First(&dbUser, "id = ?", job.userID).Error; err != nil {
+		dbUser = models.User{
+			ID:        job.userID,
+			DMEnabled: true,
+		}
+	}
+
+	guildName := job.defaultGuildName
+	if dbGuild, err := database.GetGuild(job.c.GormDB(), job.guildID); err == nil {
+		guildName = dbGuild.Name
+	}
+
+	msg := job.build(guildName)
+	if _, err := dbUser.SendDM(job.client, msg); err != nil {
+		slog.Warn("failed to send FX DM", "user_id", job.userID, "guild_id", job.guildID, "error", err)
+	}
+}
+
+func (d *fxDMDispatcher) enqueue(job fxDMJob) bool {
+	select {
+	case d.queue <- job:
+		return true
+	default:
+		slog.Warn("FX DM queue full, dropping notification", "user_id", job.userID, "guild_id", job.guildID)
+		return false
+	}
+}
+
+func (d *fxDMDispatcher) closeAndWait() {
+	close(d.queue)
+	d.wg.Wait()
+}
+
+var (
+	fxDMDispatcherMu  sync.RWMutex
+	fxDMDispatcherVal *fxDMDispatcher
+)
+
+func getFXDMDispatcher() *fxDMDispatcher {
+	fxDMDispatcherMu.RLock()
+	d := fxDMDispatcherVal
+	fxDMDispatcherMu.RUnlock()
+	if d != nil {
+		return d
+	}
+	fxDMDispatcherMu.Lock()
+	defer fxDMDispatcherMu.Unlock()
+	if fxDMDispatcherVal == nil {
+		fxDMDispatcherVal = newFXDMDispatcher(fxDMQueueSize, fxDMWorkerCount)
+	}
+	return fxDMDispatcherVal
+}
+
+func enqueueFXDM(c *components.Components, client *bot.Client, userID, guildID snowflake.ID, defaultGuildName string, build func(guildName string) discord.MessageCreate) bool {
+	if client == nil || client.Rest == nil {
+		return false
+	}
+	return getFXDMDispatcher().enqueue(fxDMJob{
+		c:                c,
+		client:           client,
+		userID:           userID,
+		guildID:          guildID,
+		defaultGuildName: defaultGuildName,
+		build:            build,
+	})
+}
+
+func fetchSingleTicker(client *http.Client, url string, kind string) (TickerResponse, error) {
+	resp, err := client.Get(url)
+	if err != nil {
+		return TickerResponse{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return TickerResponse{}, fmt.Errorf("unexpected status code for %s: %d", kind, resp.StatusCode)
+	}
+	var tickerResp TickerResponse
+	if err := json.NewDecoder(resp.Body).Decode(&tickerResp); err != nil {
+		return TickerResponse{}, err
+	}
+	return tickerResp, nil
+}
 
 func fetchTickerData() (*TickerResponse, error) {
 	tickerCacheMu.Lock()
@@ -117,38 +249,39 @@ func fetchTickerData() (*TickerResponse, error) {
 	}
 	tickerCacheMu.Unlock()
 
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := fxTickerHTTPClient
+	forexURL := fxForexTickerURL
+	cryptoURL := fxCryptoTickerURL
 
-	// 1. Fetch Forex ticker
-	resp1, err := client.Get("https://forex-api.coin.z.com/public/v1/ticker")
-	if err != nil {
-		return nil, err
+	var (
+		tickerResp1 TickerResponse
+		tickerResp2 TickerResponse
+		err1        error
+		err2        error
+		wg          sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		tickerResp1, err1 = fetchSingleTicker(client, forexURL, "forex")
+	}()
+	go func() {
+		defer wg.Done()
+		tickerResp2, err2 = fetchSingleTicker(client, cryptoURL, "crypto")
+	}()
+	wg.Wait()
+
+	if err1 != nil {
+		return nil, err1
 	}
-	defer resp1.Body.Close()
-	if resp1.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected status code for forex: %d", resp1.StatusCode)
-	}
-	var tickerResp1 TickerResponse
-	if err := json.NewDecoder(resp1.Body).Decode(&tickerResp1); err != nil {
-		return nil, err
+	if err2 != nil {
+		return nil, err2
 	}
 
-	// 2. Fetch Crypto ticker
-	resp2, err := client.Get("https://api.coin.z.com/public/v1/ticker")
-	if err != nil {
-		return nil, err
-	}
-	defer resp2.Body.Close()
-	if resp2.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected status code for crypto: %d", resp2.StatusCode)
-	}
-	var tickerResp2 TickerResponse
-	if err := json.NewDecoder(resp2.Body).Decode(&tickerResp2); err != nil {
-		return nil, err
-	}
-
-	// Combine data
-	combinedData := append(tickerResp1.Data, tickerResp2.Data...)
+	// Combine data preserving exact order (forex followed by crypto).
+	combinedData := make([]TickerData, 0, len(tickerResp1.Data)+len(tickerResp2.Data))
+	combinedData = append(combinedData, tickerResp1.Data...)
+	combinedData = append(combinedData, tickerResp2.Data...)
 	combinedResp := &TickerResponse{
 		Status:       tickerResp1.Status,
 		ResponseTime: tickerResp1.ResponseTime,
@@ -487,22 +620,18 @@ func liquidatePosition(c *components.Components, client *bot.Client, pos *models
 	}
 	pos.Margin = liquidatedMargin
 
-	if client != nil && client.Rest != nil {
-		var dbUser models.User
-		if err := c.GormDB().First(&dbUser, "id = ?", pos.UserID).Error; err != nil {
-			dbUser = models.User{
-				ID:        pos.UserID,
-				DMEnabled: true,
-			}
-		}
-
+	posUserID := pos.UserID
+	posGuildID := pos.GuildID
+	posSymbol := pos.Symbol
+	posMargin := pos.Margin
+	enqueueFXDM(c, client, posUserID, posGuildID, "不明なサーバー", func(guildName string) discord.MessageCreate {
 		locale := discord.LocaleJapanese
 		var detailStr strings.Builder
 
 		if len(closedPositions) > 0 {
 			detailStr.WriteString(i18n.TranslateText(locale, "components.play.fx.liquidation_detail_header"))
 			for _, cp := range closedPositions {
-				detailStr.WriteString(i18n.TranslateText(locale, "components.play.fx.liquidation_detail_item", withCurrency(c, pos.GuildID, map[string]any{
+				detailStr.WriteString(i18n.TranslateText(locale, "components.play.fx.liquidation_detail_item", withCurrency(c, posGuildID, map[string]any{
 					"symbol":    strings.Replace(cp.symbol, "_", "/", 1),
 					"direction": cp.direction,
 					"margin":    cp.margin,
@@ -514,46 +643,41 @@ func liquidatePosition(c *components.Components, client *bot.Client, pos *models
 		}
 
 		if deficit > 0 {
-			detailStr.WriteString(i18n.TranslateText(locale, "components.play.fx.liquidation_detail_deficit", withCurrency(c, pos.GuildID, map[string]any{
+			detailStr.WriteString(i18n.TranslateText(locale, "components.play.fx.liquidation_detail_deficit", withCurrency(c, posGuildID, map[string]any{
 				"deficit": deficit,
 			})))
 		}
 
 		var refund int64
 		if deficit == 0 {
-			refund = pos.Margin + pnlInt
+			refund = posMargin + pnlInt
 		}
 		descKey := "components.play.fx.liquidation_desc"
 		templateMap := map[string]any{
-			"symbol":  strings.Replace(pos.Symbol, "_", "/", 1),
+			"symbol":  strings.Replace(posSymbol, "_", "/", 1),
 			"exit":    fmt.Sprintf("%.3f", currentPrice),
 			"pnl":     strconv.FormatInt(-pnlInt, 10),
-			"margin":  strconv.FormatInt(pos.Margin, 10),
-			"deficit": strconv.FormatInt(pos.Margin+pnlInt, 10),
+			"margin":  strconv.FormatInt(posMargin, 10),
+			"deficit": strconv.FormatInt(posMargin+pnlInt, 10),
 			"refund":  strconv.FormatInt(refund, 10),
 		}
 		if len(closedPositions) > 0 {
 			descKey = "components.play.fx.liquidation_deficit_desc"
-			templateMap["deficit"] = strconv.FormatInt(pos.Margin+pnlInt, 10)
+			templateMap["deficit"] = strconv.FormatInt(posMargin+pnlInt, 10)
 		}
 
-		guildName := "不明なサーバー"
-		if dbGuild, err := database.GetGuild(c.GormDB(), pos.GuildID); err == nil {
-			guildName = dbGuild.Name
-		}
 		templateMap["guild"] = guildName
-		descText := i18n.TranslateText(locale, descKey, withCurrency(c, pos.GuildID, templateMap)) + detailStr.String()
+		descText := i18n.TranslateText(locale, descKey, withCurrency(c, posGuildID, templateMap)) + detailStr.String()
 
-		builder := discordutil.NewMessageBuilder().
+		return discordutil.NewMessageBuilder().
 			SetIsComponentsV2(true).
 			SetComponents(
 				discord.NewContainer(
 					discord.NewTextDisplay(i18n.TranslateText(locale, "components.play.fx.liquidation_title")),
 					discord.NewTextDisplay(descText),
 				).WithAccentColor(0xE74C3C),
-			)
-		_, _ = dbUser.SendDM(client, builder.BuildCreate())
-	}
+			).BuildCreate()
+	})
 
 	return nil
 }
@@ -2625,6 +2749,16 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 		return err
 	}
 
+	var orders []models.FXOrder
+	ordersErr := c.GormDB().Find(&orders).Error
+	if ordersErr != nil {
+		slog.Error("failed to find background orders", "error", ordersErr)
+	}
+
+	if len(positions) == 0 && len(orders) == 0 {
+		return nil
+	}
+
 	ticker, err := fetchTickerData()
 	if err != nil {
 		return err
@@ -2718,15 +2852,7 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 
 				if err == nil {
 					slog.Info("position closed by pending order background", "pos_id", posCopy.ID, "user_id", posCopy.UserID, "type", triggerType)
-					if client != nil && client.Rest != nil {
-						var dbUser models.User
-						if err := c.GormDB().First(&dbUser, "id = ?", posCopy.UserID).Error; err != nil {
-							dbUser = models.User{
-								ID:        posCopy.UserID,
-								DMEnabled: true,
-							}
-						}
-
+					enqueueFXDM(c, client, posCopy.UserID, posCopy.GuildID, "UNKNOWN GUILD", func(guildName string) discord.MessageCreate {
 						locale := discord.LocaleJapanese
 						dirEmoji := i18n.TranslateText(locale, "components.play.fx.direction.buy")
 						if posCopy.Direction == models.FXPositionDirectionSell {
@@ -2738,10 +2864,6 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 							pnlSign = "+"
 						}
 
-						guildName := "UNKNOWN GUILD"
-						if dbGuild, err := database.GetGuild(c.GormDB(), posCopy.GuildID); err == nil {
-							guildName = dbGuild.Name
-						}
 						descText := i18n.TranslateText(locale, "components.play.fx.dm_order_closed_desc", withCurrency(c, posCopy.GuildID, map[string]any{
 							"symbol":        strings.Replace(posCopy.Symbol, "_", "/", 1),
 							"direction":     dirEmoji,
@@ -2754,16 +2876,15 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 							"guild":         guildName,
 						}))
 
-						builder := discordutil.NewMessageBuilder().
+						return discordutil.NewMessageBuilder().
 							SetIsComponentsV2(true).
 							SetComponents(
 								discord.NewContainer(
 									discord.NewTextDisplay(i18n.TranslateText(locale, "components.play.fx.dm_order_closed_title")),
 									discord.NewTextDisplay(descText),
 								).WithAccentColor(0x3498DB),
-							)
-						_, _ = dbUser.SendDM(client, builder.BuildCreate())
-					}
+							).BuildCreate()
+					})
 				} else {
 					slog.Error("failed to close position by pending order background", "pos_id", posCopy.ID, "error", err)
 				}
@@ -2772,36 +2893,25 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 				initMargin := posCopy.GetInitialMargin()
 				ratio := (float64(posCopy.Margin) + pnl) / float64(initMargin) * 100.0
 				if ratio < opt.MarginCallRatio && !posCopy.MarginCallNotified {
-					if client != nil && client.Rest != nil {
-						var dbUser models.User
-						if err := c.GormDB().First(&dbUser, "id = ?", posCopy.UserID).Error; err != nil {
-							dbUser = models.User{
-								ID:        posCopy.UserID,
-								DMEnabled: true,
-							}
-						}
-
+					mcLine := opt.MarginCallRatio
+					posSymbol := posCopy.Symbol
+					enqueueFXDM(c, client, posCopy.UserID, posCopy.GuildID, "UNKNOWN GUILD", func(guildName string) discord.MessageCreate {
 						locale := discord.LocaleJapanese
-						guildName := "UNKNOWN GUILD"
-						if dbGuild, err := database.GetGuild(c.GormDB(), posCopy.GuildID); err == nil {
-							guildName = dbGuild.Name
-						}
 						descText := i18n.TranslateText(locale, "components.play.fx.dm_margin_call_desc", map[string]any{
-							"symbol":  strings.Replace(posCopy.Symbol, "_", "/", 1),
+							"symbol":  strings.Replace(posSymbol, "_", "/", 1),
 							"ratio":   fmt.Sprintf("%.1f%%", ratio),
-							"mc_line": fmt.Sprintf("%.1f%%", opt.MarginCallRatio),
+							"mc_line": fmt.Sprintf("%.1f%%", mcLine),
 							"guild":   guildName,
 						})
-						builder := discordutil.NewMessageBuilder().
+						return discordutil.NewMessageBuilder().
 							SetIsComponentsV2(true).
 							SetComponents(
 								discord.NewContainer(
 									discord.NewTextDisplay(i18n.TranslateText(locale, "components.play.fx.dm_margin_call_title")),
 									discord.NewTextDisplay(descText),
 								).WithAccentColor(0xF1C40F),
-							)
-						_, _ = dbUser.SendDM(client, builder.BuildCreate())
-					}
+							).BuildCreate()
+					})
 					posCopy.MarginCallNotified = true
 					if err := c.GormDB().Save(&posCopy).Error; err != nil {
 						slog.Error("failed to save margin call notified state", "pos_id", posCopy.ID, "error", err)
@@ -2811,10 +2921,7 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 		}
 	}
 
-	var orders []models.FXOrder
-	if err := c.GormDB().Find(&orders).Error; err != nil {
-		slog.Error("failed to find background orders", "error", err)
-	} else {
+	if ordersErr == nil {
 		for _, ord := range orders {
 			ordCopy := ord
 			tickerData, ok := ticker.GetSymbolData(ordCopy.Symbol)
@@ -2921,25 +3028,13 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 
 						if err == nil {
 							slog.Info("market close order canceled due to slippage limit exceeded", "order_id", ordCopy.ID, "user_id", ordCopy.UserID)
-							if client != nil && client.Rest != nil {
-								var dbUser models.User
-								if err := c.GormDB().First(&dbUser, "id = ?", ordCopy.UserID).Error; err != nil {
-									dbUser = models.User{
-										ID:        ordCopy.UserID,
-										DMEnabled: true,
-									}
-								}
-
+							enqueueFXDM(c, client, ordCopy.UserID, ordCopy.GuildID, "不明なサーバー", func(guildName string) discord.MessageCreate {
 								locale := discord.LocaleJapanese
 								dirEmoji := i18n.TranslateText(locale, "components.play.fx.direction.buy")
 								if ordCopy.Direction == models.FXPositionDirectionSell {
 									dirEmoji = i18n.TranslateText(locale, "components.play.fx.direction.sell")
 								}
 
-								guildName := "不明なサーバー"
-								if dbGuild, err := database.GetGuild(c.GormDB(), ordCopy.GuildID); err == nil {
-									guildName = dbGuild.Name
-								}
 								descText := i18n.TranslateText(locale, "components.play.fx.dm_market_close_slippage_desc", withCurrency(c, ordCopy.GuildID, map[string]any{
 									"symbol":    strings.Replace(ordCopy.Symbol, "_", "/", 1),
 									"direction": dirEmoji,
@@ -2950,16 +3045,15 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 									"guild":     guildName,
 								}))
 
-								builder := discordutil.NewMessageBuilder().
+								return discordutil.NewMessageBuilder().
 									SetIsComponentsV2(true).
 									SetComponents(
 										discord.NewContainer(
 											discord.NewTextDisplay(i18n.TranslateText(locale, "components.play.fx.dm_market_close_slippage_title")),
 											discord.NewTextDisplay(descText),
 										).WithAccentColor(0xE74C3C),
-									)
-								_, _ = dbUser.SendDM(client, builder.BuildCreate())
-							}
+									).BuildCreate()
+							})
 						} else {
 							slog.Error("failed to cancel market close order due to slippage", "order_id", ordCopy.ID, "error", err)
 						}
@@ -3104,15 +3198,7 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 
 						if txErr == nil && closedPos.ID != uuid.Nil {
 							slog.Info("position closed by market close order background", "order_id", ordCopy.ID, "user_id", ordCopy.UserID, "pos_id", closedPos.ID)
-							if client != nil && client.Rest != nil {
-								var dbUser models.User
-								if err := c.GormDB().First(&dbUser, "id = ?", ordCopy.UserID).Error; err != nil {
-									dbUser = models.User{
-										ID:        ordCopy.UserID,
-										DMEnabled: true,
-									}
-								}
-
+							enqueueFXDM(c, client, ordCopy.UserID, closedPos.GuildID, "不明なサーバー", func(guildName string) discord.MessageCreate {
 								locale := discord.LocaleJapanese
 								dirEmoji := i18n.TranslateText(locale, "components.play.fx.direction.buy")
 								if closedPos.Direction == models.FXPositionDirectionSell {
@@ -3124,10 +3210,6 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 									pnlSign = "+"
 								}
 
-								guildName := "不明なサーバー"
-								if dbGuild, err := database.GetGuild(c.GormDB(), closedPos.GuildID); err == nil {
-									guildName = dbGuild.Name
-								}
 								descText := i18n.TranslateText(locale, "components.play.fx.dm_market_close_filled_desc", withCurrency(c, closedPos.GuildID, map[string]any{
 									"symbol":    strings.Replace(closedPos.Symbol, "_", "/", 1),
 									"direction": dirEmoji,
@@ -3138,16 +3220,15 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 									"guild":     guildName,
 								}))
 
-								builder := discordutil.NewMessageBuilder().
+								return discordutil.NewMessageBuilder().
 									SetIsComponentsV2(true).
 									SetComponents(
 										discord.NewContainer(
 											discord.NewTextDisplay(i18n.TranslateText(locale, "components.play.fx.dm_market_close_filled_title")),
 											discord.NewTextDisplay(descText),
 										).WithAccentColor(0x2ECC71),
-									)
-								_, _ = dbUser.SendDM(client, builder.BuildCreate())
-							}
+									).BuildCreate()
+							})
 						} else if txErr != nil {
 							slog.Error("failed to execute market close order background", "order_id", ordCopy.ID, "error", txErr)
 						}
@@ -3175,25 +3256,13 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 
 					if err == nil {
 						slog.Info("market order canceled due to slippage limit exceeded", "order_id", ordCopy.ID, "user_id", ordCopy.UserID)
-						if client != nil && client.Rest != nil {
-							var dbUser models.User
-							if err := c.GormDB().First(&dbUser, "id = ?", ordCopy.UserID).Error; err != nil {
-								dbUser = models.User{
-									ID:        ordCopy.UserID,
-									DMEnabled: true,
-								}
-							}
-
+						enqueueFXDM(c, client, ordCopy.UserID, ordCopy.GuildID, "不明なサーバー", func(guildName string) discord.MessageCreate {
 							locale := discord.LocaleJapanese
 							dirEmoji := i18n.TranslateText(locale, "components.play.fx.direction.buy")
 							if ordCopy.Direction == models.FXPositionDirectionSell {
 								dirEmoji = i18n.TranslateText(locale, "components.play.fx.direction.sell")
 							}
 
-							guildName := "不明なサーバー"
-							if dbGuild, err := database.GetGuild(c.GormDB(), ordCopy.GuildID); err == nil {
-								guildName = dbGuild.Name
-							}
 							descText := i18n.TranslateText(locale, "components.play.fx.dm_market_order_slippage_desc", withCurrency(c, ordCopy.GuildID, map[string]any{
 								"symbol":    strings.Replace(ordCopy.Symbol, "_", "/", 1),
 								"direction": dirEmoji,
@@ -3204,16 +3273,15 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 								"guild":     guildName,
 							}))
 
-							builder := discordutil.NewMessageBuilder().
+							return discordutil.NewMessageBuilder().
 								SetIsComponentsV2(true).
 								SetComponents(
 									discord.NewContainer(
 										discord.NewTextDisplay(i18n.TranslateText(locale, "components.play.fx.dm_market_order_slippage_title")),
 										discord.NewTextDisplay(descText),
 									).WithAccentColor(0xE74C3C),
-								)
-							_, _ = dbUser.SendDM(client, builder.BuildCreate())
-						}
+								).BuildCreate()
+						})
 					} else {
 						slog.Error("failed to cancel order due to slippage", "order_id", ordCopy.ID, "error", err)
 					}
@@ -3252,15 +3320,7 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 
 					if err == nil {
 						slog.Info("order executed background", "order_id", ordCopy.ID, "user_id", ordCopy.UserID, "symbol", ordCopy.Symbol)
-						if client != nil && client.Rest != nil {
-							var dbUser models.User
-							if err := c.GormDB().First(&dbUser, "id = ?", ordCopy.UserID).Error; err != nil {
-								dbUser = models.User{
-									ID:        ordCopy.UserID,
-									DMEnabled: true,
-								}
-							}
-
+						enqueueFXDM(c, client, ordCopy.UserID, ordCopy.GuildID, "不明なサーバー", func(guildName string) discord.MessageCreate {
 							locale := discord.LocaleJapanese
 							ordTypeStr := i18n.TranslateText(locale, "components.play.fx.order_type.limit")
 							switch ordCopy.OrderType {
@@ -3277,10 +3337,6 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 								dirEmoji = i18n.TranslateText(locale, "components.play.fx.direction.sell")
 							}
 
-							guildName := "不明なサーバー"
-							if dbGuild, err := database.GetGuild(c.GormDB(), ordCopy.GuildID); err == nil {
-								guildName = dbGuild.Name
-							}
 							descText := i18n.TranslateText(locale, "components.play.fx.dm_order_filled_desc", map[string]any{
 								"symbol":     strings.Replace(ordCopy.Symbol, "_", "/", 1),
 								"type":       ordTypeStr,
@@ -3290,16 +3346,15 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 								"guild":      guildName,
 							})
 
-							builder := discordutil.NewMessageBuilder().
+							return discordutil.NewMessageBuilder().
 								SetIsComponentsV2(true).
 								SetComponents(
 									discord.NewContainer(
 										discord.NewTextDisplay(i18n.TranslateText(locale, "components.play.fx.dm_order_filled_title")),
 										discord.NewTextDisplay(descText),
 									).WithAccentColor(0x2ECC71),
-								)
-							_, _ = dbUser.SendDM(client, builder.BuildCreate())
-						}
+								).BuildCreate()
+						})
 					} else {
 						slog.Error("failed to execute order background", "order_id", ordCopy.ID, "error", err)
 					}
