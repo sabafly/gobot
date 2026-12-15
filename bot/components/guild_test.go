@@ -262,3 +262,159 @@ func TestGuildLocaleOverride_And_ResolvePriority(t *testing.T) {
 		t.Fatalf("expected atomic upsert to preserve Name/BumpEnabled, got %+v", preserved)
 	}
 }
+
+func TestOnGuildLeave_CascadeCleanupAndLocaleCacheEviction(t *testing.T) {
+	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed to open sqlite DB: %v", err)
+	}
+	if err := gdb.Exec("PRAGMA foreign_keys = ON").Error; err != nil {
+		t.Fatalf("failed to enable foreign_keys: %v", err)
+	}
+
+	for _, model := range []any{&models.User{}, &models.Guild{}} {
+		if err := createSQLiteTable(gdb, model); err != nil {
+			t.Fatalf("failed to create table for %T: %v", model, err)
+		}
+	}
+
+	// Simulate a deployed database with restricting (ON DELETE NO ACTION) foreign keys on
+	// currencies, fx_positions, and fx_orders, plus a nullable guild_id FK on word_suffixes.
+	ddls := []string{
+		`CREATE TABLE currencies (user_id INTEGER NOT NULL, guild_id INTEGER NOT NULL, points INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (user_id, guild_id), FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE NO ACTION, FOREIGN KEY (guild_id) REFERENCES guilds(id) ON DELETE NO ACTION)`,
+		`CREATE TABLE fx_positions (id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, guild_id INTEGER NOT NULL, symbol TEXT NOT NULL, direction TEXT NOT NULL, entry_price REAL NOT NULL, margin INTEGER NOT NULL, initial_margin INTEGER NOT NULL DEFAULT 0, leverage INTEGER NOT NULL, margin_call_notified INTEGER NOT NULL DEFAULT 0, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE NO ACTION, FOREIGN KEY (guild_id) REFERENCES guilds(id) ON DELETE NO ACTION)`,
+		`CREATE TABLE fx_orders (id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, guild_id INTEGER NOT NULL, symbol TEXT NOT NULL, direction TEXT NOT NULL, order_type TEXT NOT NULL, target_price REAL NOT NULL, margin INTEGER NOT NULL, leverage INTEGER NOT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, expected_price REAL NOT NULL DEFAULT 0, slippage_tolerance REAL NOT NULL DEFAULT 0, execute_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE NO ACTION, FOREIGN KEY (guild_id) REFERENCES guilds(id) ON DELETE NO ACTION)`,
+		`CREATE TABLE word_suffixes (id TEXT PRIMARY KEY, suffix TEXT NOT NULL, guild_id INTEGER NULL, owner_id INTEGER NOT NULL, rule TEXT DEFAULT 'webhook', FOREIGN KEY (guild_id) REFERENCES guilds(id) ON DELETE NO ACTION, FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE NO ACTION)`,
+	}
+	for _, ddl := range ddls {
+		if err := gdb.Exec(ddl).Error; err != nil {
+			t.Fatalf("exec ddl %q: %v", ddl, err)
+		}
+	}
+
+	ctx := context.Background()
+	c := components.New(ctx, components.Config{}, &database.DB{DB: gdb})
+
+	userID := snowflake.ID(10001)
+	leavingGuildID := snowflake.ID(20001)
+	stayingGuildID := snowflake.ID(20002)
+
+	if err := gdb.Create(&models.User{ID: userID, Name: "Alice"}).Error; err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+	for _, g := range []models.Guild{
+		{ID: leavingGuildID, Name: "LeavingGuild"},
+		{ID: stayingGuildID, Name: "StayingGuild"},
+	} {
+		if err := gdb.Create(&g).Error; err != nil {
+			t.Fatalf("seed guild %d: %v", g.ID, err)
+		}
+	}
+	for _, stmt := range []string{
+		fmt.Sprintf(`INSERT INTO currencies (user_id, guild_id, points) VALUES (%d, %d, 100), (%d, %d, 200)`, userID, leavingGuildID, userID, stayingGuildID),
+		fmt.Sprintf(`INSERT INTO fx_positions (id, user_id, guild_id, symbol, direction, entry_price, margin, leverage) VALUES ('pos-1', %d, %d, 'USDJPY', 'BUY', 150.0, 50, 2), ('pos-2', %d, %d, 'USDJPY', 'SELL', 151.0, 60, 2)`, userID, leavingGuildID, userID, stayingGuildID),
+		fmt.Sprintf(`INSERT INTO fx_orders (id, user_id, guild_id, symbol, direction, order_type, target_price, margin, leverage) VALUES ('ord-1', %d, %d, 'USDJPY', 'BUY', 'LIMIT', 149.0, 25, 2), ('ord-2', %d, %d, 'USDJPY', 'SELL', 'LIMIT', 152.0, 30, 2)`, userID, leavingGuildID, userID, stayingGuildID),
+		fmt.Sprintf(`INSERT INTO word_suffixes (id, suffix, guild_id, owner_id) VALUES ('ws-1', 'nya', %d, %d), ('ws-2', 'wan', %d, %d)`, leavingGuildID, userID, stayingGuildID, userID),
+	} {
+		if err := gdb.Exec(stmt).Error; err != nil {
+			t.Fatalf("seed %q: %v", stmt, err)
+		}
+	}
+
+	// Populate guildLocaleCache for both guilds.
+	if err := c.SetGuildLocaleOverride(ctx, leavingGuildID, discord.LocaleEnglishUS); err != nil {
+		t.Fatalf("SetGuildLocaleOverride(leaving): %v", err)
+	}
+	if err := c.SetGuildLocaleOverride(ctx, stayingGuildID, discord.LocaleJapanese); err != nil {
+		t.Fatalf("SetGuildLocaleOverride(staying): %v", err)
+	}
+	if got := c.GuildLocaleOverride(ctx, leavingGuildID); got != discord.LocaleEnglishUS {
+		t.Fatalf("expected cached override en-US before leave, got %q", got)
+	}
+
+	// Trigger OnGuildLeave for leavingGuildID.
+	c.OnGuildLeave()(&events.GuildLeave{
+		Guild: discord.CacheGuild{
+			ID:   leavingGuildID,
+			Name: "LeavingGuild",
+		},
+	})
+
+	// Verify leaving guild and all its dependent rows were removed.
+	for _, tc := range []struct {
+		table string
+		want  int64
+	}{
+		{"guilds", 0},
+		{"currencies", 0},
+		{"fx_positions", 0},
+		{"fx_orders", 0},
+		{"word_suffixes", 0},
+	} {
+		var count int64
+		col := "guild_id"
+		if tc.table == "guilds" {
+			col = "id"
+		}
+		if err := gdb.Raw(fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE %s = ?", tc.table, col), leavingGuildID).Scan(&count).Error; err != nil {
+			t.Fatalf("count %s for leaving guild: %v", tc.table, err)
+		}
+		if count != tc.want {
+			t.Errorf("expected %d rows in %s for leaving guild, got %d", tc.want, tc.table, count)
+		}
+	}
+
+	// Verify word_suffixes row was deleted (not merely nullified).
+	var wsTotal int64
+	if err := gdb.Raw("SELECT COUNT(*) FROM word_suffixes").Scan(&wsTotal).Error; err != nil {
+		t.Fatalf("count total word_suffixes: %v", err)
+	}
+	if wsTotal != 1 {
+		t.Errorf("expected 1 total word_suffixes row remaining (staying guild only), got %d", wsTotal)
+	}
+
+	// Verify staying guild and its dependent rows are preserved.
+	for _, table := range []string{"guilds", "currencies", "fx_positions", "fx_orders", "word_suffixes"} {
+		var count int64
+		col := "guild_id"
+		if table == "guilds" {
+			col = "id"
+		}
+		if err := gdb.Raw(fmt.Sprintf("SELECT COUNT(*) FROM %s WHERE %s = ?", table, col), stayingGuildID).Scan(&count).Error; err != nil {
+			t.Fatalf("count %s for staying guild: %v", table, err)
+		}
+		if count != 1 {
+			t.Errorf("expected 1 row in %s for staying guild, got %d", table, count)
+		}
+	}
+
+	// Verify guildLocaleCache was evicted for leavingGuildID and preserved for stayingGuildID.
+	if got := c.GuildLocaleOverride(ctx, leavingGuildID); got != "" {
+		t.Errorf("expected evicted locale override to be empty after leave, got %q", got)
+	}
+	if got := c.GuildLocaleOverride(ctx, stayingGuildID); got != discord.LocaleJapanese {
+		t.Errorf("expected staying guild cached override ja to remain, got %q", got)
+	}
+
+	// Rejoining guild should not inherit stale pre-leave locale override.
+	if err := gdb.Exec(fmt.Sprintf(`INSERT INTO guilds (id, name) VALUES (%d, 'RejoinedGuild')`, leavingGuildID)).Error; err != nil {
+		t.Fatalf("re-insert guild: %v", err)
+	}
+	if got := c.GuildLocaleOverride(ctx, leavingGuildID); got != "" {
+		t.Errorf("expected rejoined guild locale override to be empty, got %q", got)
+	}
+
+	// Verify a rolled-back OnGuildLeave does NOT evict valid cache entries.
+	if err := gdb.Exec(`CREATE TRIGGER block_guild_delete BEFORE DELETE ON guilds BEGIN SELECT RAISE(ABORT, 'simulated failure'); END`).Error; err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+	c.OnGuildLeave()(&events.GuildLeave{
+		Guild: discord.CacheGuild{
+			ID:   stayingGuildID,
+			Name: "StayingGuild",
+		},
+	})
+	if got := c.GuildLocaleOverride(ctx, stayingGuildID); got != discord.LocaleJapanese {
+		t.Errorf("expected staying guild cached override ja preserved after rolled-back leave, got %q", got)
+	}
+}
