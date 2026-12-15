@@ -1,6 +1,7 @@
 {{/* Override of Hextra v0.13.0 layouts/_partials/language-switch.html
      Omits aria-label when the visible language label is shown and appends
-     visually hidden context (WCAG 2.2 SC 2.5.3 / G208). */}}
+     visually hidden context (WCAG 2.2 SC 2.5.3 / G208), and adds lang/hreflang
+     attributes on language menu items (WCAG 2.2 SC 3.1.2). */}}
 {{- $page := .context -}}
 {{- $iconName := .iconName | default "globe-alt" -}}
 {{- $iconHeight := .iconHeight | default 12 -}}
@@ -47,6 +48,8 @@
         <li role="none" class="hx:flex hx:flex-col">
           <a
             href="{{ $link }}"
+            lang="{{ $language.Lang }}"
+            hreflang="{{ $language.Lang }}"
             role="menuitem"
             class="hx:text-gray-700 hx:dark:text-gray-300 hx:hover:bg-gray-100 hx:hover:text-gray-900 hx:dark:hover:bg-neutral-800 hx:dark:hover:text-gray-100 hx:relative hx:cursor-pointer hx:whitespace-nowrap hx:rounded-sm hx:py-1.5 hx:transition-colors hx:ltr:pl-3 hx:ltr:pr-9 hx:rtl:pr-3 hx:rtl:pl-9"
           >
