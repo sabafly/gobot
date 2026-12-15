@@ -471,3 +471,166 @@ func TestFederationStore_ListenerUserTokensCRUD(t *testing.T) {
 		t.Fatalf("expected 0 tokens after DeleteAll, got %+v", listEnd)
 	}
 }
+
+func TestListPostMirrorsByResNumbersAndGuild_BatchAndLegacyFallback(t *testing.T) {
+	ctx := context.Background()
+	db, store := openFederationStoreTestDB(t)
+
+	guildID := snowflake.ID(70001)
+	otherGuildID := snowflake.ID(70002)
+	now := time.Now()
+
+	cat, err := store.CreateCategory(ctx, bbs.CreateCategoryInput{
+		Scope: bbs.ScopeGlobal,
+		Slug:  "batch-cat",
+		Name:  "Batch Cat",
+	})
+	if err != nil {
+		t.Fatalf("CreateCategory failed: %v", err)
+	}
+	board, err := store.CreateBoard(ctx, bbs.CreateBoardInput{
+		CategoryID: cat.ID,
+		Scope:      bbs.ScopeGlobal,
+		Slug:       "batch-test",
+		Name:       "Batch Test",
+		Rules:      bbs.BoardRules{DefaultName: "名無し", MaxRes: 1000}.Normalize(),
+	})
+	if err != nil {
+		t.Fatalf("CreateBoard failed: %v", err)
+	}
+	th, p1, err := store.CreateThread(ctx, bbs.CreateThreadRecord{
+		BoardID: board.ID,
+		Title:   "Batch Mirror Thread",
+		Rules:   board.Rules,
+		FirstPost: bbs.CreatePostRecord{
+			Name:         "名無し",
+			AnonID:       "id1",
+			PosterHash:   "h1",
+			Body:         "post 1",
+			AuthorUserID: snowflake.ID(1),
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateThread failed: %v", err)
+	}
+	p2, _, err := store.CreatePost(ctx, bbs.CreatePostRecord{
+		ThreadID:     th.ID,
+		Name:         "名無し",
+		AnonID:       "id2",
+		PosterHash:   "h2",
+		Body:         "post 2",
+		AuthorUserID: snowflake.ID(2),
+	})
+	if err != nil {
+		t.Fatalf("CreatePost 2 failed: %v", err)
+	}
+	p3, _, err := store.CreatePost(ctx, bbs.CreatePostRecord{
+		ThreadID:     th.ID,
+		Name:         "名無し",
+		AnonID:       "id3",
+		PosterHash:   "h3",
+		Body:         "post 3 (unmirrored)",
+		AuthorUserID: snowflake.ID(3),
+	})
+	if err != nil {
+		t.Fatalf("CreatePost 3 failed: %v", err)
+	}
+
+	mount := &bbs.BoardMount{
+		ID:          uuid.New(),
+		BoardID:     board.ID,
+		ProviderKey: bbs.DefaultProviderKey,
+		GuildID:     guildID,
+		ChannelID:   snowflake.ID(70010),
+		Locale:      "ja",
+		IsForum:     true,
+		Active:      true,
+		CreatedAt:   now,
+	}
+	if err := store.CreateBoardMount(ctx, mount); err != nil {
+		t.Fatalf("CreateBoardMount failed: %v", err)
+	}
+	tm := &bbs.ThreadMirror{
+		ID:              uuid.New(),
+		ThreadID:        th.ID,
+		BoardMountID:    mount.ID,
+		GuildID:         guildID,
+		DiscordThreadID: snowflake.ID(70020),
+		SyncedUpToRes:   2,
+		CreatedAt:       now,
+	}
+	if err := store.CreateThreadMirror(ctx, tm); err != nil {
+		t.Fatalf("CreateThreadMirror failed: %v", err)
+	}
+
+	// Verify GetThreadMirrorByThreadAndGuild hit & miss
+	gotTM, err := store.GetThreadMirrorByThreadAndGuild(ctx, th.ID, guildID)
+	if err != nil || gotTM.DiscordThreadID != tm.DiscordThreadID {
+		t.Fatalf("GetThreadMirrorByThreadAndGuild hit failed: got=%+v err=%v", gotTM, err)
+	}
+	if _, err := store.GetThreadMirrorByThreadAndGuild(ctx, th.ID, otherGuildID); !errors.Is(err, bbs.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for unmirrored guild, got %v", err)
+	}
+
+	// Post 1: normal backfilled mirror row
+	if err := store.CreatePostMirror(ctx, &bbs.PostMirror{
+		ID:               uuid.New(),
+		PostID:           p1.ID,
+		ThreadID:         th.ID,
+		ResNumber:        1,
+		ThreadMirrorID:   tm.ID,
+		GuildID:          guildID,
+		DiscordMessageID: snowflake.ID(71001),
+		CreatedAt:        now,
+	}); err != nil {
+		t.Fatalf("CreatePostMirror p1 failed: %v", err)
+	}
+
+	// Post 2: legacy unbackfilled mirror row (thread_id = uuid.Nil, res_number = 0)
+	legacyRow := gormstore.BBSPostMirror{
+		ID:               uuid.New(),
+		PostID:           p2.ID,
+		ThreadID:         uuid.Nil,
+		ResNumber:        0,
+		ThreadMirrorID:   tm.ID,
+		GuildID:          guildID,
+		DiscordMessageID: snowflake.ID(71002),
+		CreatedAt:        now,
+	}
+	if err := db.Create(&legacyRow).Error; err != nil {
+		t.Fatalf("insert legacy post mirror failed: %v", err)
+	}
+
+	// Empty input returns empty map with no error.
+	emptyRes, err := store.ListPostMirrorsByResNumbersAndGuild(ctx, th.ID, nil, guildID)
+	if err != nil || len(emptyRes) != 0 {
+		t.Fatalf("expected empty map for nil resNumbers, got %+v err=%v", emptyRes, err)
+	}
+
+	// Batched hit only (res 1, with duplicate & 0) -> single query path.
+	hitsOnly, err := store.ListPostMirrorsByResNumbersAndGuild(ctx, th.ID, []uint32{0, 1, 1}, guildID)
+	if err != nil || len(hitsOnly) != 1 || hitsOnly[1].DiscordMessageID != snowflake.ID(71001) {
+		t.Fatalf("unexpected batched hit result: %+v err=%v", hitsOnly, err)
+	}
+
+	// Mixed: res 1 (backfilled hit), res 2 (legacy unbackfilled fallback hit), res 3 (unmirrored miss), res 999 (non-existent miss).
+	mixed, err := store.ListPostMirrorsByResNumbersAndGuild(ctx, th.ID, []uint32{1, 2, p3.ResNumber, 999}, guildID)
+	if err != nil {
+		t.Fatalf("ListPostMirrorsByResNumbersAndGuild mixed failed: %v", err)
+	}
+	if len(mixed) != 2 {
+		t.Fatalf("expected 2 resolved mirrors (res 1 and legacy res 2), got %d: %+v", len(mixed), mixed)
+	}
+	if mixed[1].DiscordMessageID != snowflake.ID(71001) || mixed[1].PostID != p1.ID {
+		t.Fatalf("unexpected mirror for res 1: %+v", mixed[1])
+	}
+	if mixed[2].DiscordMessageID != snowflake.ID(71002) || mixed[2].PostID != p2.ID || mixed[2].ResNumber != 2 || mixed[2].ThreadID != th.ID {
+		t.Fatalf("unexpected legacy fallback mirror for res 2: %+v", mixed[2])
+	}
+	if _, ok := mixed[3]; ok {
+		t.Fatalf("expected unmirrored res 3 to be absent, got %+v", mixed[3])
+	}
+	if _, ok := mixed[999]; ok {
+		t.Fatalf("expected non-existent res 999 to be absent, got %+v", mixed[999])
+	}
+}

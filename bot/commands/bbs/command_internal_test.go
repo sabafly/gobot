@@ -2204,3 +2204,304 @@ func TestGlobalPostMenuAndReply_AvoidsDuplicateBoardMountQuery(t *testing.T) {
 		t.Fatalf("expected exactly 1 bbs_board_mounts query in handleReplyPostButton, got %d", mountLookupQueries)
 	}
 }
+
+func TestReaderQueryCount_1000Posts10Anchors(t *testing.T) {
+	if err := i18n.LoadLocales("../../../locales"); err != nil {
+		t.Fatalf("load locales failed: %v", err)
+	}
+	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open sqlite failed: %v", err)
+	}
+	sqlDB, err := gdb.DB()
+	if err != nil {
+		t.Fatalf("sql.DB failed: %v", err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+	if err := gdb.AutoMigrate(gormstore.Models()...); err != nil {
+		t.Fatalf("automigrate failed: %v", err)
+	}
+
+	prov := gormstore.New(gdb)
+	reg := bbscore.NewProviderRegistry(bbscore.DefaultProviderKey)
+	reg.Register(prov)
+	idGen := bbscore.NewIdentityGenerator([]byte("reader-bench-secret-32-bytes!!!!"))
+	pm := bbscore.NewPolicyManager(bbscore.PolicyConfig{})
+	svc := bbscore.NewService(reg, prov, idGen, pm, nil)
+	syncer := discordsync.NewSyncer(svc)
+	sys := NewSystem(&components.Components{}, svc, syncer, nil)
+
+	ctx := context.Background()
+	guildID := snowflake.ID(880001)
+	discordThreadID := snowflake.ID(880010)
+	now := time.Now()
+
+	board := gormstore.BBSBoard{
+		ID:          uuid.New(),
+		Slug:        "bench",
+		Name:        "Bench Board",
+		ProviderKey: bbscore.DefaultProviderKey,
+		DefaultName: "名無し",
+		MaxRes:      1000,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if err := gdb.Create(&board).Error; err != nil {
+		t.Fatalf("create board: %v", err)
+	}
+	mount := gormstore.BBSBoardMount{
+		ID:          uuid.New(),
+		BoardID:     board.ID,
+		ProviderKey: bbscore.DefaultProviderKey,
+		GuildID:     guildID,
+		ChannelID:   snowflake.ID(880002),
+		Locale:      "ja",
+		IsForum:     true,
+		Active:      true,
+		CreatedAt:   now,
+	}
+	if err := gdb.Create(&mount).Error; err != nil {
+		t.Fatalf("create mount: %v", err)
+	}
+	thread := gormstore.BBSThread{
+		ID:          uuid.New(),
+		BoardID:     board.ID,
+		ProviderKey: bbscore.DefaultProviderKey,
+		Title:       "1000レススレッド",
+		Status:      string(bbscore.ThreadStatusActive),
+		ResCount:    1000,
+		DefaultName: "名無し",
+		MaxRes:      1000,
+		BumpedAt:    now,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if err := gdb.Create(&thread).Error; err != nil {
+		t.Fatalf("create thread: %v", err)
+	}
+	tm := gormstore.BBSThreadMirror{
+		ID:              uuid.New(),
+		ThreadID:        thread.ID,
+		BoardMountID:    mount.ID,
+		GuildID:         guildID,
+		DiscordThreadID: discordThreadID,
+		SyncedUpToRes:   1000,
+		CreatedAt:       now,
+	}
+	if err := gdb.Create(&tm).Error; err != nil {
+		t.Fatalf("create thread mirror: %v", err)
+	}
+
+	posts := make([]gormstore.BBSPost, 1000)
+	mirrors := make([]gormstore.BBSPostMirror, 1000)
+	for i := range 1000 {
+		resNum := uint32(i + 1)
+		var anchors strings.Builder
+		for k := 1; k <= 10; k++ {
+			target := resNum - uint32(k)
+			if resNum <= uint32(k) {
+				target = uint32(k)
+			}
+			if k > 1 {
+				anchors.WriteByte(' ')
+			}
+			fmt.Fprintf(&anchors, ">>%d", target)
+		}
+		postID := uuid.New()
+		posts[i] = gormstore.BBSPost{
+			ID:           postID,
+			ThreadID:     thread.ID,
+			ResNumber:    resNum,
+			Name:         "名無し",
+			AnonID:       "bench123",
+			PosterHash:   "hash1234",
+			Body:         fmt.Sprintf("%s\n本文 %d", anchors.String(), resNum),
+			AuthorUserID: snowflake.ID(880099),
+			CreatedAt:    now.Add(time.Duration(i) * time.Second),
+		}
+		mirrors[i] = gormstore.BBSPostMirror{
+			ID:               uuid.New(),
+			PostID:           postID,
+			ThreadID:         thread.ID,
+			ResNumber:        resNum,
+			ThreadMirrorID:   tm.ID,
+			GuildID:          guildID,
+			DiscordMessageID: snowflake.ID(900000 + uint64(resNum)),
+			CreatedAt:        now,
+		}
+	}
+	if err := gdb.CreateInBatches(&posts, 200).Error; err != nil {
+		t.Fatalf("batch create posts: %v", err)
+	}
+	if err := gdb.CreateInBatches(&mirrors, 200).Error; err != nil {
+		t.Fatalf("batch create mirrors: %v", err)
+	}
+
+	var totalQueries int
+	var threadQueries int
+	var postMirrorQueries int
+	var fetchedPosts int64
+	if err := gdb.Callback().Query().After("gorm:query").Register("test_reader_query_count", func(tx *gorm.DB) {
+		totalQueries++
+		if tx.Statement != nil {
+			switch tx.Statement.Table {
+			case "bbs_threads":
+				threadQueries++
+			case "bbs_posts":
+				fetchedPosts += tx.RowsAffected
+			case "bbs_post_mirrors":
+				postMirrorQueries++
+			}
+		}
+	}); err != nil {
+		t.Fatalf("register query callback: %v", err)
+	}
+	defer func() { _ = gdb.Callback().Query().Remove("test_reader_query_count") }()
+
+	resetCounters := func() {
+		totalQueries = 0
+		threadQueries = 0
+		postMirrorQueries = 0
+		fetchedPosts = 0
+	}
+
+	for _, tc := range []struct {
+		pageSpec    string
+		maxPosts    int64
+		maxQueries  int
+		wantThreads int
+	}{
+		{pageSpec: "first", maxPosts: 6, maxQueries: 4, wantThreads: 1},
+		{pageSpec: "latest", maxPosts: 12, maxQueries: 4, wantThreads: 1},
+		{pageSpec: "500", maxPosts: 12, maxQueries: 4, wantThreads: 1},
+		{pageSpec: "498-500", maxPosts: 12, maxQueries: 4, wantThreads: 1},
+	} {
+		resetCounters()
+		comps, err := sys.renderReaderComponents(ctx, &guildID, thread.ID, tc.pageSpec, discord.LocaleJapanese)
+		if err != nil {
+			t.Fatalf("renderReaderComponents(%s) failed: %v", tc.pageSpec, err)
+		}
+		if len(comps) != 2 {
+			t.Fatalf("renderReaderComponents(%s) expected 2 layout components, got %d", tc.pageSpec, len(comps))
+		}
+		t.Logf("page=%s total_sql_queries=%d thread_queries=%d post_mirror_queries=%d fetched_posts=%d",
+			tc.pageSpec, totalQueries, threadQueries, postMirrorQueries, fetchedPosts)
+		if fetchedPosts > tc.maxPosts {
+			t.Fatalf("page=%s fetched %d posts, expected <= %d", tc.pageSpec, fetchedPosts, tc.maxPosts)
+		}
+		if totalQueries > tc.maxQueries {
+			t.Fatalf("page=%s ran %d SQL queries, expected <= %d", tc.pageSpec, totalQueries, tc.maxQueries)
+		}
+		if threadQueries != tc.wantThreads {
+			t.Fatalf("page=%s ran %d bbs_threads queries, expected %d", tc.pageSpec, threadQueries, tc.wantThreads)
+		}
+		if postMirrorQueries != 1 {
+			t.Fatalf("page=%s ran %d bbs_post_mirrors queries, expected 1 batched query", tc.pageSpec, postMirrorQueries)
+		}
+	}
+
+	// Verify handleReaderJumpModal resolves thread metadata only once and fetches <= 12 posts.
+	resetCounters()
+	mockClient := newInternalMockClient(t, nil)
+	var jumpRespType discord.InteractionResponseType
+	modalPayload, err := json.Marshal(map[string]any{
+		"type":           discord.InteractionTypeModalSubmit,
+		"id":             snowflake.New(time.Now()).String(),
+		"application_id": "999000",
+		"token":          "test-modal-token",
+		"guild_id":       guildID.String(),
+		"channel":        map[string]any{"id": "555001", "type": 0},
+		"member":         map[string]any{"user": map[string]any{"id": "880099", "username": "tester"}},
+		"locale":         "ja",
+		"data": map[string]any{
+			"custom_id": "/bbs/reader/jumpmodal/" + thread.ID.String(),
+			"components": []map[string]any{
+				{
+					"type": discord.ComponentTypeActionRow,
+					"components": []map[string]any{
+						{"type": discord.ComponentTypeTextInput, "custom_id": "target", "value": "500"},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal modal interaction failed: %v", err)
+	}
+	var mi discord.ModalSubmitInteraction
+	if err := json.Unmarshal(modalPayload, &mi); err != nil {
+		t.Fatalf("unmarshal ModalSubmitInteraction failed: %v", err)
+	}
+	modalEv := &handler.ModalEvent{
+		ModalSubmitInteractionCreate: &events.ModalSubmitInteractionCreate{
+			GenericEvent:           events.NewGenericEvent(mockClient, 0, 0),
+			ModalSubmitInteraction: mi,
+			Respond: func(respType discord.InteractionResponseType, _ discord.InteractionResponseData, _ ...rest.RequestOpt) error {
+				jumpRespType = respType
+				return nil
+			},
+		},
+		Vars: map[string]string{"thread_id": thread.ID.String()},
+		Ctx:  ctx,
+	}
+	if err := sys.handleReaderJumpModal(modalEv); err != nil {
+		t.Fatalf("handleReaderJumpModal failed: %v", err)
+	}
+	if jumpRespType != discord.InteractionResponseTypeUpdateMessage {
+		t.Fatalf("expected jump modal UpdateMessage response, got %d", jumpRespType)
+	}
+	if threadQueries != 1 || fetchedPosts > 12 || totalQueries > 4 {
+		t.Fatalf("handleReaderJumpModal query regression: total=%d threads=%d posts=%d", totalQueries, threadQueries, fetchedPosts)
+	}
+
+	// Verify unmirrored guild leaves resolveURL nil (plain >>N text, 0 post_mirror queries).
+	unmirroredGuild := snowflake.ID(999888)
+	resetCounters()
+	unmirroredComps, err := sys.renderReaderComponents(ctx, &unmirroredGuild, thread.ID, "latest", discord.LocaleJapanese)
+	if err != nil {
+		t.Fatalf("renderReaderComponents unmirrored guild failed: %v", err)
+	}
+	if postMirrorQueries != 0 {
+		t.Fatalf("expected 0 post mirror queries for unmirrored guild, got %d", postMirrorQueries)
+	}
+	unmirroredRaw, _ := json.Marshal(unmirroredComps)
+	if strings.Contains(string(unmirroredRaw), "https://discord.com/channels/") {
+		t.Fatalf("expected plain >>N text without discord jump URLs for unmirrored guild")
+	}
+
+	// Verify empty thread (ResCount == 0) returns empty container without calling ListPosts and keeps ErrInvalidReaderJump validation.
+	emptyThread := gormstore.BBSThread{
+		ID:          uuid.New(),
+		BoardID:     board.ID,
+		ProviderKey: bbscore.DefaultProviderKey,
+		Title:       "空スレッド",
+		Status:      string(bbscore.ThreadStatusActive),
+		ResCount:    0,
+		DefaultName: "名無し",
+		MaxRes:      1000,
+		BumpedAt:    now,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	if err := gdb.Create(&emptyThread).Error; err != nil {
+		t.Fatalf("create empty thread: %v", err)
+	}
+	resetCounters()
+	emptyComps, err := sys.renderReaderComponents(ctx, &guildID, emptyThread.ID, "latest", discord.LocaleJapanese)
+	if err != nil {
+		t.Fatalf("renderReaderComponents empty thread failed: %v", err)
+	}
+	if len(emptyComps) != 1 || fetchedPosts != 0 || totalQueries != 1 {
+		t.Fatalf("expected 1 container, 0 fetched posts, and 1 SQL query for empty thread; got comps=%d posts=%d queries=%d",
+			len(emptyComps), fetchedPosts, totalQueries)
+	}
+	for _, badSpec := range []string{"0", "abc", "5-3"} {
+		if _, err := sys.renderReaderComponents(ctx, &guildID, emptyThread.ID, badSpec, discord.LocaleJapanese); !errors.Is(err, bbscore.ErrInvalidReaderJump) {
+			t.Fatalf("expected ErrInvalidReaderJump for empty thread spec %q, got %v", badSpec, err)
+		}
+	}
+	if _, err := sys.renderReaderComponents(ctx, &guildID, thread.ID, "1001", discord.LocaleJapanese); !errors.Is(err, bbscore.ErrInvalidReaderJump) {
+		t.Fatalf("expected ErrInvalidReaderJump for out-of-range res 1001, got %v", err)
+	}
+}

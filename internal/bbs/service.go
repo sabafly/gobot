@@ -932,11 +932,19 @@ func (s *Service) ListPosts(ctx context.Context, threadID uuid.UUID, offset, lim
 	if err != nil {
 		return nil, err
 	}
+	return s.ListPostsForThread(ctx, thread, offset, limit)
+}
+
+// ListPostsForThread lists posts for an already-resolved thread via its board provider.
+func (s *Service) ListPostsForThread(ctx context.Context, thread *Thread, offset, limit int) ([]Post, error) {
+	if thread == nil {
+		return nil, ErrNotFound
+	}
 	p, err := s.Registry.Get(thread.ProviderKey)
 	if err != nil {
 		return nil, err
 	}
-	return p.ListPosts(ctx, threadID, offset, limit)
+	return p.ListPosts(ctx, thread.ID, offset, limit)
 }
 
 // GetThread resolves thread metadata across registered providers.
