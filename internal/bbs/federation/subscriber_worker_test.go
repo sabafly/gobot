@@ -765,7 +765,9 @@ func TestSubscriber_ResyncMountedBoardsDeduplicatesAndRunsConcurrently(t *testin
 	)
 	subSerial.resyncConcurrency = 1
 	startSerial := time.Now()
-	subSerial.resyncMountedBoards(context.Background(), nil, nil)
+	if err := subSerial.resyncMountedBoards(context.Background(), nil, nil); err != nil {
+		t.Fatalf("serial resyncMountedBoards failed: %v", err)
+	}
 	serialDur := time.Since(startSerial)
 
 	subConcurrent, getBoardConcurrent, maxInFlightConcurrent, _ := setupResyncBenchmarkEnv(
@@ -773,7 +775,9 @@ func TestSubscriber_ResyncMountedBoardsDeduplicatesAndRunsConcurrently(t *testin
 	)
 	subConcurrent.resyncConcurrency = targetConcurrency
 	startConcurrent := time.Now()
-	subConcurrent.resyncMountedBoards(context.Background(), nil, nil)
+	if err := subConcurrent.resyncMountedBoards(context.Background(), nil, nil); err != nil {
+		t.Fatalf("concurrent resyncMountedBoards failed: %v", err)
+	}
 	concurrentDur := time.Since(startConcurrent)
 
 	// Verify GetBoard deduplication: 2 unique boards across 6 mounts => 2 GetBoard calls.
@@ -897,7 +901,9 @@ func BenchmarkSubscriber_ResyncMountedBoards(b *testing.B) {
 		sub.resyncConcurrency = 1
 		b.ResetTimer()
 		for b.Loop() {
-			sub.resyncMountedBoards(context.Background(), nil, nil)
+			if err := sub.resyncMountedBoards(context.Background(), nil, nil); err != nil {
+				b.Fatalf("resyncMountedBoards failed: %v", err)
+			}
 		}
 	})
 
@@ -906,7 +912,9 @@ func BenchmarkSubscriber_ResyncMountedBoards(b *testing.B) {
 		sub.resyncConcurrency = defaultResyncConcurrency
 		b.ResetTimer()
 		for b.Loop() {
-			sub.resyncMountedBoards(context.Background(), nil, nil)
+			if err := sub.resyncMountedBoards(context.Background(), nil, nil); err != nil {
+				b.Fatalf("resyncMountedBoards failed: %v", err)
+			}
 		}
 	})
 }

@@ -88,7 +88,7 @@ func (c *Components) Initialize(client *bot.Client) error {
 		if len(cmd.Scheduler()) > 0 {
 			slog.Info("コマンドスケジューラ―を登録します", "name", name, "count", len(cmd.Create()))
 			for _, s := range cmd.Scheduler() {
-				go execSchedule(c, client, s)
+				c.startScheduler(client, s)
 			}
 		}
 		cmd.RegisterRoutes(c.router)

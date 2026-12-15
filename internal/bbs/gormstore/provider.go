@@ -919,6 +919,59 @@ func (p *Provider) AdvanceThreadMirrorSync(ctx context.Context, id uuid.UUID, sy
 		Update("synced_up_to_res", syncedUpTo).Error
 }
 
+func (p *Provider) AdvanceThreadMirrorSyncContiguous(ctx context.Context, id uuid.UUID, resNumber uint32) (uint32, error) {
+	var finalWatermark uint32
+	err := p.session(ctx).Transaction(func(tx *gorm.DB) error {
+		var tm BBSThreadMirror
+		q := tx.Where("id = ?", id)
+		if tx.Name() == "mysql" {
+			q = q.Clauses(clause.Locking{Strength: "UPDATE"})
+		}
+		if err := q.First(&tm).Error; err != nil {
+			return mapErr(err)
+		}
+
+		finalWatermark = tm.SyncedUpToRes
+		if resNumber != tm.SyncedUpToRes+1 {
+			return nil
+		}
+
+		var resNums []uint32
+		if err := tx.Model(&BBSPostMirror{}).
+			Where("thread_mirror_id = ? AND res_number >= ?", id, resNumber).
+			Order("res_number ASC").
+			Pluck("res_number", &resNums).Error; err != nil {
+			return err
+		}
+
+		nextWatermark := tm.SyncedUpToRes
+		for _, r := range resNums {
+			if r == nextWatermark {
+				continue
+			}
+			if r == nextWatermark+1 {
+				nextWatermark = r
+			} else {
+				break
+			}
+		}
+
+		if nextWatermark > tm.SyncedUpToRes {
+			if err := tx.Model(&BBSThreadMirror{}).
+				Where("id = ? AND synced_up_to_res < ?", id, nextWatermark).
+				Update("synced_up_to_res", nextWatermark).Error; err != nil {
+				return err
+			}
+			finalWatermark = nextWatermark
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return finalWatermark, nil
+}
+
 func (p *Provider) UpdateThreadMirrorControl(ctx context.Context, id uuid.UUID, controlMsgID *snowflake.ID) error {
 	return p.session(ctx).Model(&BBSThreadMirror{}).
 		Where("id = ?", id).

@@ -1225,7 +1225,7 @@ func advanceToNextRoundOrFinishTx(c *components.Components, tx *gorm.DB, session
 		}
 
 		// Deduct/lock max liability from the new Host
-		if err := currency.AddPointTx(tx, nextHost.UserID, session.GuildID, -maxLiability); err != nil {
+		if err := currency.DeductPointTx(tx, nextHost.UserID, session.GuildID, maxLiability); err != nil {
 			return nil, false, err
 		}
 
@@ -1233,7 +1233,7 @@ func advanceToNextRoundOrFinishTx(c *components.Components, tx *gorm.DB, session
 		for i := range session.Players {
 			p := &session.Players[i]
 			if p.UserID != nextHost.UserID {
-				if err := currency.AddPointTx(tx, p.UserID, session.GuildID, -session.Bet); err != nil {
+				if err := currency.DeductPointTx(tx, p.UserID, session.GuildID, session.Bet); err != nil {
 					return nil, false, err
 				}
 			}

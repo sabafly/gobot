@@ -21,6 +21,7 @@
 package components
 
 import (
+	"context"
 	"log/slog"
 	"time"
 
@@ -40,13 +41,46 @@ func recoverSchedule() {
 	}
 }
 
+func nextMinuteDelay(now time.Time) time.Duration {
+	next := time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), now.Minute()+1, 0, 0, now.Location())
+	return next.Sub(now)
+}
+
 func execSchedule(c *Components, client *bot.Client, s Scheduler) {
-	now := time.Now()
-	time.Sleep(time.Until(time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), now.Minute()+1, 0, 0, now.Location())))
+	execScheduleWithDelay(c, client, s, nextMinuteDelay(time.Now()))
+}
+
+func execScheduleWithDelay(c *Components, client *bot.Client, s Scheduler, initialDelay time.Duration) {
+	ctx := context.Background()
+	if c != nil && c.Ctx() != nil {
+		ctx = c.Ctx()
+	}
+	if s.Duration <= 0 || ctx.Err() != nil {
+		return
+	}
+
+	if initialDelay > 0 {
+		timer := time.NewTimer(initialDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+
 	t := time.NewTicker(s.Duration)
+	defer t.Stop()
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		doSchedule(c, client, s)
-		<-t.C
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
 	}
 }
 

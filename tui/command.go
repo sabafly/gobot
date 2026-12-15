@@ -179,7 +179,7 @@ func runLogin(ctx context.Context, out io.Writer, client *adminclient.Client, st
 			}
 			return fmt.Errorf("login %s", pollResp.Status)
 		case "approved":
-			client.Token = pollResp.SessionToken
+			client.SetToken(pollResp.SessionToken)
 			var username, displayName, userID, role string
 			if pollResp.Principal != nil {
 				username = pollResp.Principal.Username
@@ -215,7 +215,7 @@ func runLogout(ctx context.Context, out io.Writer, client *adminclient.Client, s
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if strings.TrimSpace(client.Token) != "" {
+	if client.Token() != "" {
 		if err := client.Logout(ctx); err != nil && !adminclient.IsUnauthorized(err) {
 			_, _ = fmt.Fprintf(out, "Warning: server logout returned %v\n", err)
 		}
@@ -225,7 +225,7 @@ func runLogout(ctx context.Context, out io.Writer, client *adminclient.Client, s
 			return err
 		}
 	}
-	client.Token = ""
+	client.SetToken("")
 	_, _ = fmt.Fprintf(out, "Logged out from %s\n", baseURL)
 	return nil
 }
@@ -234,7 +234,7 @@ func runStatus(ctx context.Context, out io.Writer, client *adminclient.Client, s
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if strings.TrimSpace(client.Token) == "" {
+	if client.Token() == "" {
 		_, _ = fmt.Fprintf(out, "Server: %s\nStatus: Not logged in\n", baseURL)
 		return nil
 	}

@@ -188,6 +188,7 @@ func handleListCommand(c *components.Components, event *events.ApplicationComman
 	if err := event.CreateMessage(discordutil.NewMessageBuilder().
 		SetIsComponentsV2(true).
 		SetComponents(layout...).
+		SetAllowedMentions(&discord.AllowedMentions{}).
 		SetFlags(discord.MessageFlagEphemeral).
 		BuildCreate()); err != nil {
 		return errors.NewError(err)
@@ -221,6 +222,7 @@ func handleListPageButton(c *components.Components, event *events.ComponentInter
 	if err := event.UpdateMessage(discordutil.NewMessageBuilder().
 		SetIsComponentsV2(true).
 		SetComponents(layout...).
+		SetAllowedMentions(&discord.AllowedMentions{}).
 		BuildUpdate()); err != nil {
 		return errors.NewError(err)
 	}
@@ -285,6 +287,7 @@ func handleInfoCommand(c *components.Components, event *events.ApplicationComman
 	if err := event.CreateMessage(discordutil.NewMessageBuilder().
 		SetIsComponentsV2(true).
 		SetComponents(infoComponents...).
+		SetAllowedMentions(&discord.AllowedMentions{}).
 		SetFlags(discord.MessageFlagEphemeral).
 		BuildCreate()); err != nil {
 		return errors.NewError(err)
@@ -614,7 +617,8 @@ func handleDecideModal(c *components.Components, event *events.ModalSubmitIntera
 
 	resultMsg := buildSettlementAnnouncement(settlement, cName, locale)
 	if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
-		SetContent(resultMsg)); err != nil {
+		SetContent(resultMsg).
+		SetAllowedMentions(&discord.AllowedMentions{})); err != nil {
 		return errors.NewError(err)
 	}
 	return nil
@@ -983,6 +987,7 @@ func postPanelOrCompensate(svc *Service, client *bot.Client, view *SessionView, 
 	msg, err := client.Rest.CreateMessage(view.Session.ChannelID, discordutil.NewMessageBuilder().
 		SetIsComponentsV2(true).
 		SetComponents(layout...).
+		SetAllowedMentions(&discord.AllowedMentions{}).
 		BuildCreate())
 	if err != nil {
 		_, _, cancelErr := svc.CancelSession(view.Session.ID)
@@ -1035,6 +1040,7 @@ func updatePanelMessage(client *bot.Client, view *SessionView, currencyName stri
 	_, err := client.Rest.UpdateMessage(view.Session.ChannelID, view.Session.MessageID, discordutil.NewMessageBuilder().
 		SetIsComponentsV2(true).
 		SetComponents(layout...).
+		SetAllowedMentions(&discord.AllowedMentions{}).
 		BuildUpdate())
 	return err
 }
@@ -1083,6 +1089,7 @@ func parseOptionalDeadlineMinutes(data discord.ModalSubmitInteractionData, field
 func respondEphemeralError(event any, content string) errors.Error {
 	if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
 		SetContent(truncateRunes(content, discordMaxMessageContentChars)).
+		SetAllowedMentions(&discord.AllowedMentions{}).
 		SetFlags(discord.MessageFlagEphemeral)); err != nil {
 		return errors.NewError(err)
 	}

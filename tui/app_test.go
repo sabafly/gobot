@@ -31,6 +31,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -48,6 +49,7 @@ import (
 	"github.com/sabafly/gobot/database/models"
 	"github.com/sabafly/gobot/internal/admin"
 	"github.com/sabafly/gobot/internal/adminclient"
+	"github.com/sabafly/gobot/tui/panels"
 	"github.com/sabafly/gobot/tui/ui"
 )
 
@@ -430,8 +432,136 @@ func TestApp_UnauthorizedMsg_ClearsTokenAndReturnsToLogin(t *testing.T) {
 	if _, ok, _ := store.Get(baseURL); ok {
 		t.Fatal("expected stale stored token removed on UnauthorizedMsg")
 	}
-	if app.client.Token != "" {
-		t.Fatalf("expected client token cleared, got %q", app.client.Token)
+	if tok := app.client.Token(); tok != "" {
+		t.Fatalf("expected client token cleared, got %q", tok)
+	}
+}
+
+func TestApp_UnauthorizedMsg_DuringActiveLogStream(t *testing.T) {
+	streamStarted := make(chan struct{})
+	streamExited := make(chan struct{})
+	overviewStarted := make(chan struct{})
+	var streamStartOnce, streamExitOnce, overviewStartOnce sync.Once
+	var authStartCalls atomic.Int32
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/logs":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(admin.LogsResponse{
+				Entries: []admin.LogEntry{{Seq: 1, Time: time.Now(), Level: "INFO", Message: "boot"}},
+				NextSeq: 2,
+			})
+		case "/api/v1/logs/level":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(admin.LogLevelResponse{Mode: "auto", EffectiveLevel: "INFO"})
+		case "/api/v1/logs/stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprint(w, ": connected\n\n")
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			streamStartOnce.Do(func() { close(streamStarted) })
+			<-r.Context().Done()
+			streamExitOnce.Do(func() { close(streamExited) })
+		case "/api/v1/overview":
+			overviewStartOnce.Do(func() { close(overviewStarted) })
+			<-r.Context().Done()
+		case "/api/v1/auth/discord/start":
+			authStartCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(admin.AuthStartResponse{
+				LoginID:      "login-after-unauth",
+				PollSecret:   "poll-secret",
+				AuthorizeURL: "https://discord.example/oauth2/authorize",
+				ExpiresAt:    time.Now().Add(time.Minute),
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	sessPath := filepath.Join(t.TempDir(), "tui_session.json")
+	store, err := adminclient.NewFileSessionStore(sessPath)
+	if err != nil {
+		t.Fatalf("NewFileSessionStore failed: %v", err)
+	}
+	_ = store.Save(ts.URL, adminclient.StoredSession{
+		BaseURL:   ts.URL,
+		Token:     "active-token",
+		ExpiresAt: time.Now().Add(time.Hour),
+	})
+
+	logsPanel := panels.NewLogsPanel(ui.DefaultTheme())
+	app := NewApp(AppOptions{
+		BaseURL:       ts.URL,
+		Client:        adminclient.New(ts.URL, "active-token"),
+		Store:         store,
+		NoBrowser:     true,
+		InitialPanels: []ui.Panel{logsPanel},
+	})
+	defer app.Close()
+
+	app.mode = modeDashboard
+	app.principal = admin.PrincipalInfo{
+		UserID:      "1001",
+		Username:    "superop",
+		Role:        admin.RoleSuperAdmin,
+		Permissions: admin.AllPermissions(),
+	}
+
+	initCmd := app.activateInitialPanel()
+	pumpAppCmd(t, app, initCmd, 150*time.Millisecond)
+
+	select {
+	case <-streamStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for LogsPanel SSE stream to connect")
+	}
+
+	overviewErrCh := make(chan error, 1)
+	go func() {
+		_, err := app.client.Overview(context.Background())
+		overviewErrCh <- err
+	}()
+	select {
+	case <-overviewStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for in-flight Overview request to start")
+	}
+
+	// Trigger UnauthorizedMsg while SSE stream and Overview request are active.
+	_, loginCmd := app.Update(ui.UnauthorizedMsg{Err: errors.New("session expired")})
+
+	if app.mode != modeLogin {
+		t.Fatalf("expected modeLogin after UnauthorizedMsg, got %v", app.mode)
+	}
+	if tok := app.client.Token(); tok != "" {
+		t.Fatalf("expected client token cleared, got %q", tok)
+	}
+	select {
+	case <-streamExited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected SSE stream handler to exit after UnauthorizedMsg")
+	}
+	select {
+	case err := <-overviewErrCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected in-flight Overview canceled on UnauthorizedMsg, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for in-flight Overview to cancel")
+	}
+
+	// Verify client remains usable for StartDiscordLogin after App.Close().
+	pumpAppCmd(t, app, loginCmd, 200*time.Millisecond)
+	if authStartCalls.Load() != 1 {
+		t.Fatalf("expected StartDiscordLogin to succeed after UnauthorizedMsg, calls=%d", authStartCalls.Load())
+	}
+	if app.login.state != loginStatePolling {
+		t.Fatalf("expected loginStatePolling after StartDiscordLogin, got %v (err=%q)", app.login.state, app.login.errMsg)
 	}
 }
 
