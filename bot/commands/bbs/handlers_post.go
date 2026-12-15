@@ -981,7 +981,7 @@ func (s *System) handleReaderJumpModal(e *handler.ModalEvent) error {
 		)
 		return nil
 	}
-	comps, err := s.renderReaderComponents(e.Ctx, e.GuildID(), threadID, strconv.FormatUint(uint64(target), 10), loc)
+	comps, err := s.renderReaderComponentsForThread(e.Ctx, e.GuildID(), thread, strconv.FormatUint(uint64(target), 10), loc)
 	if err != nil {
 		s.replyModalError(e, renderFail, describeBBSError(loc, err))
 		return nil
@@ -1007,76 +1007,123 @@ func (s *System) renderReaderComponents(ctx context.Context, guildID *snowflake.
 	if err != nil {
 		return nil, err
 	}
-	posts, err := s.Service.ListPosts(ctx, threadID, 0, int(max(thread.ResCount, 1000)))
-	if err != nil {
-		return nil, err
+	return s.renderReaderComponentsForThread(ctx, guildID, thread, pageSpec, locale)
+}
+
+func (s *System) renderReaderComponentsForThread(ctx context.Context, guildID *snowflake.ID, thread *bbscore.Thread, pageSpec string, locale discord.Locale) ([]discord.LayoutComponent, error) {
+	if thread == nil {
+		return nil, bbscore.ErrNotFound
 	}
 
-	var resolveURL func(resNum uint32) (string, bool)
-	if guildID != nil && len(posts) > 0 {
-		if pm, pErr := s.Service.Store.GetPostMirrorByPostAndGuild(ctx, posts[0].ID, *guildID); pErr == nil {
-			if tm, tErr := s.Service.Store.GetThreadMirror(ctx, pm.ThreadMirrorID); tErr == nil {
-				gid := *guildID
-				tid := tm.DiscordThreadID
-				urlCache := make(map[uint32]string)
-				urlMissed := make(map[uint32]bool)
-				resolveURL = func(resNum uint32) (string, bool) {
-					if u, ok := urlCache[resNum]; ok {
-						return u, true
-					}
-					if urlMissed[resNum] {
-						return "", false
-					}
-					m, mErr := s.Service.Store.GetPostMirrorByResAndGuild(ctx, threadID, resNum, gid)
-					if mErr != nil || m.DiscordMessageID == 0 {
-						urlMissed[resNum] = true
-						return "", false
-					}
-					u := discord.MessageURL(gid, tid, m.DiscordMessageID)
-					urlCache[resNum] = u
-					return u, true
-				}
-			}
-		}
-	}
-
-	var maxEndRes uint32
-	startIndex := 0
 	trimmedSpec := strings.TrimSpace(pageSpec)
+	var (
+		isLatest  bool
+		isFirst   bool
+		targetRes uint32
+		maxEndRes uint32
+	)
 	switch trimmedSpec {
 	case "latest":
-		startIndex = discordsync.ComputeLatestReaderStartIndex(*thread, posts, resolveURL, locale)
+		isLatest = true
 	case "first":
-		startIndex = 0
+		isFirst = true
 	default:
 		startStr, endStr, isRange := strings.Cut(trimmedSpec, "-")
-		var targetRes uint32
 		if isRange {
 			sVal, sErr := strconv.ParseUint(startStr, 10, 32)
 			eVal, eErr := strconv.ParseUint(endStr, 10, 32)
-			if sErr != nil || eErr != nil || sVal == 0 || eVal < sVal || (len(posts) > 0 && uint32(eVal) > thread.ResCount) {
+			if sErr != nil || eErr != nil || sVal == 0 || eVal < sVal || (thread.ResCount > 0 && uint32(eVal) > thread.ResCount) {
 				return nil, bbscore.ErrInvalidReaderJump
 			}
 			targetRes = uint32(sVal)
 			maxEndRes = uint32(eVal)
 		} else {
 			n, pErr := strconv.ParseUint(trimmedSpec, 10, 32)
-			if pErr != nil || n == 0 || (len(posts) > 0 && uint32(n) > thread.ResCount) {
+			if pErr != nil || n == 0 || (thread.ResCount > 0 && uint32(n) > thread.ResCount) {
 				return nil, bbscore.ErrInvalidReaderJump
 			}
 			targetRes = uint32(n)
 		}
-		if len(posts) > 0 && targetRes > 1 {
-			startIndex = len(posts) - 1
-			for i, p := range posts {
-				if p.ResNumber >= targetRes {
-					startIndex = i
-					break
+	}
+
+	if thread.ResCount == 0 {
+		comps, _, _ := discordsync.RenderReaderPageBounded(*thread, nil, 0, 0, nil, locale)
+		return comps, nil
+	}
+
+	const maxPagePosts = discordsync.MaxReaderPostsPerPage
+	var offset, limit int
+	switch {
+	case isFirst:
+		offset = 0
+		limit = maxPagePosts
+	case isLatest:
+		offset = max(0, int(thread.ResCount)-2*maxPagePosts)
+		limit = 2 * maxPagePosts
+	default:
+		offset = max(0, int(targetRes)-(maxPagePosts+1))
+		windowStartRes := offset + 1
+		limit = int(targetRes) - windowStartRes + maxPagePosts
+	}
+
+	posts, err := s.Service.ListPostsForThread(ctx, thread, offset, limit)
+	if err != nil {
+		return nil, err
+	}
+
+	var resolveURL func(resNum uint32) (string, bool)
+	if guildID != nil && len(posts) > 0 {
+		if tm, tErr := s.Service.Store.GetThreadMirrorByThreadAndGuild(ctx, thread.ID, *guildID); tErr == nil && tm != nil {
+			gid := *guildID
+			tid := tm.DiscordThreadID
+			maxRes := thread.Rules.Normalize().MaxRes
+			seenAnchors := make(map[uint32]struct{})
+			anchors := make([]uint32, 0)
+			for _, p := range posts {
+				if p.Abone {
+					continue
+				}
+				for _, a := range bbscore.ExtractAnchors(p.Body, maxRes) {
+					if _, exists := seenAnchors[a]; exists {
+						continue
+					}
+					seenAnchors[a] = struct{}{}
+					anchors = append(anchors, a)
 				}
 			}
-			if startIndex < 0 {
-				startIndex = 0
+			urlMap := make(map[uint32]string, len(anchors))
+			if len(anchors) > 0 {
+				if mirrors, mErr := s.Service.Store.ListPostMirrorsByResNumbersAndGuild(ctx, thread.ID, anchors, gid); mErr == nil {
+					for resNum, pm := range mirrors {
+						if pm.DiscordMessageID != 0 {
+							urlMap[resNum] = discord.MessageURL(gid, tid, pm.DiscordMessageID)
+						}
+					}
+				}
 			}
+			resolveURL = func(resNum uint32) (string, bool) {
+				u, ok := urlMap[resNum]
+				return u, ok
+			}
+		}
+	}
+
+	if isLatest {
+		comps, _, _ := discordsync.RenderLatestReaderPage(*thread, posts, resolveURL, locale)
+		return comps, nil
+	}
+
+	startIndex := 0
+	if !isFirst && len(posts) > 0 && targetRes > 1 {
+		startIndex = len(posts) - 1
+		for i, p := range posts {
+			if p.ResNumber >= targetRes {
+				startIndex = i
+				break
+			}
+		}
+		if startIndex < 0 {
+			startIndex = 0
 		}
 	}
 
