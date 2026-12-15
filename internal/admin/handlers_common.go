@@ -876,6 +876,9 @@ func (s *Server) handleDeleteGuild(w http.ResponseWriter, r *http.Request, auth 
 		writeError(w, http.StatusNotFound, "not_found", "guild not found in database")
 		return
 	}
+	if s.components != nil {
+		s.components.EvictGuildLocaleOverride(gid)
+	}
 	s.audit.RecordAction(ctx, auth.Session.UserID, auth.Principal.DisplayName, auth.Principal.Role,
 		"guild.delete", "guild", gid.String(),
 		fmt.Sprintf("Deleted guild %s from database", gid.String()),
@@ -1018,6 +1021,9 @@ func (s *Server) handlePruneGuilds(w http.ResponseWriter, r *http.Request, auth 
 			map[string]any{"error": err.Error()}, "error", s.clientRemoteAddr(r))
 		writeError(w, http.StatusInternalServerError, "guild_prune_failed", err.Error())
 		return
+	}
+	if s.components != nil {
+		s.components.EvictGuildLocaleOverride(ids...)
 	}
 
 	resp.DeletedCount = int(deletedTotal)
