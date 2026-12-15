@@ -107,7 +107,9 @@ var (
 	tickerCacheMu sync.Mutex
 )
 
-func fetchTickerData() (*TickerResponse, error) {
+var fetchTickerData = fetchTickerDataDefault
+
+func fetchTickerDataDefault() (*TickerResponse, error) {
 	tickerCacheMu.Lock()
 	// Rate limit: Reuse cached response if last fetch was less than 300 milliseconds ago.
 	if tickerCache != nil && time.Since(lastFetchTime) < 300*time.Millisecond {
@@ -2189,6 +2191,18 @@ func FXTPSLModalHandler(c *components.Components, event *events.ModalSubmitInter
 
 	pos, err := getFXPositionByID(c, *session.ActivePositionID)
 	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			builder := discordutil.NewMessageBuilder().
+				SetIsComponentsV2(true).
+				SetComponents(
+					discord.NewContainer(
+						discord.NewTextDisplay(i18n.TranslateText(event.Locale(), "components.play.fx.err_pos_not_found")),
+					).WithAccentColor(0xE74C3C),
+				).
+				AddFlags(discord.MessageFlagEphemeral)
+			_ = discordutil.RespondMessage(event, builder)
+			return nil
+		}
 		return errors.NewError(err)
 	}
 
@@ -2300,11 +2314,26 @@ func FXTPSLModalHandler(c *components.Components, event *events.ModalSubmitInter
 		}
 	}
 
-	pos.TakeProfitPrice = tp
-	pos.StopLossPrice = sl
-
-	if err := c.GormDB().Save(pos).Error; err != nil {
-		return errors.NewError(err)
+	res := c.GormDB().Model(&models.FXPosition{}).
+		Where("id = ? AND user_id = ? AND guild_id = ?", pos.ID, event.User().ID, *event.GuildID()).
+		Updates(map[string]any{
+			"take_profit_price": tp,
+			"stop_loss_price":   sl,
+		})
+	if res.Error != nil {
+		return errors.NewError(res.Error)
+	}
+	if res.RowsAffected == 0 {
+		builder := discordutil.NewMessageBuilder().
+			SetIsComponentsV2(true).
+			SetComponents(
+				discord.NewContainer(
+					discord.NewTextDisplay(i18n.TranslateText(event.Locale(), "components.play.fx.err_pos_not_found")),
+				).WithAccentColor(0xE74C3C),
+			).
+			AddFlags(discord.MessageFlagEphemeral)
+		_ = discordutil.RespondMessage(event, builder)
+		return nil
 	}
 
 	points, _, err := currency.GetPoint(c, event.User().ID, *event.GuildID())
@@ -2772,6 +2801,19 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 				initMargin := posCopy.GetInitialMargin()
 				ratio := (float64(posCopy.Margin) + pnl) / float64(initMargin) * 100.0
 				if ratio < opt.MarginCallRatio && !posCopy.MarginCallNotified {
+					res := c.GormDB().Model(&models.FXPosition{}).
+						Where("id = ? AND margin = ? AND margin_call_notified = ?", posCopy.ID, posCopy.Margin, false).
+						Updates(map[string]any{
+							"margin_call_notified": true,
+						})
+					if res.Error != nil {
+						slog.Error("failed to save margin call notified state", "pos_id", posCopy.ID, "error", res.Error)
+						continue
+					}
+					if res.RowsAffected == 0 {
+						continue
+					}
+					posCopy.MarginCallNotified = true
 					if client != nil && client.Rest != nil {
 						var dbUser models.User
 						if err := c.GormDB().First(&dbUser, "id = ?", posCopy.UserID).Error; err != nil {
@@ -2801,10 +2843,6 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 								).WithAccentColor(0xF1C40F),
 							)
 						_, _ = dbUser.SendDM(client, builder.BuildCreate())
-					}
-					posCopy.MarginCallNotified = true
-					if err := c.GormDB().Save(&posCopy).Error; err != nil {
-						slog.Error("failed to save margin call notified state", "pos_id", posCopy.ID, "error", err)
 					}
 				}
 			}
