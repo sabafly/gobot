@@ -1687,3 +1687,160 @@ func TestDropLegacyOPColumns_MigratesExistingTables(t *testing.T) {
 		t.Fatalf("CreatePost after DropLegacyOPColumns failed: post=%+v err=%v", replyPost, err)
 	}
 }
+
+func TestAdvanceThreadMirrorSyncContiguous(t *testing.T) {
+	ctx := context.Background()
+	store, svc := openTestService(t)
+
+	guildID := snowflake.ID(31001)
+	userID := snowflake.ID(32001)
+	if _, err := svc.SetupGuild(ctx, bbs.GuildSetupInput{GuildID: guildID, Enabled: true, ActorUserID: userID}); err != nil {
+		t.Fatalf("SetupGuild failed: %v", err)
+	}
+	if _, err := svc.AcceptPolicy(ctx, userID); err != nil {
+		t.Fatalf("AcceptPolicy failed: %v", err)
+	}
+	cat, err := svc.CreateCategory(ctx, bbs.CreateCategoryInput{Scope: bbs.ScopeGlobal, Name: "ContigCat"})
+	if err != nil {
+		t.Fatalf("CreateCategory failed: %v", err)
+	}
+	board, err := svc.CreateBoard(ctx, bbs.CreateBoardInput{
+		CategoryID: cat.ID,
+		Scope:      bbs.ScopeGlobal,
+		Name:       "ContigBoard",
+		Rules:      bbs.BoardRules{MaxRes: 1000}.Normalize(),
+	})
+	if err != nil {
+		t.Fatalf("CreateBoard failed: %v", err)
+	}
+	mount := &bbs.BoardMount{
+		ID:        uuid.New(),
+		BoardID:   board.ID,
+		GuildID:   guildID,
+		ChannelID: snowflake.ID(33001),
+		Locale:    "ja",
+		IsForum:   true,
+		Active:    true,
+	}
+	if err := store.CreateBoardMount(ctx, mount); err != nil {
+		t.Fatalf("CreateBoardMount failed: %v", err)
+	}
+	_, th, op, err := svc.CreateThread(ctx, bbs.CreateThreadInput{
+		BoardID: board.ID,
+		GuildID: guildID,
+		UserID:  userID,
+		Title:   "Contiguous Watermark Thread",
+		RawBody: "OP",
+	})
+	if err != nil {
+		t.Fatalf("CreateThread failed: %v", err)
+	}
+
+	tm := &bbs.ThreadMirror{
+		ID:              uuid.New(),
+		ThreadID:        th.ID,
+		BoardMountID:    mount.ID,
+		GuildID:         guildID,
+		DiscordThreadID: snowflake.ID(34001),
+		SyncedUpToRes:   1,
+	}
+	opPM := &bbs.PostMirror{
+		ID:               uuid.New(),
+		PostID:           op.ID,
+		ThreadID:         th.ID,
+		ResNumber:        1,
+		ThreadMirrorID:   tm.ID,
+		GuildID:          guildID,
+		DiscordMessageID: snowflake.ID(35001),
+	}
+	if err := store.CreateThreadAndPostMirror(ctx, tm, opPM); err != nil {
+		t.Fatalf("CreateThreadAndPostMirror failed: %v", err)
+	}
+
+	addMirror := func(res uint32, msgID snowflake.ID) {
+		t.Helper()
+		if err := store.CreatePostMirror(ctx, &bbs.PostMirror{
+			ID:               uuid.New(),
+			PostID:           uuid.New(),
+			ThreadID:         th.ID,
+			ResNumber:        res,
+			ThreadMirrorID:   tm.ID,
+			GuildID:          guildID,
+			DiscordMessageID: msgID,
+		}); err != nil {
+			t.Fatalf("CreatePostMirror(%d) failed: %v", res, err)
+		}
+	}
+
+	// 1. Advancing without a recorded BBSPostMirror row for res 2 must not move watermark.
+	wm, err := store.AdvanceThreadMirrorSyncContiguous(ctx, tm.ID, 2)
+	if err != nil {
+		t.Fatalf("AdvanceThreadMirrorSyncContiguous(2 without row) failed: %v", err)
+	}
+	if wm != 1 {
+		t.Fatalf("expected watermark 1 without post mirror row, got %d", wm)
+	}
+
+	// 2. Out-of-order res 3 and 4 recorded while res 2 is missing -> watermark stays at 1.
+	addMirror(3, snowflake.ID(35003))
+	addMirror(4, snowflake.ID(35004))
+	addMirror(6, snowflake.ID(35006))
+
+	wm, err = store.AdvanceThreadMirrorSyncContiguous(ctx, tm.ID, 3)
+	if err != nil {
+		t.Fatalf("AdvanceThreadMirrorSyncContiguous(3) failed: %v", err)
+	}
+	if wm != 1 {
+		t.Fatalf("expected watermark 1 with gap at res 2, got %d", wm)
+	}
+	reloaded, err := store.GetThreadMirror(ctx, tm.ID)
+	if err != nil || reloaded.SyncedUpToRes != 1 {
+		t.Fatalf("expected persisted watermark 1, got %+v err=%v", reloaded, err)
+	}
+
+	// 3. Filling res 2 advances contiguously across 2, 3, and 4, stopping before the gap at 5.
+	addMirror(2, snowflake.ID(35002))
+	wm, err = store.AdvanceThreadMirrorSyncContiguous(ctx, tm.ID, 2)
+	if err != nil {
+		t.Fatalf("AdvanceThreadMirrorSyncContiguous(2) failed: %v", err)
+	}
+	if wm != 4 {
+		t.Fatalf("expected contiguous watermark 4 (stopping before missing 5), got %d", wm)
+	}
+	reloaded, err = store.GetThreadMirror(ctx, tm.ID)
+	if err != nil || reloaded.SyncedUpToRes != 4 {
+		t.Fatalf("expected persisted watermark 4, got %+v err=%v", reloaded, err)
+	}
+
+	// 4. Calling with an already-covered resNumber is a no-op.
+	wm, err = store.AdvanceThreadMirrorSyncContiguous(ctx, tm.ID, 3)
+	if err != nil {
+		t.Fatalf("AdvanceThreadMirrorSyncContiguous(3) failed: %v", err)
+	}
+	if wm != 4 {
+		t.Fatalf("expected watermark to remain 4, got %d", wm)
+	}
+
+	// 5. Filling res 5 advances contiguously across 5 and 6.
+	addMirror(5, snowflake.ID(35005))
+	wm, err = store.AdvanceThreadMirrorSyncContiguous(ctx, tm.ID, 5)
+	if err != nil {
+		t.Fatalf("AdvanceThreadMirrorSyncContiguous(5) failed: %v", err)
+	}
+	if wm != 6 {
+		t.Fatalf("expected contiguous watermark 6, got %d", wm)
+	}
+
+	// 6. Backward compatibility after lazy-mirror catchup banner jump (AdvanceThreadMirrorSync -> 10).
+	if err := store.AdvanceThreadMirrorSync(ctx, tm.ID, 10); err != nil {
+		t.Fatalf("AdvanceThreadMirrorSync(10) failed: %v", err)
+	}
+	addMirror(11, snowflake.ID(35011))
+	wm, err = store.AdvanceThreadMirrorSyncContiguous(ctx, tm.ID, 11)
+	if err != nil {
+		t.Fatalf("AdvanceThreadMirrorSyncContiguous(11) failed: %v", err)
+	}
+	if wm != 11 {
+		t.Fatalf("expected contiguous watermark 11 after lazy catchup, got %d", wm)
+	}
+}
