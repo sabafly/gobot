@@ -466,6 +466,209 @@ func TaxStatusHandler(c *components.Components, event *events.ApplicationCommand
 	return nil
 }
 
+type taxCollectionResult struct {
+	Collected int
+	Exempted  int
+}
+
+type taxCollectionOutcome int
+
+const (
+	taxOutcomeSkipped taxCollectionOutcome = iota
+	taxOutcomeCollected
+	taxOutcomeExempted
+)
+
+func lockForUpdate(tx *gorm.DB) *gorm.DB {
+	if tx.Name() != "sqlite" {
+		return tx.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	return tx
+}
+
+func determineGuildTax(c *components.Components, guildID snowflake.ID, now time.Time, force bool, overwrite bool) (int, error) {
+	var calcCount int
+	err := c.GormDB().Transaction(func(tx *gorm.DB) error {
+		var cfg models.CurrencyTaxConfig
+		if err := lockForUpdate(tx).Where("guild_id = ?", guildID).First(&cfg).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return nil
+			}
+			return err
+		}
+		if !cfg.Enabled {
+			return nil
+		}
+		if !force && cfg.NextTaxTime.After(now) {
+			return nil
+		}
+
+		var points []models.Currency
+		if err := tx.Where("guild_id = ? AND points > 0", guildID).Find(&points).Error; err != nil {
+			return err
+		}
+
+		var existingUsers map[snowflake.ID]struct{}
+		if overwrite {
+			if err := tx.Where("guild_id = ? AND collected = ? AND exempted = ?", guildID, false, false).
+				Delete(&models.CurrencyPendingTax{}).Error; err != nil {
+				return err
+			}
+		} else {
+			var existingPending []models.CurrencyPendingTax
+			if err := tx.Select("user_id").
+				Where("guild_id = ? AND collected = ? AND exempted = ?", guildID, false, false).
+				Find(&existingPending).Error; err != nil {
+				return err
+			}
+			existingUsers = make(map[snowflake.ID]struct{}, len(existingPending))
+			for _, ep := range existingPending {
+				existingUsers[ep.UserID] = struct{}{}
+			}
+		}
+
+		created := 0
+		for _, p := range points {
+			if !overwrite {
+				if _, exists := existingUsers[p.UserID]; exists {
+					continue // Already has a pending tax, skip to avoid double tax
+				}
+			}
+
+			taxAmount := calculateUserTaxAmount(p.Points, &cfg)
+			exempted := taxAmount == 0
+
+			pending := models.CurrencyPendingTax{
+				ID:            uuid.New(),
+				GuildID:       guildID,
+				UserID:        p.UserID,
+				BasePoints:    p.Points,
+				TaxAmount:     taxAmount,
+				CalculateTime: now,
+				CollectTime:   now.Add(7 * 24 * time.Hour), // 1 week later
+				Collected:     false,
+				Exempted:      exempted,
+			}
+			if err := tx.Create(&pending).Error; err != nil {
+				return err
+			}
+			created++
+		}
+
+		var nextTaxTime time.Time
+		if force {
+			nextTaxTime = now.Add(time.Duration(cfg.IntervalDays) * 24 * time.Hour)
+		} else {
+			nextTaxTime = cfg.NextTaxTime.Add(time.Duration(cfg.IntervalDays) * 24 * time.Hour)
+			if nextTaxTime.Before(now) {
+				nextTaxTime = now.Add(time.Duration(cfg.IntervalDays) * 24 * time.Hour)
+			}
+		}
+
+		if err := tx.Model(&models.CurrencyTaxConfig{}).
+			Where("guild_id = ?", guildID).
+			Update("next_tax_time", nextTaxTime).Error; err != nil {
+			return err
+		}
+
+		calcCount = created
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return calcCount, nil
+}
+
+func collectPendingTax(c *components.Components, tax models.CurrencyPendingTax) (taxCollectionOutcome, error) {
+	outcome := taxOutcomeSkipped
+	err := c.GormDB().Transaction(func(tx *gorm.DB) error {
+		var p models.Currency
+		err := lockForUpdate(tx).Where("user_id = ? AND guild_id = ?", tax.UserID, tax.GuildID).First(&p).Error
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				res := tx.Model(&models.CurrencyPendingTax{}).
+					Where("id = ? AND collected = ? AND exempted = ?", tax.ID, false, false).
+					Update("exempted", true)
+				if res.Error != nil {
+					return res.Error
+				}
+				if res.RowsAffected == 1 {
+					outcome = taxOutcomeExempted
+				}
+				return nil
+			}
+			return err
+		}
+
+		if p.Points < tax.BasePoints {
+			res := tx.Model(&models.CurrencyPendingTax{}).
+				Where("id = ? AND collected = ? AND exempted = ?", tax.ID, false, false).
+				Update("exempted", true)
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected == 1 {
+				outcome = taxOutcomeExempted
+			}
+			return nil
+		}
+
+		claimRes := tx.Model(&models.CurrencyPendingTax{}).
+			Where("id = ? AND collected = ? AND exempted = ?", tax.ID, false, false).
+			Update("collected", true)
+		if claimRes.Error != nil {
+			return claimRes.Error
+		}
+		if claimRes.RowsAffected != 1 {
+			return nil
+		}
+
+		if tax.TaxAmount > 0 {
+			deductRes := tx.Model(&models.Currency{}).
+				Where("user_id = ? AND guild_id = ?", tax.UserID, tax.GuildID).
+				Update("points", gorm.Expr("CASE WHEN points > ? THEN points - ? ELSE 0 END", tax.TaxAmount, tax.TaxAmount))
+			if deductRes.Error != nil {
+				return deductRes.Error
+			}
+		}
+
+		outcome = taxOutcomeCollected
+		return nil
+	})
+	if err != nil {
+		return taxOutcomeSkipped, err
+	}
+	return outcome, nil
+}
+
+func collectPendingTaxes(c *components.Components, guildID *snowflake.ID, now time.Time) (taxCollectionResult, error) {
+	var pending []models.CurrencyPendingTax
+	query := c.GormDB().Where("collected = ? AND exempted = ? AND collect_time <= ?", false, false, now)
+	if guildID != nil {
+		query = query.Where("guild_id = ?", *guildID)
+	}
+	if err := query.Find(&pending).Error; err != nil {
+		return taxCollectionResult{}, err
+	}
+
+	var result taxCollectionResult
+	for _, tax := range pending {
+		outcome, err := collectPendingTax(c, tax)
+		if err != nil {
+			slog.Error("failed to execute tax collection transaction", "tax_id", tax.ID, "error", err)
+			return result, err
+		}
+		switch outcome {
+		case taxOutcomeCollected:
+			result.Collected++
+		case taxOutcomeExempted:
+			result.Exempted++
+		}
+	}
+	return result, nil
+}
+
 func TaxForceHandler(c *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
 	guildID := *event.GuildID()
 	now := time.Now()
@@ -475,103 +678,15 @@ func TaxForceHandler(c *components.Components, event *events.ApplicationCommandI
 		overwrite = opt
 	}
 
-	var cfg models.CurrencyTaxConfig
-	var calcCount int
-	err := c.GormDB().Where("guild_id = ?", guildID).First(&cfg).Error
-	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+	calcCount, err := determineGuildTax(c, guildID, now, true, overwrite)
+	if err != nil {
+		slog.Error("failed force tax determination transaction", "guild_id", guildID, "error", err)
 		return errors.NewError(err)
 	}
-	if err == nil && cfg.Enabled {
-		var points []models.Currency
-		errPoints := c.GormDB().Where("guild_id = ? AND points > 0", guildID).Find(&points).Error
-		if errPoints != nil {
-			return errors.NewError(errPoints)
-		}
-		errTx := c.GormDB().Transaction(func(tx *gorm.DB) error {
-			for _, p := range points {
-				// Check if there is already a pending tax for this user in this guild
-				var count int64
-				errCount := tx.Model(&models.CurrencyPendingTax{}).
-					Where("guild_id = ? AND user_id = ? AND collected = ? AND exempted = ?", guildID, p.UserID, false, false).
-					Count(&count).Error
-				if errCount != nil {
-					return errCount
-				}
-				if count > 0 {
-					if overwrite {
-						if errDel := tx.Where("guild_id = ? AND user_id = ? AND collected = ? AND exempted = ?", guildID, p.UserID, false, false).Delete(&models.CurrencyPendingTax{}).Error; errDel != nil {
-							return errDel
-						}
-					} else {
-						continue // Already has a pending tax, skip to avoid double tax
-					}
-				}
 
-				taxAmount := calculateUserTaxAmount(p.Points, &cfg)
-				exempted := (taxAmount == 0)
-
-				pending := models.CurrencyPendingTax{
-					ID:            uuid.New(),
-					GuildID:       guildID,
-					UserID:        p.UserID,
-					BasePoints:    p.Points,
-					TaxAmount:     taxAmount,
-					CalculateTime: now,
-					CollectTime:   now.Add(7 * 24 * time.Hour), // 1 week later
-					Collected:     false,
-					Exempted:      exempted,
-				}
-				if errCreate := tx.Create(&pending).Error; errCreate != nil {
-					return errCreate
-				}
-				calcCount++
-			}
-			cfg.NextTaxTime = now.Add(time.Duration(cfg.IntervalDays) * 24 * time.Hour)
-			return tx.Save(&cfg).Error
-		})
-		if errTx != nil {
-			slog.Error("failed force tax determination transaction", "guild_id", guildID, "error", errTx)
-			return errors.NewError(errTx)
-		}
-	}
-
-	var pending []models.CurrencyPendingTax
-	var collectedCount, exemptedCount int
-	errFind := c.GormDB().Where("guild_id = ? AND collected = ? AND exempted = ? AND collect_time <= ?", guildID, false, false, now).Find(&pending).Error
-	if errFind != nil {
-		return errors.NewError(errFind)
-	}
-	for _, tax := range pending {
-		errTx := c.GormDB().Transaction(func(tx *gorm.DB) error {
-			var p models.Currency
-			if err := tx.Where("user_id = ? AND guild_id = ?", tax.UserID, tax.GuildID).First(&p).Error; err != nil {
-				if errors.Is(err, gorm.ErrRecordNotFound) {
-					tax.Exempted = true
-					return tx.Save(&tax).Error
-				}
-				return err
-			}
-
-			if p.Points < tax.BasePoints {
-				tax.Exempted = true
-				exemptedCount++
-			} else {
-				p.Points -= tax.TaxAmount
-				if p.Points < 0 {
-					p.Points = 0
-				}
-				if err := tx.Save(&p).Error; err != nil {
-					return err
-				}
-				tax.Collected = true
-				collectedCount++
-			}
-			return tx.Save(&tax).Error
-		})
-		if errTx != nil {
-			slog.Error("failed force tax collection transaction", "tax_id", tax.ID, "error", errTx)
-			return errors.NewError(errTx)
-		}
+	collectionRes, err := collectPendingTaxes(c, &guildID, now)
+	if err != nil {
+		return errors.NewError(err)
 	}
 
 	var sb strings.Builder
@@ -580,8 +695,8 @@ func TaxForceHandler(c *components.Components, event *events.ApplicationCommandI
 	}))
 	sb.WriteString("\n")
 	sb.WriteString(i18n.TranslateText(event.Locale(), "components.currency.admin.tax_force_collection", map[string]any{
-		"collected": collectedCount,
-		"exempted":  exemptedCount,
+		"collected": collectionRes.Collected,
+		"exempted":  collectionRes.Exempted,
 	}))
 
 	if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().
@@ -1121,91 +1236,15 @@ func ProcessBackgroundTasks(c *components.Components, client *bot.Client) error 
 		return err
 	}
 	for _, cfg := range activeConfigs {
-		var points []models.Currency
-		errPoints := c.GormDB().Where("guild_id = ? AND points > 0", cfg.GuildID).Find(&points).Error
-		if errPoints != nil {
-			slog.Error("failed to find points for tax", "guild_id", cfg.GuildID, "error", errPoints)
-			return errPoints
-		}
-		errTx := c.GormDB().Transaction(func(tx *gorm.DB) error {
-			for _, p := range points {
-				// Check if there is already a pending tax for this user in this guild
-				var count int64
-				errCount := tx.Model(&models.CurrencyPendingTax{}).
-					Where("guild_id = ? AND user_id = ? AND collected = ? AND exempted = ?", cfg.GuildID, p.UserID, false, false).
-					Count(&count).Error
-				if errCount != nil {
-					return errCount
-				}
-				if count > 0 {
-					continue // Already has a pending tax, skip to avoid double tax
-				}
-
-				taxAmount := calculateUserTaxAmount(p.Points, &cfg)
-				exempted := (taxAmount == 0)
-
-				pending := models.CurrencyPendingTax{
-					ID:            uuid.New(),
-					GuildID:       cfg.GuildID,
-					UserID:        p.UserID,
-					BasePoints:    p.Points,
-					TaxAmount:     taxAmount,
-					CalculateTime: now,
-					CollectTime:   now.Add(7 * 24 * time.Hour), // 1 week later
-					Collected:     false,
-					Exempted:      exempted,
-				}
-				if errPending := tx.Create(&pending).Error; errPending != nil {
-					return errPending
-				}
-			}
-			next := cfg.NextTaxTime.Add(time.Duration(cfg.IntervalDays) * 24 * time.Hour)
-			if next.Before(now) {
-				next = now.Add(time.Duration(cfg.IntervalDays) * 24 * time.Hour)
-			}
-			cfg.NextTaxTime = next
-			return tx.Save(&cfg).Error
-		})
-		if errTx != nil {
+		if _, errTx := determineGuildTax(c, cfg.GuildID, now, false, false); errTx != nil {
 			slog.Error("failed to process tax determination transaction", "guild_id", cfg.GuildID, "error", errTx)
 			return errTx
 		}
 	}
 
 	// 2. Tax executions (Collection Phase)
-	var pendingTaxes []models.CurrencyPendingTax
-	if err := c.GormDB().Where("collected = ? AND exempted = ? AND collect_time <= ?", false, false, now).Find(&pendingTaxes).Error; err != nil {
+	if _, err := collectPendingTaxes(c, nil, now); err != nil {
 		return err
-	}
-	for _, tax := range pendingTaxes {
-		errTx := c.GormDB().Transaction(func(tx *gorm.DB) error {
-			var p models.Currency
-			if err := tx.Where("user_id = ? AND guild_id = ?", tax.UserID, tax.GuildID).First(&p).Error; err != nil {
-				if errors.Is(err, gorm.ErrRecordNotFound) {
-					tax.Exempted = true
-					return tx.Save(&tax).Error
-				}
-				return err
-			}
-
-			if p.Points < tax.BasePoints {
-				tax.Exempted = true
-			} else {
-				p.Points -= tax.TaxAmount
-				if p.Points < 0 {
-					p.Points = 0
-				}
-				if err := tx.Save(&p).Error; err != nil {
-					return err
-				}
-				tax.Collected = true
-			}
-			return tx.Save(&tax).Error
-		})
-		if errTx != nil {
-			slog.Error("failed to execute tax collection transaction", "tax_id", tax.ID, "error", errTx)
-			return errTx
-		}
 	}
 
 	// 3. Active seasons ending
