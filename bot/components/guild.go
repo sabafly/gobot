@@ -28,6 +28,7 @@ import (
 	"github.com/sabafly/gobot/database"
 	"github.com/sabafly/gobot/database/models"
 	"github.com/sabafly/gobot/internal/i18n"
+	"github.com/sabafly/gobot/internal/permissions"
 
 	"github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/discord"
@@ -176,9 +177,10 @@ func (c *Components) GuildCreate(ctx context.Context, ownerID snowflake.ID, g *d
 
 	slog.Debug("新規ギルド作成", "gid", g.ID)
 	guild = models.Guild{
-		ID:      g.ID,
-		Name:    g.Name,
-		OwnerID: &ownerID,
+		ID:          g.ID,
+		Name:        g.Name,
+		OwnerID:     &ownerID,
+		Permissions: make(map[snowflake.ID]permissions.Permission),
 	}
 	if err := c.GormDB().Create(&guild).Error; err != nil {
 		return nil, err
@@ -207,10 +209,14 @@ func (c *Components) GuildRequest(client *bot.Client, gid snowflake.ID) (*discor
 
 func (c *Components) InitializeGuild(ctx context.Context, guild discord.Guild) error {
 	g := models.Guild{
+		ID:          guild.ID,
+		OwnerID:     &guild.OwnerID,
+		Permissions: make(map[snowflake.ID]permissions.Permission),
+	}
+	if err := c.GormDB().Where(models.Guild{
 		ID:      guild.ID,
 		OwnerID: &guild.OwnerID,
-	}
-	if err := c.GormDB().Where(g).FirstOrCreate(&g).Error; err != nil {
+	}).FirstOrCreate(&g).Error; err != nil {
 		return err
 	}
 	return nil

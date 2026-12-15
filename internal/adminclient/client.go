@@ -31,6 +31,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sabafly/gobot/internal/admin"
@@ -65,18 +66,22 @@ func IsForbidden(err error) bool {
 // Client communicates with gobot's HTTP/SSE admin server.
 type Client struct {
 	BaseURL          string
-	Token            string
 	HTTPClient       *http.Client
 	StreamHTTPClient *http.Client
 	UserAgent        string
+
+	mu        sync.RWMutex
+	token     string
+	reqCtx    context.Context
+	reqCancel context.CancelFunc
 }
 
 // New constructs a Client targeting baseURL with an optional bearer session token.
 func New(baseURL, token string) *Client {
 	normalized := NormalizeBaseURL(baseURL)
+	reqCtx, reqCancel := context.WithCancel(context.Background())
 	return &Client{
 		BaseURL: normalized,
-		Token:   strings.TrimSpace(token),
 		HTTPClient: &http.Client{
 			Timeout: 15 * time.Second,
 		},
@@ -84,6 +89,74 @@ func New(baseURL, token string) *Client {
 			Timeout: 0, // Controlled via request context for long-lived SSE streams.
 		},
 		UserAgent: "gobot-adminclient/1.0",
+		token:     strings.TrimSpace(token),
+		reqCtx:    reqCtx,
+		reqCancel: reqCancel,
+	}
+}
+
+// Token returns the current bearer session token.
+func (c *Client) Token() string {
+	if c == nil {
+		return ""
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.token
+}
+
+// SetToken replaces the bearer session token, trimming surrounding whitespace.
+func (c *Client) SetToken(token string) {
+	if c == nil {
+		return
+	}
+	trimmed := strings.TrimSpace(token)
+	c.mu.Lock()
+	c.token = trimmed
+	c.mu.Unlock()
+}
+
+// CancelInFlight cancels all active HTTP and SSE requests started through c
+// and rotates the internal request context so subsequent requests can proceed.
+func (c *Client) CancelInFlight() {
+	if c == nil {
+		return
+	}
+	newCtx, newCancel := context.WithCancel(context.Background())
+	c.mu.Lock()
+	prevCancel := c.reqCancel
+	c.reqCtx = newCtx
+	c.reqCancel = newCancel
+	c.mu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
+}
+
+func (c *Client) activeRequestContext() context.Context {
+	c.mu.RLock()
+	ctx := c.reqCtx
+	c.mu.RUnlock()
+	if ctx != nil {
+		return ctx
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.reqCtx == nil {
+		c.reqCtx, c.reqCancel = context.WithCancel(context.Background())
+	}
+	return c.reqCtx
+}
+
+func (c *Client) withRequestContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reqCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(c.activeRequestContext(), cancel)
+	return reqCtx, func() {
+		stop()
+		cancel()
 	}
 }
 
@@ -96,9 +169,8 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody, dst a
 	if c == nil || c.BaseURL == "" {
 		return errors.New("adminclient: base URL is empty")
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	reqCtx, cancel := c.withRequestContext(ctx)
+	defer cancel()
 
 	var bodyReader io.Reader
 	if reqBody != nil {
@@ -109,7 +181,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody, dst a
 		bodyReader = bytes.NewReader(raw)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, bodyReader)
+	req, err := http.NewRequestWithContext(reqCtx, method, c.BaseURL+path, bodyReader)
 	if err != nil {
 		return err
 	}
@@ -120,8 +192,8 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody, dst a
 	if c.UserAgent != "" {
 		req.Header.Set("User-Agent", c.UserAgent)
 	}
-	if c.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.Token)
+	if token := c.Token(); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 
 	hc := c.HTTPClient
@@ -257,9 +329,8 @@ func (c *Client) StreamLogs(ctx context.Context, filter admin.LogFilter, onEntry
 	if c == nil || c.BaseURL == "" {
 		return errors.New("adminclient: base URL is empty")
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	reqCtx, cancel := c.withRequestContext(ctx)
+	defer cancel()
 
 	q := url.Values{}
 	if filter.MinLevel != "" {
@@ -276,7 +347,7 @@ func (c *Client) StreamLogs(ctx context.Context, filter admin.LogFilter, onEntry
 		path += "?" + encoded
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+path, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, c.BaseURL+path, nil)
 	if err != nil {
 		return err
 	}
@@ -284,8 +355,8 @@ func (c *Client) StreamLogs(ctx context.Context, filter admin.LogFilter, onEntry
 	if c.UserAgent != "" {
 		req.Header.Set("User-Agent", c.UserAgent)
 	}
-	if c.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.Token)
+	if token := c.Token(); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 
 	hc := c.StreamHTTPClient

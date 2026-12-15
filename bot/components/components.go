@@ -64,6 +64,8 @@ type Components struct {
 	guildLocaleCacheMu sync.RWMutex
 	guildLocaleCache   map[snowflake.ID]discord.Locale
 
+	schedulerWG sync.WaitGroup
+
 	Version string
 }
 
@@ -89,6 +91,19 @@ func (c *Components) NotifyGuildLocaleChanged(ctx context.Context, client *bot.C
 }
 
 func (c *Components) Ctx() context.Context { return c.ctx }
+
+func (c *Components) startScheduler(client *bot.Client, s Scheduler) {
+	c.schedulerWG.Go(func() {
+		execSchedule(c, client, s)
+	})
+}
+
+func (c *Components) WaitSchedulers() {
+	if c == nil {
+		return
+	}
+	c.schedulerWG.Wait()
+}
 
 func (c *Components) Router() *handler.Mux { return c.router }
 

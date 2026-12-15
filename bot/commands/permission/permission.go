@@ -24,14 +24,18 @@ import (
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/snowflake/v2"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/sabafly/gobot/bot/components"
 	"github.com/sabafly/gobot/bot/components/generic"
+	"github.com/sabafly/gobot/database/models"
 	"github.com/sabafly/gobot/internal/builtin"
 	"github.com/sabafly/gobot/internal/discordutil"
 	"github.com/sabafly/gobot/internal/embeds"
 	"github.com/sabafly/gobot/internal/errors"
 	"github.com/sabafly/gobot/internal/i18n"
+	"github.com/sabafly/gobot/internal/permissions"
 )
 
 // Definition returns the static command specification without requiring runtime dependencies.
@@ -156,25 +160,17 @@ func buildCommand() *generic.Command {
 						if target.User.Bot || target.User.System {
 							return errors.NewError(errors.ErrorMessage("errors.invalid.bot.target", event))
 						}
-						t, err := c.MemberCreate(c.Ctx(), target.User, *event.GuildID())
-						if err != nil {
+						if err := updateMemberPermission(c, target.User, *event.GuildID(), func(p *permissions.Permission) {
+							p.Set(perm, value)
+						}); err != nil {
 							return errors.NewError(err)
 						}
-						t.Permission.Set(perm, value)
-						if err := c.GormDB().Save(t).Error; err != nil {
-							return errors.NewError(err)
-						}
-						mention = discord.UserMention(t.UserID)
+						mention = discord.UserMention(target.User.ID)
 					} else {
 						role := event.SlashCommandInteractionData().Role("target")
-						g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
-						if err != nil {
-							return errors.NewError(err)
-						}
-						p := g.Permissions[role.ID]
-						p.Set(perm, value)
-						g.Permissions[role.ID] = p
-						if err := c.GormDB().Save(g).Error; err != nil {
+						if err := updateRolePermission(c, *event.GuildID(), role.ID, func(p *permissions.Permission) {
+							p.Set(perm, value)
+						}); err != nil {
 							return errors.NewError(err)
 						}
 						mention = discord.RoleMention(role.ID)
@@ -208,25 +204,17 @@ func buildCommand() *generic.Command {
 						if target.User.Bot || target.User.System {
 							return errors.NewError(errors.ErrorMessage("errors.invalid.bot.target", event))
 						}
-						t, err := c.MemberCreate(c.Ctx(), target.User, *event.GuildID())
-						if err != nil {
+						if err := updateMemberPermission(c, target.User, *event.GuildID(), func(p *permissions.Permission) {
+							p.UnSet(perm)
+						}); err != nil {
 							return errors.NewError(err)
 						}
-						t.Permission.UnSet(perm)
-						if err := c.GormDB().Save(t).Error; err != nil {
-							return errors.NewError(err)
-						}
-						mention = discord.UserMention(t.UserID)
+						mention = discord.UserMention(target.User.ID)
 					} else {
 						role := event.SlashCommandInteractionData().Role("target")
-						g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
-						if err != nil {
-							return errors.NewError(err)
-						}
-						p := g.Permissions[role.ID]
-						p.UnSet(perm)
-						g.Permissions[role.ID] = p
-						if err := c.GormDB().Save(g).Error; err != nil {
+						if err := updateRolePermission(c, *event.GuildID(), role.ID, func(p *permissions.Permission) {
+							p.UnSet(perm)
+						}); err != nil {
 							return errors.NewError(err)
 						}
 						mention = discord.RoleMention(role.ID)
@@ -337,4 +325,48 @@ func buildCommand() *generic.Command {
 			},
 		},
 	}
+}
+
+func lockForUpdate(tx *gorm.DB) *gorm.DB {
+	if tx.Name() != "sqlite" {
+		return tx.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	return tx
+}
+
+func updateMemberPermission(c *components.Components, user discord.User, guildID snowflake.ID, mutate func(*permissions.Permission)) error {
+	if _, err := c.MemberCreate(c.Ctx(), user, guildID); err != nil {
+		return err
+	}
+	return c.GormDB().Transaction(func(tx *gorm.DB) error {
+		var member models.Member
+		if err := lockForUpdate(tx).Where("guild_id = ? AND user_id = ?", guildID, user.ID).First(&member).Error; err != nil {
+			return err
+		}
+		mutate(&member.Permission)
+		return tx.Model(&models.Member{}).
+			Where("id = ?", member.ID).
+			Select("permission").
+			Updates(&models.Member{Permission: member.Permission}).Error
+	})
+}
+
+func updateRolePermission(c *components.Components, guildID, roleID snowflake.ID, mutate func(*permissions.Permission)) error {
+	if _, err := c.GuildCreateID(c.Ctx(), guildID); err != nil {
+		return err
+	}
+	return c.GormDB().Transaction(func(tx *gorm.DB) error {
+		var guild models.Guild
+		if err := lockForUpdate(tx).Where("id = ?", guildID).First(&guild).Error; err != nil {
+			return err
+		}
+		guild.Permissions = builtin.NonNilMap(guild.Permissions)
+		p := guild.Permissions[roleID]
+		mutate(&p)
+		guild.Permissions[roleID] = p
+		return tx.Model(&models.Guild{}).
+			Where("id = ?", guildID).
+			Select("permissions").
+			Updates(&models.Guild{Permissions: guild.Permissions}).Error
+	})
 }

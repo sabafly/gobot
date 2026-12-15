@@ -108,13 +108,13 @@ func TestChinchiro_NormalResolution(t *testing.T) {
 		}
 
 		// Deduct upfront
-		if err := currency.AddPointTx(tx, hostID, guildID, -maxLiability); err != nil {
+		if err := currency.DeductPointTx(tx, hostID, guildID, maxLiability); err != nil {
 			return err
 		}
-		if err := currency.AddPointTx(tx, kid1ID, guildID, -bet); err != nil {
+		if err := currency.DeductPointTx(tx, kid1ID, guildID, bet); err != nil {
 			return err
 		}
-		if err := currency.AddPointTx(tx, kid2ID, guildID, -bet); err != nil {
+		if err := currency.DeductPointTx(tx, kid2ID, guildID, bet); err != nil {
 			return err
 		}
 		return nil
@@ -210,10 +210,10 @@ func TestChinchiro_ZoroResolution(t *testing.T) {
 		}
 
 		// Deduct upfront
-		if err := currency.AddPointTx(tx, hostID, guildID, -maxLiability); err != nil {
+		if err := currency.DeductPointTx(tx, hostID, guildID, maxLiability); err != nil {
 			return err
 		}
-		if err := currency.AddPointTx(tx, kid1ID, guildID, -bet); err != nil {
+		if err := currency.DeductPointTx(tx, kid1ID, guildID, bet); err != nil {
 			return err
 		}
 		return nil

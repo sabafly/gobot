@@ -771,6 +771,9 @@ func updateActiveSeasonPointsTx(tx *gorm.DB, userID snowflake.ID, guildID snowfl
 }
 
 func AddCurrencyTx(tx *gorm.DB, userID snowflake.ID, guildID snowflake.ID, point int64) error {
+	if point < 0 {
+		return errors.NewError(fmt.Errorf("cannot add negative amount: %d", point))
+	}
 	if point == 0 {
 		return nil
 	}
@@ -844,6 +847,9 @@ func DeductPointTx(tx *gorm.DB, userID snowflake.ID, guildID snowflake.ID, amoun
 }
 
 func AddCurrency(c *components.Components, userID snowflake.ID, guildID snowflake.ID, point int64) error {
+	if point < 0 {
+		return errors.NewError(fmt.Errorf("cannot add negative amount: %d", point))
+	}
 	if point == 0 {
 		return nil
 	}

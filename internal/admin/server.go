@@ -656,6 +656,9 @@ func (s *Server) Handler() http.Handler {
 
 // ListenAndServe runs the admin HTTP/SSE server until ctx is canceled, then shuts down cleanly.
 func (s *Server) ListenAndServe(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	ln, err := net.Listen("tcp", s.listenAddr)
 	if err != nil {
 		return fmt.Errorf("admin server listen %s failed: %w", s.listenAddr, err)
@@ -664,6 +667,9 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		BaseContext: func(net.Listener) context.Context {
+			return ctx
+		},
 	}
 
 	displayBasePath := s.basePath
@@ -691,12 +697,21 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 
 	select {
 	case <-ctx.Done():
+		if s.logHub != nil {
+			s.logHub.Close()
+		}
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = srv.Shutdown(shutCtx)
+		if err := srv.Shutdown(shutCtx); err != nil {
+			slog.Warn("admin server graceful shutdown failed; forcing close", "error", err)
+			_ = srv.Close()
+		}
 		s.drainBackgroundSync(defaultBBSSyncDrainWait)
 		return <-errCh
 	case serveErr := <-errCh:
+		if s.logHub != nil {
+			s.logHub.Close()
+		}
 		s.drainBackgroundSync(defaultBBSSyncDrainWait)
 		return serveErr
 	}
