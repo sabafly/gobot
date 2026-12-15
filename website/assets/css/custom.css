@@ -63,3 +63,35 @@
     display: none;
   }
 }
+
+/* Focusable horizontal scroll wrapper for Markdown tables */
+.content .gobot-table-scroll {
+  overflow-x: auto;
+  margin-top: 1.5rem;
+  margin-bottom: 1.5rem;
+  border-radius: 0.25rem;
+}
+
+.content .gobot-table-scroll:first-child {
+  margin-top: 0;
+}
+
+.content .gobot-table-scroll > table {
+  display: table;
+  overflow-x: visible;
+  margin-top: 0;
+  margin-bottom: 0;
+  width: 100%;
+}
+
+.gobot-table-scroll:focus-visible,
+.content table[tabindex="0"]:focus-visible {
+  outline: 2px solid var(--hx-color-primary-600, #006be6);
+  outline-offset: 2px;
+  box-shadow: none;
+}
+
+.dark .gobot-table-scroll:focus-visible,
+.dark .content table[tabindex="0"]:focus-visible {
+  outline-color: var(--hx-color-primary-400, #52b8ff);
+}
