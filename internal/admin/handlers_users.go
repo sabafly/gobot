@@ -32,6 +32,7 @@ import (
 	"github.com/disgoorg/snowflake/v2"
 	"gorm.io/gorm"
 
+	"github.com/sabafly/gobot/database"
 	"github.com/sabafly/gobot/database/models"
 	"github.com/sabafly/gobot/internal/i18n"
 	"github.com/sabafly/gobot/internal/xppoint"
@@ -432,26 +433,17 @@ func (s *Server) buildOrphanUsersQuery(gdb *gorm.DB, actorUserID snowflake.ID, x
 
 func applyUserNotExistsFilters(q *gorm.DB, refs []userRefCheck) *gorm.DB {
 	for _, ref := range refs {
-		qTable, err := quoteSQLIdent(ref.table)
+		qTable, err := database.QuoteSQLIdent(ref.table)
 		if err != nil {
 			continue
 		}
-		qCol, err := quoteSQLIdent(ref.column)
+		qCol, err := database.QuoteSQLIdent(ref.column)
 		if err != nil {
 			continue
 		}
 		q = q.Where(fmt.Sprintf("NOT EXISTS (SELECT 1 FROM %s WHERE %s.%s = users.id)", qTable, qTable, qCol))
 	}
 	return q
-}
-
-// quoteSQLIdent safely backtick-quotes a SQL identifier for MySQL and SQLite,
-// rejecting empty identifiers or identifiers containing NUL bytes.
-func quoteSQLIdent(s string) (string, error) {
-	if s == "" || strings.ContainsRune(s, rune(0)) {
-		return "", fmt.Errorf("invalid SQL identifier %q", s)
-	}
-	return "`" + strings.ReplaceAll(s, "`", "``") + "`", nil
 }
 
 func isForeignKeyConstraintError(err error) bool {
@@ -491,10 +483,10 @@ func resolveUserReferenceTables(gdb *gorm.DB) ([]userRefCheck, error) {
 		if strings.EqualFold(table, "users") {
 			return nil
 		}
-		if _, err := quoteSQLIdent(table); err != nil {
+		if _, err := database.QuoteSQLIdent(table); err != nil {
 			return fmt.Errorf("unquotable referencing table %q: %w", table, err)
 		}
-		if _, err := quoteSQLIdent(col); err != nil {
+		if _, err := database.QuoteSQLIdent(col); err != nil {
 			return fmt.Errorf("unquotable referencing column %q on table %q: %w", col, table, err)
 		}
 		ref := userRefCheck{table: table, column: col}
@@ -546,7 +538,7 @@ func resolveUserReferenceTables(gdb *gorm.DB) ([]userRefCheck, error) {
 			To    string `gorm:"column:to"`
 		}
 		for _, tbl := range tables {
-			qTbl, err := quoteSQLIdent(tbl)
+			qTbl, err := database.QuoteSQLIdent(tbl)
 			if err != nil {
 				return nil, fmt.Errorf("unquotable table %q in sqlite_master: %w", tbl, err)
 			}
