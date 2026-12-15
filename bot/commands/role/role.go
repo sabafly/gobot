@@ -24,6 +24,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -268,21 +269,11 @@ func buildCommand() *generic.Command {
 						return errors.NewError(errors.ErrorMessage("errors.not_exist", event))
 					}
 
+					var places []models.RolePanelPlaced
 					if err := c.GormDB().Transaction(func(tx *gorm.DB) error {
-						var places []models.RolePanelPlaced
 						if err := tx.Where("role_panel_id = ?", panel.ID).Find(&places).Error; err != nil {
 							return err
 						}
-
-						for _, place := range places {
-							if place.MessageID != nil {
-								if err := event.Client().Rest.DeleteMessage(place.ChannelID, *place.MessageID); err != nil {
-									slog.Error("Failed to delete message", "error", err, "panel_id", panel.ID, "channel_id", place.ChannelID, "message_id", *place.MessageID)
-									return err
-								}
-							}
-						}
-
 						if err := tx.Where("role_panel_id = ?", panel.ID).Delete(&models.RolePanelPlaced{}).Error; err != nil {
 							return err
 						}
@@ -295,6 +286,19 @@ func buildCommand() *generic.Command {
 						return nil
 					}); err != nil {
 						return errors.NewError(err)
+					}
+
+					for _, place := range places {
+						if place.MessageID == nil {
+							continue
+						}
+						if err := event.Client().Rest.DeleteMessage(place.ChannelID, *place.MessageID); err != nil {
+							if isDiscordNotFoundError(err) {
+								slog.Debug("Placed role panel message or channel already deleted", "panel_id", panel.ID, "channel_id", place.ChannelID, "message_id", *place.MessageID)
+								continue
+							}
+							slog.Error("Failed to delete message", "error", err, "panel_id", panel.ID, "channel_id", place.ChannelID, "message_id", *place.MessageID)
+						}
 					}
 
 					builder := discordutil.NewMessageBuilder()
@@ -784,23 +788,28 @@ func buildCommand() *generic.Command {
 					for _, v := range event.StringSelectMenuInteractionData().Values {
 						selectedRoles = append(selectedRoles, snowflake.MustParse(v))
 					}
-					var addRoles, removedRoles, unchangedRole []snowflake.ID
+					var addRoles, removedRoles, unchangedRole, failedRoles []snowflake.ID
+					reason := rest.WithReason(fmt.Sprintf("Role Panel \"%s\" (%s)", place.Name, place.ID))
 					for _, role := range place.Roles {
+						hasRole := slices.Contains(event.Member().RoleIDs, role.ID)
 						if slices.Contains(selectedRoles, role.ID) {
-							if slices.Index(event.Member().RoleIDs, role.ID) != -1 {
+							if hasRole {
 								unchangedRole = append(unchangedRole, role.ID)
-							} else {
-								if _, ok := event.Client().Caches.Role(*event.GuildID(), role.ID); ok {
+							} else if _, ok := event.Client().Caches.Role(*event.GuildID(), role.ID); ok {
+								if err := event.Client().Rest.AddMemberRole(*event.GuildID(), event.User().ID, role.ID, reason); err != nil {
+									slog.Warn("Failed to add member role", "error", err, "guild_id", *event.GuildID(), "user_id", event.User().ID, "role_id", role.ID, "place_id", place.ID)
+									failedRoles = append(failedRoles, role.ID)
+								} else {
 									addRoles = append(addRoles, role.ID)
-									_ = event.Client().Rest.AddMemberRole(*event.GuildID(), event.User().ID, role.ID)
 								}
 							}
-						} else {
-							if slices.Index(event.Member().RoleIDs, role.ID) != -1 {
-								removedRoles = append(removedRoles, role.ID)
-							} else {
-								if _, ok := event.Client().Caches.Role(*event.GuildID(), role.ID); ok {
-									_ = event.Client().Rest.RemoveMemberRole(*event.GuildID(), event.User().ID, role.ID)
+						} else if hasRole {
+							if _, ok := event.Client().Caches.Role(*event.GuildID(), role.ID); ok {
+								if err := event.Client().Rest.RemoveMemberRole(*event.GuildID(), event.User().ID, role.ID, reason); err != nil {
+									slog.Warn("Failed to remove member role", "error", err, "guild_id", *event.GuildID(), "user_id", event.User().ID, "role_id", role.ID, "place_id", place.ID)
+									failedRoles = append(failedRoles, role.ID)
+								} else {
+									removedRoles = append(removedRoles, role.ID)
 								}
 							}
 						}
@@ -827,6 +836,13 @@ func buildCommand() *generic.Command {
 							fmt.Fprintf(&s, "%s\n", discord.RoleMention(id))
 						}
 						fields = append(fields, discord.EmbedField{Name: i18n.TranslateText(event.Locale(), "components.role.panel.use.changed.remove", nil), Value: s.String()})
+					}
+					if len(failedRoles) > 0 {
+						var s strings.Builder
+						for _, id := range failedRoles {
+							fmt.Fprintf(&s, "%s\n", discord.RoleMention(id))
+						}
+						fields = append(fields, discord.EmbedField{Name: i18n.TranslateText(event.Locale(), "components.role.panel.use.changed.failed", nil), Value: s.String()})
 					}
 					if len(fields) > 0 {
 						embed = embed.WithFields(fields...)
@@ -867,7 +883,7 @@ func buildCommand() *generic.Command {
 					if edit.SelectedRole != nil {
 						idx := slices.IndexFunc(edit.Roles, func(r models.Role) bool { return r.ID == *edit.SelectedRole })
 						if idx != -1 {
-							edit.Roles[idx].Emoji, edit.EmojiAuthor, edit.Token = &componentEmoji, nil, nil
+							edit.Roles[idx].Emoji, edit.EmojiAuthor, edit.Token, edit.Modified = &componentEmoji, nil, nil, true
 							c.GormDB().Save(&edit)
 						}
 					}
@@ -897,12 +913,8 @@ func buildCommand() *generic.Command {
 				if err := c.GormDB().Where("channel_id = ? AND message_id = ?", event.ChannelID, event.MessageID).First(&place).Error; err != nil {
 					return nil
 				}
-				var panel models.RolePanel
-				if err := c.GormDB().Where("id = ?", place.RolePanelID).First(&panel).Error; err != nil {
-					return nil
-				}
 				_ = event.Client().Rest.RemoveUserReaction(event.ChannelID, event.MessageID, event.Emoji.Reaction(), event.UserID)
-				for i, role := range panel.Roles {
+				for i, role := range place.Roles {
 					emojiVal := role.Emoji
 					if emojiVal == nil {
 						emojiVal = &discord.ComponentEmoji{Name: discordutil.Index2Emoji(i)}
@@ -963,6 +975,22 @@ func buildCommand() *generic.Command {
 			}
 			return nil
 		}}
+}
+
+const (
+	discordErrorCodeUnknownChannel rest.JSONErrorCode = 10003
+	discordErrorCodeUnknownMessage rest.JSONErrorCode = 10008
+)
+
+func isDiscordNotFoundError(err error) bool {
+	var restErr *rest.Error
+	if !errors.As(err, &restErr) {
+		return false
+	}
+	if restErr.Code == discordErrorCodeUnknownChannel || restErr.Code == discordErrorCodeUnknownMessage {
+		return true
+	}
+	return restErr.Response != nil && restErr.Response.StatusCode == http.StatusNotFound
 }
 
 func UpdateRolePanel(ctx context.Context, place *models.RolePanelPlaced, locale discord.Locale, client *bot.Client, c *components.Components) {

@@ -503,6 +503,7 @@ strings:
   components.role.panel.use.changed.add: "追加"
   components.role.panel.use.changed.remove: "解除"
   components.role.panel.use.changed.unchanged: "既存"
+  components.role.panel.use.changed.failed: "失敗"
   components.role.panel.delete.message.embed.title: "削除しました"
   components.role.panel.delete.message.embed.description: "{{.role_panel}} を削除しました"
   components.role.panel.create.command.description: "役職パネルを作成する"

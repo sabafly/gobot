@@ -240,6 +240,7 @@ strings:
   components.role.panel.use.changed.add: "Added"
   components.role.panel.use.changed.remove: "Removed"
   components.role.panel.use.changed.unchanged: "Unchanged"
+  components.role.panel.use.changed.failed: "Failed"
   components.role.panel.delete.message.embed.title: "Deleted"
   components.role.panel.delete.message.embed.description: "Deleted {{.role_panel}}"
   components.role.panel.create.command.description: "Create a role panel"
