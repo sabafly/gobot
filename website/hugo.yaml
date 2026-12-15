@@ -6,6 +6,9 @@ enableEmoji: true
 
 defaultContentLanguage: ja
 defaultContentLanguageInSubdir: false
+disableKinds:
+  - taxonomy
+  - term
 
 module:
   imports:

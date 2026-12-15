@@ -1,3 +1,8 @@
+/* Keep focused elements and hash targets clear of the sticky navbar (WCAG 2.2 SC 2.4.11 / C43). */
+html {
+  scroll-padding-top: calc(var(--hextra-navbar-height) + 1rem);
+}
+
 /* Keep text-only Hextra cards top-aligned even when neighboring cards wrap to more lines. */
 .hextra-card:not(:has(.hextra-card-image)) > div {
   margin-top: 0;
@@ -64,6 +69,15 @@
   }
 }
 
+/* Reveal fenced code block copy button on keyboard focus. */
+.hextra-code-copy-btn-container:focus-within {
+  opacity: 1;
+}
+
+.hextra-code-copy-btn:focus-visible {
+  opacity: 1;
+}
+
 /* High-contrast native keyboard focus indicators (WCAG 2.2 SC 1.4.11, 2.4.7, 2.4.13) */
 :root {
   --gobot-focus-color: var(--hx-color-primary-700, #005dc7);
@@ -88,7 +102,8 @@
 ):not([class*="hextra-focus-visible"]):focus-visible,
 .hx\:hextra-focus-visible:focus-visible,
 .hextra-search-trigger:focus-visible,
-.hextra-search-input-kbd:focus-visible {
+.hextra-search-input-kbd:focus-visible,
+.hextra-code-copy-btn:focus-visible {
   outline: 2px solid var(--gobot-focus-color);
   outline-offset: 2px;
   box-shadow: 0 0 0 2px var(--gobot-focus-halo);
@@ -115,7 +130,8 @@
   ):not([class*="hextra-focus-visible"]):focus-visible,
   .hx\:hextra-focus-visible:focus-visible,
   .hextra-search-trigger:focus-visible,
-  .hextra-search-input-kbd:focus-visible {
+  .hextra-search-input-kbd:focus-visible,
+  .hextra-code-copy-btn:focus-visible {
     outline: 2px solid Highlight;
     outline-offset: 2px;
     box-shadow: none;
@@ -128,4 +144,3 @@
     box-shadow: none;
   }
 }
-

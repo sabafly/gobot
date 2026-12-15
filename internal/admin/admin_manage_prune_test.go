@@ -324,3 +324,106 @@ func TestAdminServer_BBSPostInspect_Guilds_Users_And_Prune(t *testing.T) {
 		t.Fatalf("legacy FK-referenced user should not be pruned: %v", err)
 	}
 }
+
+func TestAdminServer_GuildDeleteAndPrune_EvictLocaleCache(t *testing.T) {
+	ctx := context.Background()
+	db := newTestAdminDB(t)
+	comp := components.New(ctx, components.Config{LocaleDir: "../../locales"}, db)
+
+	guildActive := snowflake.ID(888001)
+	guildToDelete := snowflake.ID(888002)
+	guildToPrune := snowflake.ID(888003)
+
+	for _, g := range []models.Guild{
+		{ID: guildActive, Name: "Active Guild", BumpEnabled: true, UpEnabled: true},
+		{ID: guildToDelete, Name: "Delete Guild", BumpEnabled: true, UpEnabled: true},
+		{ID: guildToPrune, Name: "Prune Guild", BumpEnabled: true, UpEnabled: true},
+	} {
+		if err := db.DB.Create(&g).Error; err != nil {
+			t.Fatalf("seed guild %d: %v", g.ID, err)
+		}
+	}
+
+	// Populate guildLocaleCache for all three guilds.
+	if err := comp.SetGuildLocaleOverride(ctx, guildActive, discord.LocaleJapanese); err != nil {
+		t.Fatalf("SetGuildLocaleOverride(active): %v", err)
+	}
+	if err := comp.SetGuildLocaleOverride(ctx, guildToDelete, discord.LocaleEnglishUS); err != nil {
+		t.Fatalf("SetGuildLocaleOverride(delete): %v", err)
+	}
+	if err := comp.SetGuildLocaleOverride(ctx, guildToPrune, discord.LocaleEnglishUS); err != nil {
+		t.Fatalf("SetGuildLocaleOverride(prune): %v", err)
+	}
+
+	botClient := &bot.Client{
+		ApplicationID: snowflake.ID(999000),
+		Caches:        cache.New(cache.WithCaches(cache.FlagsAll)),
+	}
+	botClient.Caches.AddGuild(discord.CacheGuild{
+		ID: guildActive, Name: "Active Guild", PreferredLocale: "ja",
+	})
+
+	oauthSrv := newBBSRoleMockOAuth(t, "sec")
+	defer oauthSrv.Close()
+
+	srv, err := admin.NewServer(admin.ServerDeps{
+		AdminConfig: components.ConfigAdmin{
+			Enabled:   true,
+			PublicURL: "http://127.0.0.1:8080",
+			OAuth:     components.ConfigAdminOAuth{ClientID: "999000", ClientSecret: "sec"},
+			Users: []components.ConfigAdminUser{
+				{UserID: snowflake.ID(1001), Role: admin.RoleSuperAdmin},
+			},
+		},
+		DB:                 db,
+		Components:         comp,
+		Client:             botClient,
+		LogHub:             admin.NewLogHub(32),
+		OAuthAPIBase:       oauthSrv.URL,
+		OAuthAuthorizeBase: oauthSrv.URL + "/oauth2/authorize",
+		OAuthHTTPClient:    oauthSrv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	superCli := loginClient(t, ts.URL, "super")
+
+	// 1. handleDeleteGuild must evict guildToDelete from guildLocaleCache.
+	if _, err := superCli.DeleteGuild(ctx, guildToDelete.String()); err != nil {
+		t.Fatalf("DeleteGuild failed: %v", err)
+	}
+	if got := comp.GuildLocaleOverride(ctx, guildToDelete); got != "" {
+		t.Errorf("expected guildToDelete locale override evicted after DeleteGuild, got %q", got)
+	}
+	if got := comp.GuildLocaleOverride(ctx, guildToPrune); got != discord.LocaleEnglishUS {
+		t.Errorf("expected guildToPrune locale override still cached before prune, got %q", got)
+	}
+	if got := comp.GuildLocaleOverride(ctx, guildActive); got != discord.LocaleJapanese {
+		t.Errorf("expected guildActive locale override preserved, got %q", got)
+	}
+
+	// 2. handlePruneGuilds must evict guildToPrune from guildLocaleCache.
+	dryPrune, err := superCli.PruneGuilds(ctx, true)
+	if err != nil {
+		t.Fatalf("PruneGuilds dry-run failed: %v", err)
+	}
+	if dryPrune.MatchedCount != 1 || len(dryPrune.CandidateIDs) != 1 || dryPrune.CandidateIDs[0] != guildToPrune.String() {
+		t.Fatalf("unexpected prune dry-run: %+v", dryPrune)
+	}
+	execPrune, err := superCli.PruneGuilds(ctx, false, dryPrune.CandidateIDs...)
+	if err != nil {
+		t.Fatalf("PruneGuilds execute failed: %v", err)
+	}
+	if execPrune.DeletedCount != 1 {
+		t.Fatalf("expected 1 pruned guild, got %+v", execPrune)
+	}
+	if got := comp.GuildLocaleOverride(ctx, guildToPrune); got != "" {
+		t.Errorf("expected guildToPrune locale override evicted after PruneGuilds, got %q", got)
+	}
+	if got := comp.GuildLocaleOverride(ctx, guildActive); got != discord.LocaleJapanese {
+		t.Errorf("expected guildActive locale override preserved after PruneGuilds, got %q", got)
+	}
+}

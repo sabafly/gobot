@@ -11,9 +11,9 @@ import (
 type FXOrder struct {
 	ID                uuid.UUID           `gorm:"type:char(36);primary_key;"`
 	UserID            snowflake.ID        `gorm:"column:user_id;type:bigint(20) unsigned;not null;index"`
-	User              User                `gorm:"foreignKey:UserID;onDelete:CASCADE"`
+	User              User                `gorm:"foreignKey:UserID;constraint:OnDelete:CASCADE;"`
 	GuildID           snowflake.ID        `gorm:"column:guild_id;type:bigint(20) unsigned;not null;index"`
-	Guild             Guild               `gorm:"foreignKey:GuildID;onDelete:CASCADE"`
+	Guild             Guild               `gorm:"foreignKey:GuildID;constraint:OnDelete:CASCADE;"`
 	Symbol            string              `gorm:"column:symbol;type:varchar(20);not null"`
 	Direction         FXPositionDirection `gorm:"column:direction;type:varchar(10);not null"`  // "BUY" or "SELL"
 	OrderType         string              `gorm:"column:order_type;type:varchar(20);not null"` // "LIMIT" or "STOP" or "MARKET" or "MARKET_CLOSE"
