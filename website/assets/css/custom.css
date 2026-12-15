@@ -63,3 +63,14 @@
     display: none;
   }
 }
+
+/* Reveal fenced code block copy button on keyboard focus with a visible focus ring. */
+.hextra-code-copy-btn-container:focus-within {
+  opacity: 1;
+}
+
+.hextra-code-copy-btn:focus-visible {
+  opacity: 1;
+  outline: 2px solid var(--hx-color-primary-500);
+  outline-offset: 2px;
+}
