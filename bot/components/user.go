@@ -59,11 +59,10 @@ func (c *Components) UserCreate(ctx context.Context, u discord.User) (*models.Us
 
 	if result.RowsAffected > 0 {
 		slog.Debug("新規ユーザー作成", "uid", u.ID, "uname", u.Username)
-		return &user, nil
-	}
-
-	if err := c.GormDB().Where("id = ?", u.ID).First(&user).Error; err != nil {
-		return nil, err
+	} else {
+		if err := c.GormDB().Where("id = ?", u.ID).First(&user).Error; err != nil {
+			return nil, err
+		}
 	}
 
 	return &user, nil
