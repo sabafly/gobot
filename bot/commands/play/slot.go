@@ -10,6 +10,7 @@ import (
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 
 	"github.com/sabafly/gobot/bot/commands/currency"
 	"github.com/sabafly/gobot/bot/components"
@@ -208,17 +209,8 @@ func SlotPlay(c *components.Components, data *SlotData) (string, errors.Error) {
 		cost = 3
 	}
 
-	// 1. Get current points
-	userPoint, _, err := currency.GetPoint(c, data.UserID, data.GuildID)
-	if err != nil {
-		return "", errors.NewError(err)
-	}
-
-	if userPoint < cost {
-		return "insufficient_points", nil
-	}
-
-	// Clone the state by value copying the struct
+	// Clone the state by value copying the struct and compute the spin outcome
+	// before opening a DB transaction so the connection is not held during CPU loops.
 	nextData := *data
 
 	nextData.TotalSpins++
@@ -320,13 +312,24 @@ func SlotPlay(c *components.Components, data *SlotData) (string, errors.Error) {
 		}
 	}
 
-	// 4. Update points and state atomically
+	// 4. Deduct spin cost and credit winnings atomically in one transaction
 	nextData.TotalWon += nextData.LastSpinWin
-	netChange := nextData.LastSpinWin - cost
-	if netChange != 0 {
-		if err := currency.AddPoint(c, data.UserID, data.GuildID, netChange); err != nil {
-			return "", errors.NewError(err)
+	err := c.GormDB().Transaction(func(tx *gorm.DB) error {
+		if err := currency.DeductCurrencyTx(tx, data.UserID, data.GuildID, cost); err != nil {
+			return err
 		}
+		if nextData.LastSpinWin > 0 {
+			if err := currency.AddCurrencyTx(tx, data.UserID, data.GuildID, nextData.LastSpinWin); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, currency.ErrInsufficientPoints) {
+			return "insufficient_points", nil
+		}
+		return "", errors.NewError(err)
 	}
 
 	*data = nextData
