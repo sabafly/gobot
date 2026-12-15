@@ -1,3 +1,8 @@
+/* Keep focused elements and hash targets clear of the sticky navbar (WCAG 2.2 SC 2.4.11 / C43). */
+html {
+  scroll-padding-top: calc(var(--hextra-navbar-height) + 1rem);
+}
+
 /* Keep text-only Hextra cards top-aligned even when neighboring cards wrap to more lines. */
 .hextra-card:not(:has(.hextra-card-image)) > div {
   margin-top: 0;
