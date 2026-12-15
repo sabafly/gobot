@@ -2,6 +2,7 @@ package currency
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/google/uuid"
+	"gorm.io/driver/mysql"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -1643,8 +1645,8 @@ func TestCollectPendingTaxes_QueryCountAndEdgeCases(t *testing.T) {
 			t.Fatalf("collectPendingTaxes failed: %v", err)
 		}
 
-		if got := counter.count(); got != 5 {
-			t.Errorf("expected 5 SQL statements (1 find + 4 in 1 tx) for N=100 collection, got %d: %v", got, counter.snapshot())
+		if got := counter.count(); got != 6 {
+			t.Errorf("expected 6 SQL statements (1 find + 5 in 1 tx) for N=100 collection, got %d: %v", got, counter.snapshot())
 		}
 		if collected != 80 {
 			t.Errorf("expected collected=80, got %d", collected)
@@ -2397,5 +2399,338 @@ func TestAddCurrencyTx_CreatesMissingUserAndCurrencyWhenRowsAffectedZero(t *test
 	}
 	if !sawCurrencyUpdate || !sawUserInsert || !sawCurrencyInsert {
 		t.Fatalf("expected currency UPDATE, users INSERT, and currencies INSERT, got stmts=%v", stmts)
+	}
+}
+
+func TestCollectPendingTaxes_InterleavedMutationsNoLostUpdate(t *testing.T) {
+	t.Run("InterleavedGiveCurrency_DoesNotDuplicatePoints", func(t *testing.T) {
+		gdb, _ := setupCountingSQLiteDB(t,
+			&models.Guild{},
+			&models.User{},
+			&models.Currency{},
+			&models.CurrencyPendingTax{},
+		)
+
+		guildID := snowflake.ID(16001)
+		senderID := snowflake.ID(28001)
+		recipientID := snowflake.ID(28002)
+		now := time.Now().Truncate(time.Second)
+
+		_ = gdb.Create(&models.Guild{ID: guildID})
+		_ = gdb.Create(&models.User{ID: senderID})
+		_ = gdb.Create(&models.User{ID: recipientID})
+		_ = gdb.Create(&models.Currency{UserID: senderID, GuildID: guildID, Points: 1000})
+		_ = gdb.Create(&models.Currency{UserID: recipientID, GuildID: guildID, Points: 0})
+
+		due := []models.CurrencyPendingTax{
+			{
+				ID:            uuid.New(),
+				GuildID:       guildID,
+				UserID:        senderID,
+				BasePoints:    1000,
+				TaxAmount:     100,
+				CalculateTime: now.Add(-time.Hour),
+				CollectTime:   now.Add(-time.Minute),
+			},
+		}
+		if err := gdb.Create(&due).Error; err != nil {
+			t.Fatalf("seed pending tax: %v", err)
+		}
+
+		// Simulate an interleaved GiveCurrency(sender -> recipient, 500) committing
+		// between collectPendingTaxes's SELECT on currencies and its balance UPDATE.
+		var interleaved atomic.Bool
+		if err := gdb.Callback().Query().After("gorm:query").Register("test:interleave_give_currency", func(tx *gorm.DB) {
+			if tx.Statement == nil || tx.Statement.Table != "currencies" {
+				return
+			}
+			if !interleaved.CompareAndSwap(false, true) {
+				return
+			}
+			cleanTx := tx.Session(&gorm.Session{NewDB: true})
+			if err := cleanTx.Exec(
+				"UPDATE `currencies` SET `points` = `points` - ? WHERE `user_id` = ? AND `guild_id` = ? AND `points` >= ?",
+				500, senderID, guildID, 500,
+			).Error; err != nil {
+				_ = tx.AddError(err)
+				return
+			}
+			if err := cleanTx.Exec(
+				"UPDATE `currencies` SET `points` = `points` + ? WHERE `user_id` = ? AND `guild_id` = ?",
+				500, recipientID, guildID,
+			).Error; err != nil {
+				_ = tx.AddError(err)
+			}
+		}); err != nil {
+			t.Fatalf("register callback: %v", err)
+		}
+
+		collected, exempted, err := collectPendingTaxes(gdb, due)
+		if err != nil {
+			t.Fatalf("collectPendingTaxes failed: %v", err)
+		}
+		if !interleaved.Load() {
+			t.Fatal("expected interleaved GiveCurrency callback to run")
+		}
+		if collected != 1 || exempted != 0 {
+			t.Fatalf("expected collected=1, exempted=0, got collected=%d, exempted=%d", collected, exempted)
+		}
+
+		var senderCur, recipientCur models.Currency
+		if err := gdb.Where("user_id = ? AND guild_id = ?", senderID, guildID).First(&senderCur).Error; err != nil {
+			t.Fatalf("query sender currency: %v", err)
+		}
+		if err := gdb.Where("user_id = ? AND guild_id = ?", recipientID, guildID).First(&recipientCur).Error; err != nil {
+			t.Fatalf("query recipient currency: %v", err)
+		}
+		finalTotal := senderCur.Points + recipientCur.Points
+		if senderCur.Points != 400 || recipientCur.Points != 500 || finalTotal > 1000 {
+			t.Fatalf("lost update detected: sender=%d (want 400), recipient=%d (want 500), total=%d (must be <= 1000)",
+				senderCur.Points, recipientCur.Points, finalTotal)
+		}
+	})
+
+	t.Run("InterleavedAddCurrency_PreservesNewWinnings", func(t *testing.T) {
+		gdb, _ := setupCountingSQLiteDB(t,
+			&models.Guild{},
+			&models.User{},
+			&models.Currency{},
+			&models.CurrencySeason{},
+			&models.CurrencySeasonUser{},
+			&models.CurrencyPendingTax{},
+		)
+
+		guildID := snowflake.ID(16002)
+		userID := snowflake.ID(28003)
+		now := time.Now().Truncate(time.Second)
+
+		_ = gdb.Create(&models.Guild{ID: guildID})
+		_ = gdb.Create(&models.User{ID: userID})
+		_ = gdb.Create(&models.Currency{UserID: userID, GuildID: guildID, Points: 1000})
+
+		due := []models.CurrencyPendingTax{
+			{
+				ID:            uuid.New(),
+				GuildID:       guildID,
+				UserID:        userID,
+				BasePoints:    1000,
+				TaxAmount:     100,
+				CalculateTime: now.Add(-time.Hour),
+				CollectTime:   now.Add(-time.Minute),
+			},
+		}
+		if err := gdb.Create(&due).Error; err != nil {
+			t.Fatalf("seed pending tax: %v", err)
+		}
+
+		var interleaved atomic.Bool
+		if err := gdb.Callback().Query().After("gorm:query").Register("test:interleave_add_currency", func(tx *gorm.DB) {
+			if tx.Statement == nil || tx.Statement.Table != "currencies" {
+				return
+			}
+			if !interleaved.CompareAndSwap(false, true) {
+				return
+			}
+			cleanTx := tx.Session(&gorm.Session{NewDB: true})
+			if err := AddCurrencyTx(cleanTx, userID, guildID, 250); err != nil {
+				_ = tx.AddError(err)
+			}
+		}); err != nil {
+			t.Fatalf("register callback: %v", err)
+		}
+
+		collected, exempted, err := collectPendingTaxes(gdb, due)
+		if err != nil {
+			t.Fatalf("collectPendingTaxes failed: %v", err)
+		}
+		if !interleaved.Load() {
+			t.Fatal("expected interleaved AddCurrencyTx callback to run")
+		}
+		if collected != 1 || exempted != 0 {
+			t.Fatalf("expected collected=1, exempted=0, got collected=%d, exempted=%d", collected, exempted)
+		}
+
+		var cur models.Currency
+		if err := gdb.Where("user_id = ? AND guild_id = ?", userID, guildID).First(&cur).Error; err != nil {
+			t.Fatalf("query currency: %v", err)
+		}
+		if cur.Points != 1150 {
+			t.Fatalf("expected balance 1150 (1000 + 250 - 100), got %d", cur.Points)
+		}
+	})
+
+	t.Run("InterleavedLargeDebit_ClampsAtZeroWithoutUnderflow", func(t *testing.T) {
+		gdb, _ := setupCountingSQLiteDB(t,
+			&models.Guild{},
+			&models.User{},
+			&models.Currency{},
+			&models.CurrencyPendingTax{},
+		)
+
+		guildID := snowflake.ID(16003)
+		userID := snowflake.ID(28004)
+		now := time.Now().Truncate(time.Second)
+
+		_ = gdb.Create(&models.Guild{ID: guildID})
+		_ = gdb.Create(&models.User{ID: userID})
+		_ = gdb.Create(&models.Currency{UserID: userID, GuildID: guildID, Points: 1000})
+
+		due := []models.CurrencyPendingTax{
+			{
+				ID:            uuid.New(),
+				GuildID:       guildID,
+				UserID:        userID,
+				BasePoints:    1000,
+				TaxAmount:     100,
+				CalculateTime: now.Add(-time.Hour),
+				CollectTime:   now.Add(-time.Minute),
+			},
+		}
+		if err := gdb.Create(&due).Error; err != nil {
+			t.Fatalf("seed pending tax: %v", err)
+		}
+
+		var interleaved atomic.Bool
+		if err := gdb.Callback().Query().After("gorm:query").Register("test:interleave_large_debit", func(tx *gorm.DB) {
+			if tx.Statement == nil || tx.Statement.Table != "currencies" {
+				return
+			}
+			if !interleaved.CompareAndSwap(false, true) {
+				return
+			}
+			cleanTx := tx.Session(&gorm.Session{NewDB: true})
+			if err := cleanTx.Exec(
+				"UPDATE `currencies` SET `points` = `points` - ? WHERE `user_id` = ? AND `guild_id` = ? AND `points` >= ?",
+				950, userID, guildID, 950,
+			).Error; err != nil {
+				_ = tx.AddError(err)
+			}
+		}); err != nil {
+			t.Fatalf("register callback: %v", err)
+		}
+
+		if _, _, err := collectPendingTaxes(gdb, due); err != nil {
+			t.Fatalf("collectPendingTaxes failed: %v", err)
+		}
+
+		var cur models.Currency
+		if err := gdb.Where("user_id = ? AND guild_id = ?", userID, guildID).First(&cur).Error; err != nil {
+			t.Fatalf("query currency: %v", err)
+		}
+		if cur.Points != 0 {
+			t.Fatalf("expected balance clamped at 0, got %d", cur.Points)
+		}
+	})
+}
+
+func TestCollectPendingTaxes_NoDoubleCollection(t *testing.T) {
+	gdb, _ := setupCountingSQLiteDB(t,
+		&models.Guild{},
+		&models.User{},
+		&models.Currency{},
+		&models.CurrencyPendingTax{},
+	)
+
+	guildID := snowflake.ID(16004)
+	userID := snowflake.ID(28005)
+	now := time.Now().Truncate(time.Second)
+
+	_ = gdb.Create(&models.Guild{ID: guildID})
+	_ = gdb.Create(&models.User{ID: userID})
+	_ = gdb.Create(&models.Currency{UserID: userID, GuildID: guildID, Points: 1000})
+
+	tax := models.CurrencyPendingTax{
+		ID:            uuid.New(),
+		GuildID:       guildID,
+		UserID:        userID,
+		BasePoints:    1000,
+		TaxAmount:     100,
+		CalculateTime: now.Add(-time.Hour),
+		CollectTime:   now.Add(-time.Minute),
+	}
+	if err := gdb.Create(&tax).Error; err != nil {
+		t.Fatalf("seed pending tax: %v", err)
+	}
+
+	// Simulate two concurrent callers (e.g. ProcessBackgroundTasks and TaxForceHandler)
+	// reading the same uncollected snapshot before either commits.
+	stalePending := []models.CurrencyPendingTax{tax}
+
+	collected1, exempted1, err := collectPendingTaxes(gdb, stalePending)
+	if err != nil {
+		t.Fatalf("first collectPendingTaxes failed: %v", err)
+	}
+	if collected1 != 1 || exempted1 != 0 {
+		t.Fatalf("first call: expected collected=1, exempted=0, got collected=%d, exempted=%d", collected1, exempted1)
+	}
+
+	collected2, exempted2, err := collectPendingTaxes(gdb, stalePending)
+	if err != nil {
+		t.Fatalf("second collectPendingTaxes failed: %v", err)
+	}
+	if collected2 != 0 || exempted2 != 0 {
+		t.Fatalf("second call with stale pending slice: expected collected=0, exempted=0, got collected=%d, exempted=%d", collected2, exempted2)
+	}
+
+	var cur models.Currency
+	if err := gdb.Where("user_id = ? AND guild_id = ?", userID, guildID).First(&cur).Error; err != nil {
+		t.Fatalf("query currency: %v", err)
+	}
+	if cur.Points != 900 {
+		t.Fatalf("expected balance 900 (tax collected once), got %d", cur.Points)
+	}
+}
+
+type noopDryRunConnPool struct{}
+
+func (noopDryRunConnPool) PrepareContext(context.Context, string) (*sql.Stmt, error) { return nil, nil }
+func (noopDryRunConnPool) ExecContext(context.Context, string, ...any) (sql.Result, error) {
+	return nil, nil
+}
+func (noopDryRunConnPool) QueryContext(context.Context, string, ...any) (*sql.Rows, error) {
+	return nil, nil
+}
+func (noopDryRunConnPool) QueryRowContext(context.Context, string, ...any) *sql.Row { return nil }
+
+func TestCollectPendingTaxes_MySQLForUpdateLocking(t *testing.T) {
+	dryDB, err := gorm.Open(mysql.New(mysql.Config{
+		Conn:                      noopDryRunConnPool{},
+		SkipInitializeWithVersion: true,
+	}), &gorm.Config{
+		DryRun: true,
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		t.Fatalf("open dry-run mysql gorm.DB: %v", err)
+	}
+
+	guildID := snowflake.ID(16005)
+	userIDs := []snowflake.ID{snowflake.ID(28010), snowflake.ID(28020)}
+	taxIDs := []uuid.UUID{uuid.New(), uuid.New()}
+
+	var lockedTaxes []models.CurrencyPendingTax
+	taxStmt := lockForUpdate(dryDB).
+		Where("id IN ? AND collected = ? AND exempted = ?", taxIDs, false, false).
+		Order("id ASC").
+		Find(&lockedTaxes).Statement
+	taxSQL := strings.ToUpper(taxStmt.SQL.String())
+	if !strings.Contains(taxSQL, "FOR UPDATE") {
+		t.Errorf("expected FOR UPDATE on currency_pending_taxes query, got SQL: %s", taxStmt.SQL.String())
+	}
+	if !strings.Contains(taxSQL, "ORDER BY ID ASC") {
+		t.Errorf("expected deterministic ORDER BY id ASC on currency_pending_taxes query, got SQL: %s", taxStmt.SQL.String())
+	}
+
+	var currencies []models.Currency
+	curStmt := lockForUpdate(dryDB).
+		Where("guild_id = ? AND user_id IN ?", guildID, userIDs).
+		Order("user_id ASC").
+		Find(&currencies).Statement
+	curSQL := strings.ToUpper(curStmt.SQL.String())
+	if !strings.Contains(curSQL, "FOR UPDATE") {
+		t.Errorf("expected FOR UPDATE on currencies query, got SQL: %s", curStmt.SQL.String())
+	}
+	if !strings.Contains(curSQL, "ORDER BY USER_ID ASC") {
+		t.Errorf("expected deterministic ORDER BY user_id ASC on currencies query, got SQL: %s", curStmt.SQL.String())
 	}
 }

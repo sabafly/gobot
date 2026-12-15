@@ -1,8 +1,11 @@
 package currency
 
 import (
+	"bytes"
 	"fmt"
 	"log/slog"
+	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -542,6 +545,13 @@ func determineGuildTaxesTx(tx *gorm.DB, cfg *models.CurrencyTaxConfig, now time.
 	return len(pendingRows), nil
 }
 
+func lockForUpdate(tx *gorm.DB) *gorm.DB {
+	if tx.Name() != "sqlite" {
+		return tx.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	return tx
+}
+
 func collectPendingTaxes(db *gorm.DB, pending []models.CurrencyPendingTax) (int, int, error) {
 	if len(pending) == 0 {
 		return 0, 0, nil
@@ -563,19 +573,48 @@ func collectPendingTaxes(db *gorm.DB, pending []models.CurrencyPendingTax) (int,
 			end := min(start+currencyBatchSize, len(guildTaxes))
 			chunk := guildTaxes[start:end]
 
-			userIDSet := make(map[snowflake.ID]struct{}, len(chunk))
-			userIDs := make([]snowflake.ID, 0, len(chunk))
+			chunkIDSet := make(map[uuid.UUID]struct{}, len(chunk))
+			chunkIDs := make([]uuid.UUID, 0, len(chunk))
 			for _, tax := range chunk {
-				if _, exists := userIDSet[tax.UserID]; !exists {
-					userIDSet[tax.UserID] = struct{}{}
-					userIDs = append(userIDs, tax.UserID)
+				if _, exists := chunkIDSet[tax.ID]; !exists {
+					chunkIDSet[tax.ID] = struct{}{}
+					chunkIDs = append(chunkIDs, tax.ID)
 				}
 			}
+			slices.SortFunc(chunkIDs, func(a, b uuid.UUID) int {
+				return bytes.Compare(a[:], b[:])
+			})
 
 			var chunkCollected, chunkExempted int
 			errTx := db.Transaction(func(tx *gorm.DB) error {
+				var lockedTaxes []models.CurrencyPendingTax
+				if err := lockForUpdate(tx).
+					Where("id IN ? AND collected = ? AND exempted = ?", chunkIDs, false, false).
+					Order("id ASC").
+					Find(&lockedTaxes).Error; err != nil {
+					return err
+				}
+				if len(lockedTaxes) == 0 {
+					return nil
+				}
+
+				lockedByID := make(map[uuid.UUID]models.CurrencyPendingTax, len(lockedTaxes))
+				userIDSet := make(map[snowflake.ID]struct{}, len(lockedTaxes))
+				userIDs := make([]snowflake.ID, 0, len(lockedTaxes))
+				for _, tax := range lockedTaxes {
+					lockedByID[tax.ID] = tax
+					if _, exists := userIDSet[tax.UserID]; !exists {
+						userIDSet[tax.UserID] = struct{}{}
+						userIDs = append(userIDs, tax.UserID)
+					}
+				}
+				slices.Sort(userIDs)
+
 				var currencies []models.Currency
-				if err := tx.Where("guild_id = ? AND user_id IN ?", guildID, userIDs).Find(&currencies).Error; err != nil {
+				if err := lockForUpdate(tx).
+					Where("guild_id = ? AND user_id IN ?", guildID, userIDs).
+					Order("user_id ASC").
+					Find(&currencies).Error; err != nil {
 					return err
 				}
 
@@ -584,11 +623,17 @@ func collectPendingTaxes(db *gorm.DB, pending []models.CurrencyPendingTax) (int,
 					balances[cur.UserID] = cur.Points
 				}
 
-				modified := make(map[snowflake.ID]struct{})
+				deductions := make(map[snowflake.ID]int64)
 				var collectedIDs []uuid.UUID
 				var exemptedIDs []uuid.UUID
 
-				for _, tax := range chunk {
+				for _, c := range chunk {
+					tax, ok := lockedByID[c.ID]
+					if !ok {
+						continue
+					}
+					delete(lockedByID, c.ID)
+
 					pts, exists := balances[tax.UserID]
 					if !exists {
 						exemptedIDs = append(exemptedIDs, tax.ID)
@@ -599,33 +644,46 @@ func collectPendingTaxes(db *gorm.DB, pending []models.CurrencyPendingTax) (int,
 						exemptedIDs = append(exemptedIDs, tax.ID)
 						chunkExempted++
 					} else {
-						pts -= tax.TaxAmount
-						if pts < 0 {
-							pts = 0
+						if tax.TaxAmount > 0 {
+							if pts > tax.TaxAmount {
+								pts -= tax.TaxAmount
+							} else {
+								pts = 0
+							}
+							balances[tax.UserID] = pts
+							if tax.TaxAmount > math.MaxInt64-deductions[tax.UserID] {
+								deductions[tax.UserID] = math.MaxInt64
+							} else {
+								deductions[tax.UserID] += tax.TaxAmount
+							}
 						}
-						balances[tax.UserID] = pts
-						modified[tax.UserID] = struct{}{}
 						collectedIDs = append(collectedIDs, tax.ID)
 						chunkCollected++
 					}
 				}
 
-				if len(modified) > 0 {
-					updatedCurrencies := make([]models.Currency, 0, len(modified))
+				if len(deductions) > 0 {
+					modifiedUserIDs := make([]snowflake.ID, 0, len(deductions))
+					var caseExpr strings.Builder
+					caseExpr.WriteString("CASE user_id")
+					caseArgs := make([]any, 0, len(deductions)*3)
 					for _, uid := range userIDs {
-						if _, ok := modified[uid]; ok {
-							updatedCurrencies = append(updatedCurrencies, models.Currency{
-								UserID:  uid,
-								GuildID: guildID,
-								Points:  balances[uid],
-							})
+						deduct, ok := deductions[uid]
+						if !ok || deduct <= 0 {
+							continue
 						}
+						modifiedUserIDs = append(modifiedUserIDs, uid)
+						caseExpr.WriteString(" WHEN ? THEN CASE WHEN points >= ? THEN points - ? ELSE 0 END")
+						caseArgs = append(caseArgs, uid, deduct, deduct)
 					}
-					if err := tx.Clauses(clause.OnConflict{
-						Columns:   []clause.Column{{Name: "user_id"}, {Name: "guild_id"}},
-						DoUpdates: clause.AssignmentColumns([]string{"points"}),
-					}).CreateInBatches(&updatedCurrencies, currencyBatchSize).Error; err != nil {
-						return err
+					caseExpr.WriteString(" ELSE points END")
+
+					if len(modifiedUserIDs) > 0 {
+						if err := tx.Model(&models.Currency{}).
+							Where("guild_id = ? AND user_id IN ?", guildID, modifiedUserIDs).
+							Update("points", gorm.Expr(caseExpr.String(), caseArgs...)).Error; err != nil {
+							return err
+						}
 					}
 				}
 
