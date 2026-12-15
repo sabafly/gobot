@@ -202,6 +202,7 @@ type Store interface {
 	GetThreadMirror(ctx context.Context, id uuid.UUID) (*ThreadMirror, error)
 	GetThreadMirrorByDiscordThread(ctx context.Context, discordThreadID snowflake.ID) (*ThreadMirror, error)
 	GetThreadMirrorByMountAndThread(ctx context.Context, mountID, threadID uuid.UUID) (*ThreadMirror, error)
+	GetThreadMirrorByThreadAndGuild(ctx context.Context, threadID uuid.UUID, guildID snowflake.ID) (*ThreadMirror, error)
 	ListThreadMirrorsByThread(ctx context.Context, threadID uuid.UUID) ([]ThreadMirror, error)
 	ListThreadMirrorsByMount(ctx context.Context, mountID uuid.UUID) ([]ThreadMirror, error)
 	UpdateThreadMirror(ctx context.Context, mirror *ThreadMirror) error
@@ -216,6 +217,7 @@ type Store interface {
 	GetPostMirrorByDiscordMessage(ctx context.Context, discordMessageID snowflake.ID) (*PostMirror, error)
 	GetPostMirrorByPostAndGuild(ctx context.Context, postID uuid.UUID, guildID snowflake.ID) (*PostMirror, error)
 	GetPostMirrorByResAndGuild(ctx context.Context, threadID uuid.UUID, resNumber uint32, guildID snowflake.ID) (*PostMirror, error)
+	ListPostMirrorsByResNumbersAndGuild(ctx context.Context, threadID uuid.UUID, resNumbers []uint32, guildID snowflake.ID) (map[uint32]PostMirror, error)
 	ListPostMirrorsByPost(ctx context.Context, postID uuid.UUID) ([]PostMirror, error)
 
 	// Anchor forward references
