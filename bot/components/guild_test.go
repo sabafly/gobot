@@ -18,6 +18,7 @@ import (
 	"github.com/sabafly/gobot/database"
 	"github.com/sabafly/gobot/database/models"
 	"github.com/sabafly/gobot/internal/i18n"
+	"github.com/sabafly/gobot/internal/permissions"
 )
 
 func createSQLiteTable(db *gorm.DB, model any) error {
@@ -260,5 +261,105 @@ func TestGuildLocaleOverride_And_ResolvePriority(t *testing.T) {
 	}
 	if preserved.Name != "CachedGuild" || !preserved.BumpEnabled || preserved.LocaleOverride != discord.LocaleEnglishUS {
 		t.Fatalf("expected atomic upsert to preserve Name/BumpEnabled, got %+v", preserved)
+	}
+}
+
+func TestGuildCreateAndInitializeGuild_InitializePermissionsMap(t *testing.T) {
+	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed to open sqlite DB: %v", err)
+	}
+	for _, model := range []any{&models.User{}, &models.Guild{}} {
+		if err := createSQLiteTable(gdb, model); err != nil {
+			t.Fatalf("failed to create table for %T: %v", model, err)
+		}
+	}
+
+	ctx := context.Background()
+	c := components.New(ctx, components.Config{}, &database.DB{DB: gdb})
+	ownerID := snowflake.ID(90001)
+
+	if err := gdb.Create(&models.User{ID: ownerID, Name: "Owner"}).Error; err != nil {
+		t.Fatalf("failed to create owner: %v", err)
+	}
+
+	// 1. GuildCreate initializes Permissions to an empty map and persists "{}".
+	guildID1 := snowflake.ID(91001)
+	created, err := c.GuildCreate(ctx, ownerID, &discord.Guild{
+		ID:      guildID1,
+		Name:    "CreatedGuild",
+		OwnerID: ownerID,
+	})
+	if err != nil {
+		t.Fatalf("GuildCreate failed: %v", err)
+	}
+	if created.Permissions == nil {
+		t.Fatal("expected GuildCreate to return non-nil Permissions map")
+	}
+
+	var rawPerms string
+	if err := gdb.Raw("SELECT permissions FROM guilds WHERE id = ?", guildID1).Scan(&rawPerms).Error; err != nil {
+		t.Fatalf("failed to query raw permissions for GuildCreate: %v", err)
+	}
+	if rawPerms != "{}" {
+		t.Fatalf("expected raw permissions '{}' after GuildCreate, got %q", rawPerms)
+	}
+
+	reloaded1, err := c.GuildCreateID(ctx, guildID1)
+	if err != nil {
+		t.Fatalf("GuildCreateID failed: %v", err)
+	}
+	if reloaded1.Permissions == nil {
+		t.Fatal("expected reloaded guild from GuildCreate to have non-nil Permissions map")
+	}
+
+	// 2. InitializeGuild initializes Permissions to an empty map and persists "{}".
+	guildID2 := snowflake.ID(91002)
+	if err := c.InitializeGuild(ctx, discord.Guild{
+		ID:      guildID2,
+		OwnerID: ownerID,
+	}); err != nil {
+		t.Fatalf("InitializeGuild failed: %v", err)
+	}
+
+	rawPerms = ""
+	if err := gdb.Raw("SELECT permissions FROM guilds WHERE id = ?", guildID2).Scan(&rawPerms).Error; err != nil {
+		t.Fatalf("failed to query raw permissions for InitializeGuild: %v", err)
+	}
+	if rawPerms != "{}" {
+		t.Fatalf("expected raw permissions '{}' after InitializeGuild, got %q", rawPerms)
+	}
+
+	reloaded2, err := c.GuildCreateID(ctx, guildID2)
+	if err != nil {
+		t.Fatalf("GuildCreateID failed for guild2: %v", err)
+	}
+	if reloaded2.Permissions == nil {
+		t.Fatal("expected reloaded guild from InitializeGuild to have non-nil Permissions map")
+	}
+
+	// 3. InitializeGuild on an existing guild with populated permissions succeeds and preserves them.
+	roleID := snowflake.ID(92001)
+	var rolePerm permissions.Permission
+	rolePerm.Set("permission.check", true)
+	if err := gdb.Model(&models.Guild{}).Where("id = ?", guildID2).Select("permissions").Updates(&models.Guild{
+		Permissions: map[snowflake.ID]permissions.Permission{
+			roleID: rolePerm,
+		},
+	}).Error; err != nil {
+		t.Fatalf("failed to seed permissions: %v", err)
+	}
+	if err := c.InitializeGuild(ctx, discord.Guild{
+		ID:      guildID2,
+		OwnerID: ownerID,
+	}); err != nil {
+		t.Fatalf("InitializeGuild on existing guild with permissions failed: %v", err)
+	}
+	reloaded2, err = c.GuildCreateID(ctx, guildID2)
+	if err != nil {
+		t.Fatalf("GuildCreateID failed after re-init: %v", err)
+	}
+	if !reloaded2.Permissions[roleID].Enabled("permission.check") {
+		t.Fatalf("expected existing role permission to be preserved, got %+v", reloaded2.Permissions)
 	}
 }

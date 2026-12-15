@@ -1,12 +1,17 @@
-package message_test
+package message
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,9 +26,7 @@ import (
 	"github.com/disgoorg/snowflake/v2"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
-	"gorm.io/gorm/schema"
 
-	msgcmd "github.com/sabafly/gobot/bot/commands/message"
 	"github.com/sabafly/gobot/bot/components"
 	"github.com/sabafly/gobot/database"
 	"github.com/sabafly/gobot/database/models"
@@ -31,821 +34,910 @@ import (
 	"github.com/sabafly/gobot/internal/i18n"
 )
 
-var loadLocalesOnce sync.Once
+type pinMockServer struct {
+	server *httptest.Server
+	client *bot.Client
 
-func ensureLocales(tb testing.TB) {
-	tb.Helper()
-	loadLocalesOnce.Do(func() {
-		if err := i18n.LoadLocales(filepath.Join("..", "..", "..", "locales")); err != nil {
-			tb.Fatalf("failed to load locales: %v", err)
-		}
-	})
+	mu               sync.Mutex
+	requests         []capturedRequest
+	activeMessages   map[snowflake.ID]bool
+	deletedMessages  []snowflake.ID
+	duplicateDeletes []snowflake.ID
+	nextMsgID        atomic.Int64
+
+	webhookGetStatus int
+	onDeleteMessage  func(msgID snowflake.ID)
+	onSendWebhook    func(msgID snowflake.ID)
 }
 
-type roundTripFunc func(*http.Request) (*http.Response, error)
+func newPinTestEnv(t *testing.T, guildID, channelID, webhookID snowflake.ID) (*components.Components, *gorm.DB, *pinMockServer) {
+	t.Helper()
 
-func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
-	return f(r)
-}
-
-func jsonHTTPResponse(status int, body string) *http.Response {
-	return &http.Response{
-		StatusCode: status,
-		Status:     fmt.Sprintf("%d %s", status, http.StatusText(status)),
-		Header: http.Header{
-			"Content-Type": []string{"application/json"},
-		},
-		Body: io.NopCloser(strings.NewReader(body)),
+	if err := i18n.LoadLocales(filepath.Join("..", "..", "..", "locales")); err != nil {
+		t.Fatalf("failed to load locales: %v", err)
 	}
-}
 
-func createSQLiteTable(db *gorm.DB, model any) error {
-	stmt := &gorm.Statement{DB: db}
-	if err := stmt.Parse(model); err != nil {
-		return err
-	}
-	tableName := stmt.Schema.Table
-	var columns []string
-	var pks []string
-	for _, field := range stmt.Schema.Fields {
-		if field.DBName == "" {
-			continue
-		}
-		colType := "TEXT"
-		switch field.GORMDataType {
-		case schema.Int, schema.Uint, schema.Bool:
-			colType = "INTEGER"
-		case schema.Float:
-			colType = "REAL"
-		case schema.Time:
-			colType = "DATETIME"
-		}
-		if field.PrimaryKey {
-			pks = append(pks, fmt.Sprintf("`%s`", field.DBName))
-		}
-		columns = append(columns, fmt.Sprintf("`%s` %s", field.DBName, colType))
-	}
-	var pkConstraint string
-	if len(pks) > 0 {
-		pkConstraint = fmt.Sprintf(", PRIMARY KEY (%s)", strings.Join(pks, ", "))
-	}
-	query := fmt.Sprintf("CREATE TABLE `%s` (%s%s)", tableName, strings.Join(columns, ", "), pkConstraint)
-	return db.Exec(query).Error
-}
-
-func newTestComponents(tb testing.TB) (*components.Components, *gorm.DB) {
-	tb.Helper()
-	ensureLocales(tb)
-
-	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	dsn := fmt.Sprintf("file:%s?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))
+	gdb, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
 	if err != nil {
-		tb.Fatalf("failed to open sqlite DB: %v", err)
+		t.Fatalf("failed to open sqlite db: %v", err)
 	}
-	// Limit SQLite in-memory connection pool to 1 so concurrent goroutines share the same in-memory DB.
 	sqlDB, err := gdb.DB()
 	if err != nil {
-		tb.Fatalf("failed to get sql.DB: %v", err)
+		t.Fatalf("failed to get sql.DB: %v", err)
 	}
 	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() {
+		_ = sqlDB.Close()
+	})
 
-	for _, model := range []any{&models.Guild{}, &models.User{}, &models.MessagePin{}, &models.WordSuffix{}} {
+	for _, model := range []any{
+		&models.Guild{},
+		&models.User{},
+		&models.Member{},
+		&models.WordSuffix{},
+		&models.MessagePin{},
+		&models.MessageRemind{},
+	} {
 		if err := createSQLiteTable(gdb, model); err != nil {
-			tb.Fatalf("failed to create table for %T: %v", model, err)
+			t.Fatalf("failed to create table for %T: %v", model, err)
 		}
 	}
 
-	c := components.New(context.Background(), components.Config{}, &database.DB{DB: gdb})
-	return c, gdb
-}
+	if err := gdb.Create(&models.Guild{
+		ID:     guildID,
+		Name:   "test-guild",
+		Locale: discord.LocaleEnglishUS,
+	}).Error; err != nil {
+		t.Fatalf("failed to seed guild: %v", err)
+	}
 
-func newMockClient(appID snowflake.ID, rt http.RoundTripper) *bot.Client {
-	restClient := rest.New(rest.NewClient(
-		"Bot test-token",
-		rest.WithHTTPClient(&http.Client{Transport: rt}),
-		rest.WithRateLimiter(rest.NewNoopRateLimiter()),
-	))
-	return &bot.Client{
-		ApplicationID: appID,
+	botAppID := snowflake.ID(100)
+	discordutil.InvalidateWebhookCache(botAppID, channelID)
+	t.Cleanup(func() {
+		discordutil.InvalidateWebhookCache(botAppID, channelID)
+	})
+	m := &pinMockServer{
+		activeMessages:   make(map[snowflake.ID]bool),
+		webhookGetStatus: http.StatusOK,
+	}
+	m.nextMsgID.Store(1000)
+
+	m.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		m.mu.Lock()
+		m.requests = append(m.requests, capturedRequest{
+			Method: r.Method,
+			Path:   r.URL.Path,
+			Body:   body,
+		})
+		webhookGetStatus := m.webhookGetStatus
+		onDelete := m.onDeleteMessage
+		onSend := m.onSendWebhook
+		m.mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, fmt.Sprintf("/channels/%d", channelID)):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":       channelID.String(),
+				"type":     int(discord.ChannelTypeGuildText),
+				"guild_id": guildID.String(),
+				"name":     "general",
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, fmt.Sprintf("/channels/%d/webhooks", channelID)):
+			if webhookGetStatus != http.StatusOK {
+				w.WriteHeader(webhookGetStatus)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code":    50013,
+					"message": "Missing Permissions",
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{
+					"id":         webhookID.String(),
+					"type":       int(discord.WebhookTypeIncoming),
+					"channel_id": channelID.String(),
+					"guild_id":   guildID.String(),
+					"name":       "gobot",
+					"token":      "mock-webhook-token",
+					"user": map[string]any{
+						"id":       botAppID.String(),
+						"username": "gobot",
+					},
+				},
+			})
+		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, fmt.Sprintf("/channels/%d/messages/", channelID)):
+			parts := strings.Split(r.URL.Path, "/")
+			idVal, _ := strconv.ParseUint(parts[len(parts)-1], 10, 64)
+			msgID := snowflake.ID(idVal)
+			if onDelete != nil {
+				onDelete(msgID)
+			}
+			m.mu.Lock()
+			if m.activeMessages[msgID] {
+				delete(m.activeMessages, msgID)
+			} else {
+				m.duplicateDeletes = append(m.duplicateDeletes, msgID)
+			}
+			m.deletedMessages = append(m.deletedMessages, msgID)
+			m.mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, "/users/@me/guilds/"):
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/interactions/") && strings.HasSuffix(r.URL.Path, "/callback"):
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/webhooks/"):
+			newID := snowflake.ID(m.nextMsgID.Add(1))
+			if onSend != nil {
+				onSend(newID)
+			}
+			m.mu.Lock()
+			m.activeMessages[newID] = true
+			m.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":         newID.String(),
+				"channel_id": channelID.String(),
+				"content":    "ok",
+			})
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	t.Cleanup(m.server.Close)
+
+	targetURL, err := url.Parse(m.server.URL)
+	if err != nil {
+		t.Fatalf("failed to parse mock server url: %v", err)
+	}
+	httpClient := &http.Client{
+		Transport: &rewriteTransport{
+			target: targetURL,
+			base:   http.DefaultTransport,
+		},
+	}
+
+	restClient := rest.New(rest.NewClient("Bot test-token", rest.WithHTTPClient(httpClient)))
+	m.client = &bot.Client{
+		ApplicationID: botAppID,
 		Rest:          restClient,
-		Caches:        cache.New(cache.WithCaches(cache.FlagsAll)),
+		Caches:        cache.New(),
 	}
+
+	comp := components.New(context.Background(), components.Config{}, &database.DB{DB: gdb})
+	return comp, gdb, m
 }
 
-func makeGuildTextChannel(tb testing.TB, guildID, channelID snowflake.ID) discord.GuildTextChannel {
-	tb.Helper()
-	var ch discord.GuildTextChannel
-	data := fmt.Sprintf(`{"id":"%s","type":%d,"guild_id":"%s","name":"general"}`, channelID, discord.ChannelTypeGuildText, guildID)
-	if err := json.Unmarshal([]byte(data), &ch); err != nil {
-		tb.Fatalf("failed to unmarshal GuildTextChannel: %v", err)
+func (m *pinMockServer) countRequests(method, pathSubstring string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	count := 0
+	for _, r := range m.requests {
+		if r.Method == method && strings.Contains(r.Path, pathSubstring) {
+			count++
+		}
 	}
-	return ch
+	return count
 }
 
-func incomingWebhookJSON(webhookID, channelID, appID snowflake.ID, token string) string {
-	return fmt.Sprintf(
-		`{"id":"%s","type":1,"channel_id":"%s","name":"gobot","token":"%s","user":{"id":"%s","username":"gobot","discriminator":"0000","bot":true}}`,
-		webhookID, channelID, token, appID,
-	)
-}
-
-func newGuildMessageCreateEvent(client *bot.Client, guildID, channelID, messageID snowflake.ID, author discord.User, content string, webhookID *snowflake.ID) *events.GuildMessageCreate {
+func newGuildMessageCreateEvent(client *bot.Client, guildID, channelID, messageID, authorID snowflake.ID) *events.GuildMessageCreate {
 	return &events.GuildMessageCreate{
 		GenericGuildMessage: &events.GenericGuildMessage{
 			GenericEvent: events.NewGenericEvent(client, 0, 0),
+			GuildID:      guildID,
+			ChannelID:    channelID,
 			MessageID:    messageID,
 			Message: discord.Message{
 				ID:        messageID,
 				ChannelID: channelID,
-				GuildID:   &guildID,
-				Author:    author,
-				Content:   content,
 				Type:      discord.MessageTypeDefault,
-				WebhookID: webhookID,
+				Content:   "hello",
+				Author: discord.User{
+					ID:       authorID,
+					Username: "tester",
+				},
 			},
-			ChannelID: channelID,
-			GuildID:   guildID,
 		},
 	}
 }
 
-func TestMessagePinRepostOrderAndCacheReuse(t *testing.T) {
-	const (
-		appID     = snowflake.ID(50001)
-		guildID   = snowflake.ID(60001)
-		channelID = snowflake.ID(70001)
-		webhookID = snowflake.ID(80001)
-		initialID = snowflake.ID(90001)
-		repost1ID = snowflake.ID(90002)
-		repost2ID = snowflake.ID(90003)
-	)
-	t.Cleanup(func() { discordutil.InvalidateWebhookCache(appID, channelID) })
-	discordutil.InvalidateWebhookCache(appID, channelID)
-
-	c, gdb := newTestComponents(t)
-	if err := gdb.Create(&models.Guild{ID: guildID, Name: "TestGuild", Locale: discord.LocaleEnglishUS}).Error; err != nil {
-		t.Fatalf("failed to create guild: %v", err)
+func newPinDeleteInteractionEvent(t *testing.T, client *bot.Client, guildID, channelID, userID snowflake.ID) *events.ApplicationCommandInteractionCreate {
+	t.Helper()
+	raw := fmt.Sprintf(`{
+		"id": "7100",
+		"application_id": "100",
+		"type": 2,
+		"token": "tok-pin-delete",
+		"version": 1,
+		"guild_id": "%d",
+		"channel": {"id": "%d", "type": 0},
+		"locale": "en-US",
+		"member": {"user": {"id": "%d", "username": "mod"}},
+		"data": {
+			"id": "8100",
+			"name": "message",
+			"type": 1,
+			"options": [{
+				"name": "pin",
+				"type": 2,
+				"options": [{"name": "delete", "type": 1}]
+			}]
+		}
+	}`, guildID, channelID, userID)
+	var inter discord.ApplicationCommandInteraction
+	if err := json.Unmarshal([]byte(raw), &inter); err != nil {
+		t.Fatalf("failed to unmarshal pin delete interaction: %v", err)
 	}
-	beforeID := initialID
+	return &events.ApplicationCommandInteractionCreate{
+		GenericEvent:                  events.NewGenericEvent(client, 0, 0),
+		ApplicationCommandInteraction: inter,
+		Respond: func(respType discord.InteractionResponseType, data discord.InteractionResponseData, opts ...rest.RequestOpt) error {
+			return client.Rest.CreateInteractionResponse(inter.ID(), inter.Token(), discord.InteractionResponse{
+				Type: respType,
+				Data: data,
+			}, opts...)
+		},
+	}
+}
+
+func newPinCreateModalEvent(t *testing.T, client *bot.Client, guildID, channelID, userID snowflake.ID, content string) *events.ModalSubmitInteractionCreate {
+	t.Helper()
+	raw := fmt.Sprintf(`{
+		"id": "7200",
+		"application_id": "100",
+		"type": 5,
+		"token": "tok-pin-create",
+		"version": 1,
+		"guild_id": "%d",
+		"channel": {"id": "%d", "type": 0},
+		"locale": "en-US",
+		"member": {"user": {"id": "%d", "username": "mod"}},
+		"data": {
+			"custom_id": "message:pin_create_modal",
+			"components": [{
+				"type": 1,
+				"components": [{
+					"type": 4,
+					"custom_id": "content",
+					"value": %q
+				}]
+			}]
+		}
+	}`, guildID, channelID, userID, content)
+	var inter discord.ModalSubmitInteraction
+	if err := json.Unmarshal([]byte(raw), &inter); err != nil {
+		t.Fatalf("failed to unmarshal modal interaction: %v", err)
+	}
+	return &events.ModalSubmitInteractionCreate{
+		GenericEvent:           events.NewGenericEvent(client, 0, 0),
+		ModalSubmitInteraction: inter,
+		Respond: func(respType discord.InteractionResponseType, data discord.InteractionResponseData, opts ...rest.RequestOpt) error {
+			return client.Rest.CreateInteractionResponse(inter.ID(), inter.Token(), discord.InteractionResponse{
+				Type: respType,
+				Data: data,
+			}, opts...)
+		},
+	}
+}
+
+func TestMessagePin_403DoesNotLeaveGuild(t *testing.T) {
+	guildID := snowflake.ID(200)
+	channelID := snowflake.ID(300)
+	webhookID := snowflake.ID(400)
+	userID := snowflake.ID(500)
+
+	comp, gdb, mock := newPinTestEnv(t, guildID, channelID, webhookID)
+	cmd := Command(comp)
+
+	beforeID := snowflake.ID(1000)
 	if err := gdb.Create(&models.MessagePin{
 		GuildID:   guildID,
 		ChannelID: channelID,
-		Content:   "pinned notice",
+		Content:   "sticky",
 		BeforeID:  &beforeID,
 	}).Error; err != nil {
-		t.Fatalf("failed to create pin: %v", err)
+		t.Fatalf("failed to seed pin: %v", err)
 	}
 
-	var (
-		mu               sync.Mutex
-		ops              []string
-		getWebhooksCalls atomic.Int32
-		sendSeq          atomic.Int32
-	)
-	client := newMockClient(appID, roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		switch {
-		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, fmt.Sprintf("/channels/%s/webhooks", channelID)):
-			getWebhooksCalls.Add(1)
-			mu.Lock()
-			ops = append(ops, "get_webhooks")
-			mu.Unlock()
-			return jsonHTTPResponse(http.StatusOK, "["+incomingWebhookJSON(webhookID, channelID, appID, "pin-tok")+"]"), nil
-		case r.Method == http.MethodDelete && strings.Contains(r.URL.Path, fmt.Sprintf("/channels/%s/messages/", channelID)):
-			parts := strings.Split(r.URL.Path, "/")
-			mu.Lock()
-			ops = append(ops, "delete:"+parts[len(parts)-1])
-			mu.Unlock()
-			return jsonHTTPResponse(http.StatusNoContent, ""), nil
-		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, fmt.Sprintf("/webhooks/%s/pin-tok", webhookID)):
-			n := sendSeq.Add(1)
-			newID := repost1ID
-			if n == 2 {
-				newID = repost2ID
+	mock.mu.Lock()
+	mock.webhookGetStatus = http.StatusForbidden
+	mock.mu.Unlock()
+
+	var logBuf bytes.Buffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() {
+		slog.SetDefault(prevLogger)
+	})
+
+	ev := newGuildMessageCreateEvent(mock.client, guildID, channelID, snowflake.ID(9001), userID)
+	if err := cmd.EventHandler(comp, ev); err != nil {
+		t.Fatalf("expected nil error on HTTP 403 webhook lookup, got: %v", err)
+	}
+
+	if leaveCalls := mock.countRequests(http.MethodDelete, "/users/@me/guilds/"); leaveCalls != 0 {
+		t.Fatalf("expected 0 LeaveGuild calls on HTTP 403, got %d", leaveCalls)
+	}
+
+	if sendCalls := mock.countRequests(http.MethodPost, "/webhooks/"); sendCalls != 0 {
+		t.Fatalf("expected 0 webhook sends on HTTP 403, got %d", sendCalls)
+	}
+
+	var guildCount int64
+	if err := gdb.Model(&models.Guild{}).Where("id = ?", guildID).Count(&guildCount).Error; err != nil {
+		t.Fatalf("failed to count guild: %v", err)
+	}
+	if guildCount != 1 {
+		t.Fatalf("expected guild record to remain intact, got count=%d", guildCount)
+	}
+
+	var pin models.MessagePin
+	if err := gdb.Where("guild_id = ? AND channel_id = ?", guildID, channelID).First(&pin).Error; err != nil {
+		t.Fatalf("expected pin record to remain intact, got error: %v", err)
+	}
+	if pin.BeforeID == nil || *pin.BeforeID != beforeID {
+		t.Fatalf("expected pin BeforeID to remain %d, got %v", beforeID, pin.BeforeID)
+	}
+
+	logged := logBuf.String()
+	if !strings.Contains(logged, "level=WARN") ||
+		!strings.Contains(logged, fmt.Sprintf("guild_id=%d", guildID)) ||
+		!strings.Contains(logged, fmt.Sprintf("channel_id=%d", channelID)) {
+		t.Fatalf("expected structured warning log with guild_id and channel_id, got: %s", logged)
+	}
+}
+
+func TestMessagePin_SingleWebhookLookupPerRepost(t *testing.T) {
+	guildID := snowflake.ID(200)
+	channelID := snowflake.ID(300)
+	webhookID := snowflake.ID(400)
+	userID := snowflake.ID(500)
+
+	comp, gdb, mock := newPinTestEnv(t, guildID, channelID, webhookID)
+	cmd := Command(comp)
+
+	beforeID := snowflake.ID(1000)
+	mock.activeMessages[beforeID] = true
+	if err := gdb.Create(&models.MessagePin{
+		GuildID:   guildID,
+		ChannelID: channelID,
+		Content:   "sticky",
+		BeforeID:  &beforeID,
+	}).Error; err != nil {
+		t.Fatalf("failed to seed pin: %v", err)
+	}
+
+	ev := newGuildMessageCreateEvent(mock.client, guildID, channelID, snowflake.ID(9001), userID)
+	if err := cmd.EventHandler(comp, ev); err != nil {
+		t.Fatalf("EventHandler failed: %v", err)
+	}
+
+	webhookGets := mock.countRequests(http.MethodGet, fmt.Sprintf("/channels/%d/webhooks", channelID))
+	if webhookGets != 1 {
+		t.Fatalf("expected exactly 1 GET /webhooks call per repost, got %d", webhookGets)
+	}
+}
+
+func TestMessagePin_ConcurrentGuildMessageCreate_NoDuplicateSticky(t *testing.T) {
+	guildID := snowflake.ID(200)
+	channelID := snowflake.ID(300)
+	webhookID := snowflake.ID(400)
+	userID := snowflake.ID(500)
+
+	comp, gdb, mock := newPinTestEnv(t, guildID, channelID, webhookID)
+	cmd := Command(comp)
+
+	beforeID := snowflake.ID(1000)
+	mock.activeMessages[beforeID] = true
+	if err := gdb.Create(&models.User{
+		ID:   userID,
+		Name: "tester",
+	}).Error; err != nil {
+		t.Fatalf("failed to seed user: %v", err)
+	}
+	if err := gdb.Create(&models.MessagePin{
+		GuildID:   guildID,
+		ChannelID: channelID,
+		Content:   "sticky",
+		BeforeID:  &beforeID,
+	}).Error; err != nil {
+		t.Fatalf("failed to seed pin: %v", err)
+	}
+
+	mock.mu.Lock()
+	mock.onDeleteMessage = func(_ snowflake.ID) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	mock.onSendWebhook = func(_ snowflake.ID) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	mock.mu.Unlock()
+
+	const workers = 5
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			ev := newGuildMessageCreateEvent(mock.client, guildID, channelID, snowflake.ID(9100+idx), userID)
+			if err := cmd.EventHandler(comp, ev); err != nil {
+				errCh <- err
 			}
-			mu.Lock()
-			ops = append(ops, "send:"+newID.String())
-			mu.Unlock()
-			return jsonHTTPResponse(http.StatusOK, fmt.Sprintf(`{"id":"%s","channel_id":"%s","content":"pinned notice"}`, newID, channelID)), nil
-		default:
-			return jsonHTTPResponse(http.StatusNotFound, `{"code":0,"message":"unexpected"}`), nil
-		}
-	}))
-	client.Caches.AddChannel(makeGuildTextChannel(t, guildID, channelID))
-
-	cmd := msgcmd.Command(c)
-	botUser := discord.User{ID: snowflake.ID(111), Username: "someone", Bot: true}
-
-	if err := cmd.EventHandler(c, newGuildMessageCreateEvent(client, guildID, channelID, snowflake.ID(91001), botUser, "msg1", nil)); err != nil {
-		t.Fatalf("first GuildMessageCreate failed: %v", err)
-	}
-	if err := cmd.EventHandler(c, newGuildMessageCreateEvent(client, guildID, channelID, snowflake.ID(91002), botUser, "msg2", nil)); err != nil {
-		t.Fatalf("second GuildMessageCreate failed: %v", err)
+		}(i)
 	}
 
-	if got := getWebhooksCalls.Load(); got != 1 {
-		t.Fatalf("expected 1 GetWebhooks call across 2 reposts, got %d", got)
+	close(start)
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Fatalf("concurrent GuildMessageCreate failed: %v", err)
 	}
 
-	wantOps := []string{
-		"get_webhooks",
-		"delete:" + initialID.String(),
-		"send:" + repost1ID.String(),
-		"delete:" + repost1ID.String(),
-		"send:" + repost2ID.String(),
+	var pin models.MessagePin
+	if err := gdb.Where("guild_id = ? AND channel_id = ?", guildID, channelID).First(&pin).Error; err != nil {
+		t.Fatalf("failed to load pin: %v", err)
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	if len(ops) != len(wantOps) {
-		t.Fatalf("expected ops %v, got %v", wantOps, ops)
-	}
-	for i := range wantOps {
-		if ops[i] != wantOps[i] {
-			t.Fatalf("op[%d] = %q, want %q (all ops: %v)", i, ops[i], wantOps[i], ops)
-		}
+	if pin.BeforeID == nil {
+		t.Fatalf("expected non-nil BeforeID")
 	}
 
-	var stored models.MessagePin
-	if err := gdb.Where("channel_id = ?", channelID).First(&stored).Error; err != nil {
-		t.Fatalf("failed to reload pin: %v", err)
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	if len(mock.duplicateDeletes) != 0 {
+		t.Fatalf("expected no duplicate deletes of stale BeforeID, got %v", mock.duplicateDeletes)
 	}
-	if stored.BeforeID == nil || *stored.BeforeID != repost2ID {
-		t.Fatalf("expected BeforeID %s, got %v", repost2ID, stored.BeforeID)
+	if len(mock.activeMessages) != 1 {
+		t.Fatalf("expected exactly 1 active sticky message, got %d: %v", len(mock.activeMessages), mock.activeMessages)
+	}
+	if !mock.activeMessages[*pin.BeforeID] {
+		t.Fatalf("expected active sticky message to match DB BeforeID %d, active=%v", *pin.BeforeID, mock.activeMessages)
+	}
+	if len(pin.RateLimit.Limit) < 2 {
+		t.Fatalf("expected RateLimit timestamps to be persisted, got %d entries", len(pin.RateLimit.Limit))
 	}
 }
 
-func TestMessagePinReloadsUnderLockWhenDeleted(t *testing.T) {
-	const (
-		appID     = snowflake.ID(50002)
-		guildID   = snowflake.ID(60002)
-		channelID = snowflake.ID(70002)
-		webhookID = snowflake.ID(80002)
-		initialID = snowflake.ID(90010)
-	)
-	t.Cleanup(func() { discordutil.InvalidateWebhookCache(appID, channelID) })
-	discordutil.InvalidateWebhookCache(appID, channelID)
+func TestMessagePin_DeleteDuringConcurrentMessageCreate_NoResurrection(t *testing.T) {
+	t.Run("delete_acquires_lock_before_waiting_message_create", func(t *testing.T) {
+		guildID := snowflake.ID(200)
+		channelID := snowflake.ID(300)
+		webhookID := snowflake.ID(400)
+		userID := snowflake.ID(500)
 
-	c, gdb := newTestComponents(t)
-	if err := gdb.Create(&models.Guild{ID: guildID, Name: "TestGuild", Locale: discord.LocaleEnglishUS}).Error; err != nil {
-		t.Fatalf("failed to create guild: %v", err)
-	}
-	beforeID := initialID
-	if err := gdb.Create(&models.MessagePin{
-		GuildID:   guildID,
-		ChannelID: channelID,
-		Content:   "pinned notice",
-		BeforeID:  &beforeID,
-	}).Error; err != nil {
-		t.Fatalf("failed to create pin: %v", err)
-	}
+		comp, gdb, mock := newPinTestEnv(t, guildID, channelID, webhookID)
+		cmd := Command(comp)
 
-	webhookFetched := make(chan struct{})
-	var (
-		deleteCalls atomic.Int32
-		sendCalls   atomic.Int32
-	)
-	client := newMockClient(appID, roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		switch {
-		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, fmt.Sprintf("/channels/%s/webhooks", channelID)):
-			close(webhookFetched)
-			return jsonHTTPResponse(http.StatusOK, "["+incomingWebhookJSON(webhookID, channelID, appID, "pin-tok")+"]"), nil
-		case r.Method == http.MethodDelete:
-			deleteCalls.Add(1)
-			return jsonHTTPResponse(http.StatusNoContent, ""), nil
-		case r.Method == http.MethodPost:
-			sendCalls.Add(1)
-			return jsonHTTPResponse(http.StatusOK, fmt.Sprintf(`{"id":"99999","channel_id":"%s"}`, channelID)), nil
-		default:
-			return jsonHTTPResponse(http.StatusNotFound, `{"code":0,"message":"unexpected"}`), nil
-		}
-	}))
-	client.Caches.AddChannel(makeGuildTextChannel(t, guildID, channelID))
-
-	// Hold the message_pin mutex before invoking the handler.
-	pinMu := c.GetLock("message_pin").Mutex(channelID)
-	pinMu.Lock()
-
-	cmd := msgcmd.Command(c)
-	done := make(chan error, 1)
-	go func() {
-		err := cmd.EventHandler(c, newGuildMessageCreateEvent(
-			client, guildID, channelID, snowflake.ID(91010),
-			discord.User{ID: snowflake.ID(112), Bot: true}, "hello", nil,
-		))
-		if err != nil {
-			done <- err
-			return
-		}
-		done <- nil
-	}()
-
-	// Webhook resolution must complete while the mutex is still held!
-	select {
-	case <-webhookFetched:
-	case <-time.After(2 * time.Second):
-		pinMu.Unlock()
-		t.Fatal("timed out waiting for GetWebhookMessenger to run outside message_pin mutex")
-	}
-
-	// Delete the pin while the handler is waiting to acquire the mutex.
-	if err := gdb.Where("channel_id = ?", channelID).Delete(&models.MessagePin{}).Error; err != nil {
-		pinMu.Unlock()
-		t.Fatalf("failed to delete pin: %v", err)
-	}
-	pinMu.Unlock()
-
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("handler returned unexpected error: %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for handler to finish")
-	}
-
-	if got := deleteCalls.Load(); got != 0 {
-		t.Fatalf("expected 0 DeleteMessage calls after pin deletion, got %d", got)
-	}
-	if got := sendCalls.Load(); got != 0 {
-		t.Fatalf("expected 0 SendWebhook calls after pin deletion, got %d", got)
-	}
-}
-
-func TestMessagePinSelfWebhookSkipsWithoutLocking(t *testing.T) {
-	const (
-		appID     = snowflake.ID(50003)
-		guildID   = snowflake.ID(60003)
-		channelID = snowflake.ID(70003)
-		webhookID = snowflake.ID(80003)
-	)
-	t.Cleanup(func() { discordutil.InvalidateWebhookCache(appID, channelID) })
-	discordutil.InvalidateWebhookCache(appID, channelID)
-
-	c, gdb := newTestComponents(t)
-	if err := gdb.Create(&models.Guild{ID: guildID, Name: "TestGuild"}).Error; err != nil {
-		t.Fatalf("failed to create guild: %v", err)
-	}
-	if err := gdb.Create(&models.MessagePin{GuildID: guildID, ChannelID: channelID, Content: "pin"}).Error; err != nil {
-		t.Fatalf("failed to create pin: %v", err)
-	}
-
-	client := newMockClient(appID, roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, fmt.Sprintf("/channels/%s/webhooks", channelID)) {
-			return jsonHTTPResponse(http.StatusOK, "["+incomingWebhookJSON(webhookID, channelID, appID, "pin-tok")+"]"), nil
-		}
-		return jsonHTTPResponse(http.StatusNotFound, `{"code":0,"message":"unexpected"}`), nil
-	}))
-	client.Caches.AddChannel(makeGuildTextChannel(t, guildID, channelID))
-
-	// Lock the channel mutex for the entire test; self-webhook event must NOT deadlock.
-	pinMu := c.GetLock("message_pin").Mutex(channelID)
-	pinMu.Lock()
-	defer pinMu.Unlock()
-
-	whID := webhookID
-	cmd := msgcmd.Command(c)
-	done := make(chan error, 1)
-	go func() {
-		err := cmd.EventHandler(c, newGuildMessageCreateEvent(
-			client, guildID, channelID, snowflake.ID(91020),
-			discord.User{ID: webhookID, Bot: true}, "pin", &whID,
-		))
-		if err != nil {
-			done <- err
-			return
-		}
-		done <- nil
-	}()
-
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("expected nil error for self-webhook message, got %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("self-webhook message blocked on message_pin mutex")
-	}
-}
-
-func TestMessagePinForbiddenLeavesGuildWithoutLocking(t *testing.T) {
-	const (
-		appID     = snowflake.ID(50004)
-		guildID   = snowflake.ID(60004)
-		channelID = snowflake.ID(70004)
-	)
-	t.Cleanup(func() { discordutil.InvalidateWebhookCache(appID, channelID) })
-	discordutil.InvalidateWebhookCache(appID, channelID)
-
-	c, gdb := newTestComponents(t)
-	if err := gdb.Create(&models.Guild{ID: guildID, Name: "TestGuild"}).Error; err != nil {
-		t.Fatalf("failed to create guild: %v", err)
-	}
-	if err := gdb.Create(&models.MessagePin{GuildID: guildID, ChannelID: channelID, Content: "pin"}).Error; err != nil {
-		t.Fatalf("failed to create pin: %v", err)
-	}
-
-	var leaveGuildCalls atomic.Int32
-	client := newMockClient(appID, roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		switch {
-		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, fmt.Sprintf("/channels/%s/webhooks", channelID)):
-			return jsonHTTPResponse(http.StatusForbidden, `{"code":50013,"message":"Missing Permissions"}`), nil
-		case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, fmt.Sprintf("/users/@me/guilds/%s", guildID)):
-			leaveGuildCalls.Add(1)
-			return jsonHTTPResponse(http.StatusNoContent, ""), nil
-		default:
-			return jsonHTTPResponse(http.StatusNotFound, `{"code":0,"message":"unexpected"}`), nil
-		}
-	}))
-	client.Caches.AddChannel(makeGuildTextChannel(t, guildID, channelID))
-
-	// Lock the channel mutex; 403 -> LeaveGuild must run before locking and not deadlock.
-	pinMu := c.GetLock("message_pin").Mutex(channelID)
-	pinMu.Lock()
-	defer pinMu.Unlock()
-
-	cmd := msgcmd.Command(c)
-	done := make(chan error, 1)
-	go func() {
-		err := cmd.EventHandler(c, newGuildMessageCreateEvent(
-			client, guildID, channelID, snowflake.ID(91030),
-			discord.User{ID: snowflake.ID(113), Bot: true}, "hi", nil,
-		))
-		if err != nil {
-			done <- err
-			return
-		}
-		done <- nil
-	}()
-
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("expected nil error after LeaveGuild succeeds, got %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("403 LeaveGuild path blocked on message_pin mutex")
-	}
-
-	if got := leaveGuildCalls.Load(); got != 1 {
-		t.Fatalf("expected 1 LeaveGuild call on 403, got %d", got)
-	}
-}
-
-func TestGuildMessageDeleteNonWebhookEarlyReturnAndWebhookDelete(t *testing.T) {
-	const (
-		appID     = snowflake.ID(50005)
-		guildID   = snowflake.ID(60005)
-		channelID = snowflake.ID(70005)
-		webhookID = snowflake.ID(80005)
-		pinMsgID  = snowflake.ID(90050)
-	)
-
-	c, gdb := newTestComponents(t)
-	if err := gdb.Create(&models.Guild{ID: guildID, Name: "TestGuild"}).Error; err != nil {
-		t.Fatalf("failed to create guild: %v", err)
-	}
-	beforeID := pinMsgID
-	if err := gdb.Create(&models.MessagePin{
-		GuildID:   guildID,
-		ChannelID: channelID,
-		Content:   "pin",
-		BeforeID:  &beforeID,
-	}).Error; err != nil {
-		t.Fatalf("failed to create pin: %v", err)
-	}
-
-	client := newMockClient(appID, roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		return jsonHTTPResponse(http.StatusNotFound, `{"code":0,"message":"unexpected"}`), nil
-	}))
-	cmd := msgcmd.Command(c)
-
-	// 1. Non-webhook delete returns early before TryLock (pin remains untouched even when unlocked).
-	gID := guildID
-	nonWebhookDel := &events.GuildMessageDelete{
-		GenericGuildMessage: &events.GenericGuildMessage{
-			GenericEvent: events.NewGenericEvent(client, 0, 0),
-			MessageID:    pinMsgID,
-			Message: discord.Message{
-				ID:        pinMsgID,
-				ChannelID: channelID,
-				GuildID:   &gID,
-				WebhookID: nil,
-			},
-			ChannelID: channelID,
+		beforeID := snowflake.ID(1000)
+		mock.activeMessages[beforeID] = true
+		if err := gdb.Create(&models.MessagePin{
 			GuildID:   guildID,
-		},
-	}
-	if err := cmd.EventHandler(c, nonWebhookDel); err != nil {
-		t.Fatalf("non-webhook GuildMessageDelete failed: %v", err)
-	}
-	var count int64
-	gdb.Model(&models.MessagePin{}).Where("channel_id = ?", channelID).Count(&count)
-	if count != 1 {
-		t.Fatalf("expected pin to remain after non-webhook delete, got count=%d", count)
-	}
-
-	// 2. Webhook delete matching BeforeID removes the pin when unlocked.
-	whID := webhookID
-	webhookDel := &events.GuildMessageDelete{
-		GenericGuildMessage: &events.GenericGuildMessage{
-			GenericEvent: events.NewGenericEvent(client, 0, 0),
-			MessageID:    pinMsgID,
-			Message: discord.Message{
-				ID:        pinMsgID,
-				ChannelID: channelID,
-				GuildID:   &gID,
-				WebhookID: &whID,
-			},
 			ChannelID: channelID,
-			GuildID:   guildID,
-		},
-	}
-	if err := cmd.EventHandler(c, webhookDel); err != nil {
-		t.Fatalf("webhook GuildMessageDelete failed: %v", err)
-	}
-	gdb.Model(&models.MessagePin{}).Where("channel_id = ?", channelID).Count(&count)
-	if count != 0 {
-		t.Fatalf("expected pin to be deleted on matching webhook message delete, got count=%d", count)
-	}
-}
-
-func TestWordSuffixWebhookNarrowsLockScope(t *testing.T) {
-	const (
-		appID      = snowflake.ID(50006)
-		guildID    = snowflake.ID(60006)
-		channelID  = snowflake.ID(70006)
-		webhookID  = snowflake.ID(80006)
-		authorID   = snowflake.ID(10006)
-		replyMsgID = snowflake.ID(90060)
-		replyAuth  = snowflake.ID(10007)
-		msgID      = snowflake.ID(90061)
-	)
-	t.Cleanup(func() { discordutil.InvalidateWebhookCache(appID, channelID) })
-	discordutil.InvalidateWebhookCache(appID, channelID)
-
-	c, gdb := newTestComponents(t)
-	gID := guildID
-	if err := gdb.Create(&models.Guild{ID: guildID, Name: "TestGuild"}).Error; err != nil {
-		t.Fatalf("failed to create guild: %v", err)
-	}
-	if err := gdb.Create(&models.User{ID: authorID, Name: "Alice"}).Error; err != nil {
-		t.Fatalf("failed to create user: %v", err)
-	}
-	if err := gdb.Create(&models.WordSuffix{
-		GuildID: &gID,
-		OwnerID: authorID,
-		Suffix:  "にゃ",
-		Rule:    msgcmd.WordSuffixRuleWebhook,
-	}).Error; err != nil {
-		t.Fatalf("failed to create word suffix: %v", err)
-	}
-
-	var (
-		mu             sync.Mutex
-		lockStates     = map[string]bool{}
-		sentContent    string
-		sentRepliedUsr bool
-	)
-
-	isLocked := func() bool {
-		m := c.GetLock("message_pin").Mutex(channelID)
-		if m.TryLock() {
-			m.Unlock()
-			return false
+			Content:   "sticky",
+			BeforeID:  &beforeID,
+		}).Error; err != nil {
+			t.Fatalf("failed to seed pin: %v", err)
 		}
-		return true
-	}
 
-	client := newMockClient(appID, roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		switch {
-		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, fmt.Sprintf("/guilds/%s/members/%s", guildID, authorID)):
-			mu.Lock()
-			lockStates["get_member"] = isLocked()
-			mu.Unlock()
-			return jsonHTTPResponse(http.StatusOK, fmt.Sprintf(`{"user":{"id":"%s","username":"Alice"},"nick":"Ali"}`, authorID)), nil
-		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, fmt.Sprintf("/channels/%s/messages/%s", channelID, replyMsgID)):
-			mu.Lock()
-			lockStates["get_message"] = isLocked()
-			mu.Unlock()
-			return jsonHTTPResponse(http.StatusOK, fmt.Sprintf(`{"id":"%s","channel_id":"%s","author":{"id":"%s","username":"Bob"}}`, replyMsgID, channelID, replyAuth)), nil
-		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, fmt.Sprintf("/channels/%s", channelID)):
-			mu.Lock()
-			lockStates["get_channel"] = isLocked()
-			mu.Unlock()
-			return jsonHTTPResponse(http.StatusOK, fmt.Sprintf(`{"id":"%s","type":0,"guild_id":"%s","name":"general"}`, channelID, guildID)), nil
-		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, fmt.Sprintf("/channels/%s/webhooks", channelID)):
-			mu.Lock()
-			lockStates["get_webhooks"] = isLocked()
-			mu.Unlock()
-			return jsonHTTPResponse(http.StatusOK, "["+incomingWebhookJSON(webhookID, channelID, appID, "suf-tok")+"]"), nil
-		case r.Method == http.MethodDelete && strings.HasSuffix(r.URL.Path, fmt.Sprintf("/channels/%s/messages/%s", channelID, msgID)):
-			mu.Lock()
-			lockStates["delete_message"] = isLocked()
-			mu.Unlock()
-			return jsonHTTPResponse(http.StatusNoContent, ""), nil
-		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, fmt.Sprintf("/webhooks/%s/suf-tok", webhookID)):
-			bodyBytes, _ := io.ReadAll(r.Body)
-			var payload struct {
-				Content         string `json:"content"`
-				AllowedMentions struct {
-					RepliedUser bool `json:"replied_user"`
-				} `json:"allowed_mentions"`
-			}
-			_ = json.Unmarshal(bodyBytes, &payload)
-			mu.Lock()
-			lockStates["send_webhook"] = isLocked()
-			sentContent = payload.Content
-			sentRepliedUsr = payload.AllowedMentions.RepliedUser
-			mu.Unlock()
-			return jsonHTTPResponse(http.StatusOK, fmt.Sprintf(`{"id":"99991","channel_id":"%s"}`, channelID)), nil
-		default:
-			return jsonHTTPResponse(http.StatusNotFound, `{"code":0,"message":"unexpected"}`), nil
+		inDelete := make(chan struct{})
+		releaseDelete := make(chan struct{})
+		mock.mu.Lock()
+		mock.onDeleteMessage = func(_ snowflake.ID) {
+			close(inDelete)
+			<-releaseDelete
 		}
-	}))
+		mock.mu.Unlock()
 
-	chID := channelID
-	rMsgID := replyMsgID
-	ev := newGuildMessageCreateEvent(
-		client, guildID, channelID, msgID,
-		discord.User{ID: authorID, Username: "Alice"},
-		"こんにちは→→",
-		nil,
-	)
-	ev.Message.Mentions = []discord.User{{ID: replyAuth, Username: "Bob"}}
-	ev.Message.MessageReference = &discord.MessageReference{
-		ChannelID: &chID,
-		MessageID: &rMsgID,
-	}
-
-	cmd := msgcmd.Command(c)
-	if err := cmd.EventHandler(c, ev); err != nil {
-		t.Fatalf("WordSuffixRuleWebhook handler failed: %v", err)
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	for _, op := range []string{"get_member", "get_message", "get_channel", "get_webhooks"} {
-		if locked, ok := lockStates[op]; !ok || locked {
-			t.Fatalf("expected %s to run OUTSIDE message_pin mutex (seen=%v, locked=%v)", op, ok, locked)
-		}
-	}
-	for _, op := range []string{"delete_message", "send_webhook"} {
-		if locked, ok := lockStates[op]; !ok || !locked {
-			t.Fatalf("expected %s to run INSIDE message_pin mutex (seen=%v, locked=%v)", op, ok, locked)
-		}
-	}
-	if sentContent != "こんにちはにゃ→→" {
-		t.Fatalf("expected formatted suffix content %q, got %q", "こんにちはにゃ→→", sentContent)
-	}
-	if !sentRepliedUsr {
-		t.Fatal("expected AllowedMentions.RepliedUser to be true")
-	}
-}
-
-func BenchmarkMessagePinRepost_WarmCache(b *testing.B) {
-	const (
-		appID     = snowflake.ID(51001)
-		guildID   = snowflake.ID(61001)
-		channelID = snowflake.ID(71001)
-		webhookID = snowflake.ID(81001)
-	)
-	b.Cleanup(func() { discordutil.InvalidateWebhookCache(appID, channelID) })
-	discordutil.InvalidateWebhookCache(appID, channelID)
-
-	c, gdb := newTestComponents(b)
-	if err := gdb.Create(&models.Guild{ID: guildID, Name: "BenchGuild", Locale: discord.LocaleEnglishUS}).Error; err != nil {
-		b.Fatalf("failed to create guild: %v", err)
-	}
-	beforeID := snowflake.ID(95000)
-	if err := gdb.Create(&models.MessagePin{
-		GuildID:   guildID,
-		ChannelID: channelID,
-		Content:   "bench pin",
-		BeforeID:  &beforeID,
-	}).Error; err != nil {
-		b.Fatalf("failed to create pin: %v", err)
-	}
-
-	var (
-		getWebhooksCalls atomic.Int64
-		msgSeq           atomic.Int64
-	)
-	client := newMockClient(appID, roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		switch {
-		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, fmt.Sprintf("/channels/%s/webhooks", channelID)):
-			getWebhooksCalls.Add(1)
-			return jsonHTTPResponse(http.StatusOK, "["+incomingWebhookJSON(webhookID, channelID, appID, "bench-tok")+"]"), nil
-		case r.Method == http.MethodDelete:
-			return jsonHTTPResponse(http.StatusNoContent, ""), nil
-		case r.Method == http.MethodPost:
-			id := snowflake.ID(95001 + msgSeq.Add(1))
-			return jsonHTTPResponse(http.StatusOK, fmt.Sprintf(`{"id":"%s","channel_id":"%s"}`, id, channelID)), nil
-		default:
-			return jsonHTTPResponse(http.StatusNotFound, `{"code":0,"message":"unexpected"}`), nil
-		}
-	}))
-	client.Caches.AddChannel(makeGuildTextChannel(b, guildID, channelID))
-
-	cmd := msgcmd.Command(c)
-	author := discord.User{ID: snowflake.ID(201), Bot: true}
-
-	// Warm the webhook cache.
-	if err := cmd.EventHandler(c, newGuildMessageCreateEvent(client, guildID, channelID, snowflake.ID(96000), author, "warmup", nil)); err != nil {
-		b.Fatalf("warmup failed: %v", err)
-	}
-	getWebhooksCalls.Store(0)
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		// Reset RateLimit so every iteration performs a full repost.
-		gdb.Model(&models.MessagePin{}).Where("channel_id = ?", channelID).Update("rate_limit", "[]")
-		if err := cmd.EventHandler(c, newGuildMessageCreateEvent(client, guildID, channelID, snowflake.ID(96001+i), author, "msg", nil)); err != nil {
-			b.Fatalf("handler failed: %v", err)
-		}
-	}
-	b.StopTimer()
-	b.ReportMetric(float64(getWebhooksCalls.Load())/float64(b.N), "get_webhooks/op")
-}
-
-func BenchmarkMessagePinMutexHold_Concurrent(b *testing.B) {
-	const (
-		appID     = snowflake.ID(51002)
-		guildID   = snowflake.ID(61002)
-		channelID = snowflake.ID(71002)
-		webhookID = snowflake.ID(81002)
-		workers   = 4
-	)
-	b.Cleanup(func() { discordutil.InvalidateWebhookCache(appID, channelID) })
-	discordutil.InvalidateWebhookCache(appID, channelID)
-
-	c, gdb := newTestComponents(b)
-	if err := gdb.Create(&models.Guild{ID: guildID, Name: "BenchGuild", Locale: discord.LocaleEnglishUS}).Error; err != nil {
-		b.Fatalf("failed to create guild: %v", err)
-	}
-	beforeID := snowflake.ID(97000)
-	if err := gdb.Create(&models.MessagePin{
-		GuildID:   guildID,
-		ChannelID: channelID,
-		Content:   "bench pin",
-		BeforeID:  &beforeID,
-	}).Error; err != nil {
-		b.Fatalf("failed to create pin: %v", err)
-	}
-
-	var (
-		getWebhooksCalls atomic.Int64
-		msgSeq           atomic.Int64
-	)
-	client := newMockClient(appID, roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		switch {
-		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, fmt.Sprintf("/channels/%s/webhooks", channelID)):
-			getWebhooksCalls.Add(1)
-			time.Sleep(500 * time.Microsecond)
-			return jsonHTTPResponse(http.StatusOK, "["+incomingWebhookJSON(webhookID, channelID, appID, "bench-tok")+"]"), nil
-		case r.Method == http.MethodDelete:
-			time.Sleep(100 * time.Microsecond)
-			return jsonHTTPResponse(http.StatusNoContent, ""), nil
-		case r.Method == http.MethodPost:
-			time.Sleep(100 * time.Microsecond)
-			id := snowflake.ID(97001 + msgSeq.Add(1))
-			return jsonHTTPResponse(http.StatusOK, fmt.Sprintf(`{"id":"%s","channel_id":"%s"}`, id, channelID)), nil
-		default:
-			return jsonHTTPResponse(http.StatusNotFound, `{"code":0,"message":"unexpected"}`), nil
-		}
-	}))
-	client.Caches.AddChannel(makeGuildTextChannel(b, guildID, channelID))
-
-	cmd := msgcmd.Command(c)
-	author := discord.User{ID: snowflake.ID(202), Bot: true}
-
-	// Warm cache before concurrent measurement.
-	if err := cmd.EventHandler(c, newGuildMessageCreateEvent(client, guildID, channelID, snowflake.ID(98000), author, "warmup", nil)); err != nil {
-		b.Fatalf("warmup failed: %v", err)
-	}
-	getWebhooksCalls.Store(0)
-
-	b.ResetTimer()
-	var totalLockWaitNs atomic.Int64
-	for i := 0; i < b.N; i++ {
 		var wg sync.WaitGroup
-		for w := range workers {
-			wg.Add(1)
-			go func(workerIdx int) {
-				defer wg.Done()
-				ev := newGuildMessageCreateEvent(client, guildID, channelID, snowflake.ID(98001+i*workers+workerIdx), author, "msg", nil)
-				if err := cmd.EventHandler(c, ev); err != nil {
-					b.Errorf("handler failed: %v", err)
-				}
-			}(w)
-		}
-		// Measure mutex acquisition wait from a concurrent observer while workers run.
-		startWait := time.Now()
-		mu := c.GetLock("message_pin").Mutex(channelID)
-		mu.Lock()
-		waitDur := time.Since(startWait)
-		mu.Unlock()
-		totalLockWaitNs.Add(waitDur.Nanoseconds())
+		errCh := make(chan error, 2)
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ev := newPinDeleteInteractionEvent(t, mock.client, guildID, channelID, userID)
+			if err := cmd.CommandHandlers["/message/pin/delete"].Handler()(comp, ev); err != nil {
+				errCh <- err
+			}
+		}()
+
+		<-inDelete
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ev := newGuildMessageCreateEvent(mock.client, guildID, channelID, snowflake.ID(9201), userID)
+			if err := cmd.EventHandler(comp, ev); err != nil {
+				errCh <- err
+			}
+		}()
+
+		// Give GuildMessageCreate time to block on the channel mutex.
+		time.Sleep(20 * time.Millisecond)
+		close(releaseDelete)
 		wg.Wait()
+		close(errCh)
+
+		for err := range errCh {
+			t.Fatalf("handler failed: %v", err)
+		}
+
+		var count int64
+		if err := gdb.Model(&models.MessagePin{}).Where("channel_id = ?", channelID).Count(&count).Error; err != nil {
+			t.Fatalf("failed to count pins: %v", err)
+		}
+		if count != 0 {
+			t.Fatalf("expected deleted pin not to be resurrected, got count=%d", count)
+		}
+
+		mock.mu.Lock()
+		defer mock.mu.Unlock()
+		if len(mock.activeMessages) != 0 {
+			t.Fatalf("expected 0 active sticky messages after delete, got %v", mock.activeMessages)
+		}
+	})
+
+	t.Run("message_create_holds_lock_while_delete_waits", func(t *testing.T) {
+		guildID := snowflake.ID(200)
+		channelID := snowflake.ID(300)
+		webhookID := snowflake.ID(400)
+		userID := snowflake.ID(500)
+
+		comp, gdb, mock := newPinTestEnv(t, guildID, channelID, webhookID)
+		cmd := Command(comp)
+
+		beforeID := snowflake.ID(1000)
+		mock.activeMessages[beforeID] = true
+		if err := gdb.Create(&models.MessagePin{
+			GuildID:   guildID,
+			ChannelID: channelID,
+			Content:   "sticky",
+			BeforeID:  &beforeID,
+		}).Error; err != nil {
+			t.Fatalf("failed to seed pin: %v", err)
+		}
+
+		inSend := make(chan struct{})
+		releaseSend := make(chan struct{})
+		mock.mu.Lock()
+		mock.onSendWebhook = func(_ snowflake.ID) {
+			close(inSend)
+			<-releaseSend
+		}
+		mock.mu.Unlock()
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, 2)
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ev := newGuildMessageCreateEvent(mock.client, guildID, channelID, snowflake.ID(9202), userID)
+			if err := cmd.EventHandler(comp, ev); err != nil {
+				errCh <- err
+			}
+		}()
+
+		<-inSend
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ev := newPinDeleteInteractionEvent(t, mock.client, guildID, channelID, userID)
+			if err := cmd.CommandHandlers["/message/pin/delete"].Handler()(comp, ev); err != nil {
+				errCh <- err
+			}
+		}()
+
+		time.Sleep(20 * time.Millisecond)
+		close(releaseSend)
+		wg.Wait()
+		close(errCh)
+
+		for err := range errCh {
+			t.Fatalf("handler failed: %v", err)
+		}
+
+		var count int64
+		if err := gdb.Model(&models.MessagePin{}).Where("channel_id = ?", channelID).Count(&count).Error; err != nil {
+			t.Fatalf("failed to count pins: %v", err)
+		}
+		if count != 0 {
+			t.Fatalf("expected pin to be deleted, got count=%d", count)
+		}
+
+		mock.mu.Lock()
+		defer mock.mu.Unlock()
+		if len(mock.activeMessages) != 0 {
+			t.Fatalf("expected 0 active sticky messages after serialized delete, got %v", mock.activeMessages)
+		}
+	})
+
+	t.Run("updates_does_not_resurrect_deleted_row", func(t *testing.T) {
+		guildID := snowflake.ID(200)
+		channelID := snowflake.ID(300)
+		webhookID := snowflake.ID(400)
+		userID := snowflake.ID(500)
+
+		comp, gdb, mock := newPinTestEnv(t, guildID, channelID, webhookID)
+		cmd := Command(comp)
+
+		beforeID := snowflake.ID(1000)
+		mock.activeMessages[beforeID] = true
+		pin := models.MessagePin{
+			GuildID:   guildID,
+			ChannelID: channelID,
+			Content:   "sticky",
+			BeforeID:  &beforeID,
+		}
+		if err := gdb.Create(&pin).Error; err != nil {
+			t.Fatalf("failed to seed pin: %v", err)
+		}
+
+		// Simulate out-of-band deletion while GuildMessageCreate is in-flight before DB update.
+		mock.mu.Lock()
+		mock.onSendWebhook = func(_ snowflake.ID) {
+			_ = gdb.Where("id = ?", pin.ID).Delete(&models.MessagePin{}).Error
+		}
+		mock.mu.Unlock()
+
+		ev := newGuildMessageCreateEvent(mock.client, guildID, channelID, snowflake.ID(9203), userID)
+		if err := cmd.EventHandler(comp, ev); err != nil {
+			t.Fatalf("GuildMessageCreate failed: %v", err)
+		}
+
+		var count int64
+		if err := gdb.Model(&models.MessagePin{}).Where("channel_id = ?", channelID).Count(&count).Error; err != nil {
+			t.Fatalf("failed to count pins: %v", err)
+		}
+		if count != 0 {
+			t.Fatalf("expected targeted Updates not to resurrect deleted pin row, got count=%d", count)
+		}
+	})
+}
+
+func TestMessagePin_GuildMessageDelete_BlockingLock(t *testing.T) {
+	t.Run("ignores_superseded_before_id_after_waiting_for_lock", func(t *testing.T) {
+		guildID := snowflake.ID(200)
+		channelID := snowflake.ID(300)
+		webhookID := snowflake.ID(400)
+		userID := snowflake.ID(500)
+
+		comp, gdb, mock := newPinTestEnv(t, guildID, channelID, webhookID)
+		cmd := Command(comp)
+
+		beforeID := snowflake.ID(1000)
+		mock.activeMessages[beforeID] = true
+		if err := gdb.Create(&models.MessagePin{
+			GuildID:   guildID,
+			ChannelID: channelID,
+			Content:   "sticky",
+			BeforeID:  &beforeID,
+		}).Error; err != nil {
+			t.Fatalf("failed to seed pin: %v", err)
+		}
+
+		inSend := make(chan struct{})
+		releaseSend := make(chan struct{})
+		mock.mu.Lock()
+		mock.onSendWebhook = func(_ snowflake.ID) {
+			close(inSend)
+			<-releaseSend
+		}
+		mock.mu.Unlock()
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, 2)
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ev := newGuildMessageCreateEvent(mock.client, guildID, channelID, snowflake.ID(9301), userID)
+			if err := cmd.EventHandler(comp, ev); err != nil {
+				errCh <- err
+			}
+		}()
+
+		<-inSend
+
+		deleteDone := make(chan struct{})
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer close(deleteDone)
+			ev := &events.GuildMessageDelete{
+				GenericGuildMessage: &events.GenericGuildMessage{
+					GenericEvent: events.NewGenericEvent(mock.client, 0, 0),
+					GuildID:      guildID,
+					ChannelID:    channelID,
+					MessageID:    beforeID,
+					Message: discord.Message{
+						ID:        beforeID,
+						ChannelID: channelID,
+						WebhookID: &webhookID,
+					},
+				},
+			}
+			if err := cmd.EventHandler(comp, ev); err != nil {
+				errCh <- err
+			}
+		}()
+
+		// GuildMessageDelete must block on Lock(), not return early via TryLock().
+		select {
+		case <-deleteDone:
+			t.Fatalf("expected GuildMessageDelete to wait for channel lock instead of returning early")
+		case <-time.After(25 * time.Millisecond):
+		}
+
+		close(releaseSend)
+		wg.Wait()
+		close(errCh)
+
+		for err := range errCh {
+			t.Fatalf("handler failed: %v", err)
+		}
+
+		var pin models.MessagePin
+		if err := gdb.Where("guild_id = ? AND channel_id = ?", guildID, channelID).First(&pin).Error; err != nil {
+			t.Fatalf("expected pin to still exist after superseded delete event, got: %v", err)
+		}
+		if pin.BeforeID == nil || *pin.BeforeID == beforeID {
+			t.Fatalf("expected pin BeforeID to be updated to new sticky message, got %v", pin.BeforeID)
+		}
+	})
+
+	t.Run("deletes_pin_on_manual_delete_even_when_lock_initially_busy", func(t *testing.T) {
+		guildID := snowflake.ID(200)
+		channelID := snowflake.ID(300)
+		webhookID := snowflake.ID(400)
+
+		comp, gdb, mock := newPinTestEnv(t, guildID, channelID, webhookID)
+		cmd := Command(comp)
+
+		beforeID := snowflake.ID(1000)
+		if err := gdb.Create(&models.MessagePin{
+			GuildID:   guildID,
+			ChannelID: channelID,
+			Content:   "sticky",
+			BeforeID:  &beforeID,
+		}).Error; err != nil {
+			t.Fatalf("failed to seed pin: %v", err)
+		}
+
+		// Hold the channel mutex to simulate another handler currently running.
+		mu := comp.GetLock("message_pin").Mutex(channelID)
+		mu.Lock()
+
+		deleteDone := make(chan error, 1)
+		go func() {
+			ev := &events.GuildMessageDelete{
+				GenericGuildMessage: &events.GenericGuildMessage{
+					GenericEvent: events.NewGenericEvent(mock.client, 0, 0),
+					GuildID:      guildID,
+					ChannelID:    channelID,
+					MessageID:    beforeID,
+					Message: discord.Message{
+						ID:        beforeID,
+						ChannelID: channelID,
+						WebhookID: &webhookID,
+					},
+				},
+			}
+			deleteDone <- cmd.EventHandler(comp, ev)
+		}()
+
+		select {
+		case err := <-deleteDone:
+			t.Fatalf("expected GuildMessageDelete to wait on mutex, returned early with %v", err)
+		case <-time.After(25 * time.Millisecond):
+		}
+
+		mu.Unlock()
+
+		if err := <-deleteDone; err != nil {
+			t.Fatalf("GuildMessageDelete failed: %v", err)
+		}
+
+		var count int64
+		if err := gdb.Model(&models.MessagePin{}).Where("channel_id = ?", channelID).Count(&count).Error; err != nil {
+			t.Fatalf("failed to count pins: %v", err)
+		}
+		if count != 0 {
+			t.Fatalf("expected manual sticky message deletion to remove pin row, got count=%d", count)
+		}
+	})
+}
+
+func TestMessagePin_PinCreateModal_SerializedWithMessageCreate(t *testing.T) {
+	guildID := snowflake.ID(200)
+	channelID := snowflake.ID(300)
+	webhookID := snowflake.ID(400)
+	userID := snowflake.ID(500)
+
+	comp, gdb, mock := newPinTestEnv(t, guildID, channelID, webhookID)
+	cmd := Command(comp)
+
+	oldBeforeID := snowflake.ID(1000)
+	mock.activeMessages[oldBeforeID] = true
+	if err := gdb.Create(&models.MessagePin{
+		GuildID:   guildID,
+		ChannelID: channelID,
+		Content:   "old pin",
+		BeforeID:  &oldBeforeID,
+	}).Error; err != nil {
+		t.Fatalf("failed to seed old pin: %v", err)
 	}
-	b.StopTimer()
-	b.ReportMetric(float64(getWebhooksCalls.Load())/float64(b.N), "get_webhooks/op")
-	b.ReportMetric(float64(totalLockWaitNs.Load())/float64(b.N), "lock_wait_ns/op")
+
+	inModalSend := make(chan struct{})
+	releaseModalSend := make(chan struct{})
+	var sendOnce sync.Once
+	mock.mu.Lock()
+	mock.onSendWebhook = func(_ snowflake.ID) {
+		sendOnce.Do(func() {
+			close(inModalSend)
+			<-releaseModalSend
+		})
+	}
+	mock.mu.Unlock()
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ev := newPinCreateModalEvent(t, mock.client, guildID, channelID, userID, "new pin")
+		if err := cmd.ModalHandlers["message:pin_create_modal"].Handler()(comp, ev); err != nil {
+			errCh <- err
+		}
+	}()
+
+	<-inModalSend
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ev := newGuildMessageCreateEvent(mock.client, guildID, channelID, snowflake.ID(9401), userID)
+		if err := cmd.EventHandler(comp, ev); err != nil {
+			errCh <- err
+		}
+	}()
+
+	time.Sleep(20 * time.Millisecond)
+	close(releaseModalSend)
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Fatalf("handler failed: %v", err)
+	}
+
+	var pins []models.MessagePin
+	if err := gdb.Where("channel_id = ?", channelID).Find(&pins).Error; err != nil {
+		t.Fatalf("failed to query pins: %v", err)
+	}
+	if len(pins) != 1 {
+		t.Fatalf("expected exactly 1 pin row, got %d", len(pins))
+	}
+	if pins[0].Content != "new pin" {
+		t.Fatalf("expected pin content %q, got %q", "new pin", pins[0].Content)
+	}
+	if pins[0].BeforeID == nil {
+		t.Fatalf("expected non-nil BeforeID")
+	}
+
+	mock.mu.Lock()
+	defer mock.mu.Unlock()
+	if len(mock.activeMessages) != 1 {
+		t.Fatalf("expected exactly 1 active sticky message, got %d: %v", len(mock.activeMessages), mock.activeMessages)
+	}
+	if !mock.activeMessages[*pins[0].BeforeID] {
+		t.Fatalf("expected active sticky message to match DB BeforeID %d, active=%v", *pins[0].BeforeID, mock.activeMessages)
+	}
 }

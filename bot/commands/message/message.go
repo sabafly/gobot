@@ -525,21 +525,29 @@ func buildCommand() *generic.Command {
 						return errors.NewError(err)
 					}
 
-					var m models.MessagePin
-					err = c.GormDB().Where("channel_id = ?", event.Channel().ID()).First(&m).Error
-					if err != nil {
-						if err == gorm.ErrRecordNotFound {
-							return errors.NewError(errors.ErrorMessage("errors.unavailable.message.pin", event))
+					if err := func() errors.Error {
+						mu := c.GetLock("message_pin").Mutex(event.Channel().ID())
+						mu.Lock()
+						defer mu.Unlock()
+
+						var m models.MessagePin
+						if err := c.GormDB().Where("channel_id = ?", event.Channel().ID()).First(&m).Error; err != nil {
+							if errors.Is(err, gorm.ErrRecordNotFound) {
+								return errors.NewError(errors.ErrorMessage("errors.unavailable.message.pin", event))
+							}
+							return errors.NewError(err)
 						}
-						return errors.NewError(err)
-					}
 
-					if m.BeforeID != nil {
-						_ = event.Client().Rest.DeleteMessage(event.Channel().ID(), *m.BeforeID)
-					}
+						if m.BeforeID != nil {
+							_ = event.Client().Rest.DeleteMessage(event.Channel().ID(), *m.BeforeID)
+						}
 
-					if err := c.GormDB().Delete(&m).Error; err != nil {
-						return errors.NewError(err)
+						if err := c.GormDB().Delete(&m).Error; err != nil {
+							return errors.NewError(err)
+						}
+						return nil
+					}(); err != nil {
+						return err
 					}
 
 					if err := event.CreateMessage(
@@ -678,52 +686,63 @@ func buildCommand() *generic.Command {
 						return errors.NewError(err)
 					}
 
-					// もし既にあったら抹消する
-					var oldPin models.MessagePin
-					if err := component.GormDB().Where("channel_id = ?", event.Channel().ID()).First(&oldPin).Error; err == nil {
-						if oldPin.BeforeID != nil {
-							if err := event.Client().Rest.DeleteMessage(event.Channel().ID(), *oldPin.BeforeID); err != nil {
+					if err := func() errors.Error {
+						mu := component.GetLock("message_pin").Mutex(event.Channel().ID())
+						mu.Lock()
+						defer mu.Unlock()
+
+						// もし既にあったら抹消する
+						var oldPin models.MessagePin
+						if err := component.GormDB().Where("channel_id = ?", event.Channel().ID()).First(&oldPin).Error; err == nil {
+							if oldPin.BeforeID != nil {
+								if err := event.Client().Rest.DeleteMessage(event.Channel().ID(), *oldPin.BeforeID); err != nil {
+									return errors.NewError(err)
+								}
+							}
+							if err := component.GormDB().Delete(&oldPin).Error; err != nil {
 								return errors.NewError(err)
 							}
-						}
-						if err := component.GormDB().Delete(&oldPin).Error; err != nil {
+						} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 							return errors.NewError(err)
 						}
-					}
 
-					m := models.MessagePin{
-						ChannelID: event.Channel().ID(),
-						Content:   event.Data.Text("content"),
-						GuildID:   g.ID,
-					}
-					if err := component.GormDB().Create(&m).Error; err != nil {
-						return errors.NewError(err)
-					}
+						m := models.MessagePin{
+							ChannelID: event.Channel().ID(),
+							Content:   event.Data.Text("content"),
+							GuildID:   g.ID,
+						}
+						if err := component.GormDB().Create(&m).Error; err != nil {
+							return errors.NewError(err)
+						}
 
-					channel, err := event.Client().Rest.GetChannel(m.ChannelID)
-					if err != nil {
-						return errors.NewError(err)
-					}
+						channel, err := event.Client().Rest.GetChannel(m.ChannelID)
+						if err != nil {
+							return errors.NewError(err)
+						}
 
-					webhook, err := discordutil.GetWebhookMessenger(event.Client(), channel)
-					if err != nil {
-						return errors.NewError(err)
-					}
-					message, err := webhook.SendWebhook(
-						discordutil.NewMessageBuilder().
-							SetContent(m.Content).
-							SetEmbeds(m.Embeds...),
-						i18n.TranslateText(component.ResolveGuildLocale(component.Ctx(), event.Client(), g.ID, g.Locale), "components.message.pin.username", nil),
-						component.Config().Message.PinIconImage,
-						"",
-					)
-					if err != nil {
-						return errors.NewError(err)
-					}
+						webhook, err := discordutil.GetWebhookMessenger(event.Client(), channel)
+						if err != nil {
+							return errors.NewError(err)
+						}
+						message, err := webhook.SendWebhook(
+							discordutil.NewMessageBuilder().
+								SetContent(m.Content).
+								SetEmbeds(m.Embeds...),
+							i18n.TranslateText(component.ResolveGuildLocale(component.Ctx(), event.Client(), g.ID, g.Locale), "components.message.pin.username", nil),
+							component.Config().Message.PinIconImage,
+							"",
+						)
+						if err != nil {
+							return errors.NewError(err)
+						}
 
-					m.BeforeID = &message.ID
-					if err := component.GormDB().Save(&m).Error; err != nil {
-						return errors.NewError(err)
+						m.BeforeID = &message.ID
+						if err := component.GormDB().Model(&models.MessagePin{}).Where("id = ?", m.ID).Select("before_id").Updates(&m).Error; err != nil {
+							return errors.NewError(err)
+						}
+						return nil
+					}(); err != nil {
+						return err
 					}
 
 					if err := event.CreateMessage(
@@ -894,7 +913,8 @@ func buildCommand() *generic.Command {
 					if err != nil {
 						err1 := &rest.Error{}
 						if errors.As(err, &err1) && err1.Response != nil && err1.Response.StatusCode == http.StatusForbidden {
-							return errors.NewError(event.Client().Rest.LeaveGuild(event.GuildID))
+							slog.Warn("Webhook取得の権限がありません", "guild_id", event.GuildID, "channel_id", event.ChannelID, "err", err)
+							return nil
 						}
 						return errors.NewError(err)
 					}
@@ -934,10 +954,14 @@ func buildCommand() *generic.Command {
 						}
 
 						m.BeforeID = &message.ID
-						c.GormDB().Save(&m)
+						if err := c.GormDB().Model(&models.MessagePin{}).Where("id = ?", m.ID).Select("before_id", "rate_limit").Updates(&m).Error; err != nil {
+							return errors.NewError(err)
+						}
 						slog.Info("ピン留め更新", "cid", event.ChannelID, "mid", event.MessageID)
 					} else {
-						c.GormDB().Save(&m)
+						if err := c.GormDB().Model(&models.MessagePin{}).Where("id = ?", m.ID).Select("rate_limit").Updates(&m).Error; err != nil {
+							return errors.NewError(err)
+						}
 					}
 					return nil
 				}(e, c); err != nil {
@@ -947,10 +971,9 @@ func buildCommand() *generic.Command {
 				if e.Message.WebhookID == nil {
 					return nil
 				}
-				if ok := c.GetLock("message_pin").Mutex(e.ChannelID).TryLock(); !ok {
-					return nil
-				}
-				defer c.GetLock("message_pin").Mutex(e.ChannelID).Unlock()
+				mu := c.GetLock("message_pin").Mutex(e.ChannelID)
+				mu.Lock()
+				defer mu.Unlock()
 
 				g, err := c.GuildCreateID(c.Ctx(), e.GuildID)
 				if err != nil {
