@@ -146,6 +146,7 @@ func sendSettlementDMs(
 					discord.NewTextDisplay(bodyText),
 				).WithAccentColor(accentColor),
 			).
+			SetAllowedMentions(&discord.AllowedMentions{}).
 			BuildCreate()
 
 		if _, err := user.SendDM(client, msg); err != nil {
