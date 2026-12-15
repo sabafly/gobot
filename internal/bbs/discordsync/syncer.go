@@ -656,6 +656,7 @@ func (s *Syncer) mirrorNewThreadToMountLocked(
 			ThreadMirrorID:   mirror.ID,
 			GuildID:          mount.GuildID,
 			DiscordMessageID: firstMsgID,
+			AboneSynced:      firstPost.Abone,
 			CreatedAt:        time.Now(),
 		}
 		if err := s.Service.Store.CreateThreadAndPostMirror(ctx, mirror, postMirror); err != nil {
@@ -928,6 +929,7 @@ func (s *Syncer) mirrorPostToMount(
 			ThreadMirrorID:   mirror.ID,
 			GuildID:          mount.GuildID,
 			DiscordMessageID: sent.ID,
+			AboneSynced:      post.Abone,
 			CreatedAt:        time.Now(),
 		}); dbErr != nil {
 			sendMirrorErr = dbErr
@@ -1143,6 +1145,9 @@ func (s *Syncer) SyncAbone(ctx context.Context, client *bot.Client, post bbs.Pos
 	post.Abone = true
 	var errs []error
 	for _, pm := range mirrors {
+		if pm.AboneSynced {
+			continue
+		}
 		tm, err := s.Service.Store.GetThreadMirror(ctx, pm.ThreadMirrorID)
 		if err != nil {
 			errs = append(errs, err)
@@ -1162,6 +1167,7 @@ func (s *Syncer) SyncAbone(ctx context.Context, client *bot.Client, post bbs.Pos
 			continue
 		}
 
+		mirrorFailed := false
 		s.threadEditLocks.Lock(tm.DiscordThreadID)
 		wasArchived, editErr := WithUnarchiveRetryState(client, tm.DiscordThreadID, func() error {
 			_, uErr := client.Rest.UpdateMessage(tm.DiscordThreadID, pm.DiscordMessageID, mu)
@@ -1172,6 +1178,7 @@ func (s *Syncer) SyncAbone(ctx context.Context, client *bot.Client, post bbs.Pos
 			slog.Warn("bbs failed to sync abone message", "mirror_id", pm.ID, "err", editErr)
 			if !IsJSONError(editErr, JSONErrUnknownChannel) && !IsJSONError(editErr, JSONErrUnknownMessage) && HTTPStatusCode(editErr) != 404 {
 				errs = append(errs, editErr)
+				mirrorFailed = true
 			}
 		}
 		if thread.Status == bbs.ThreadStatusArchived {
@@ -1179,6 +1186,7 @@ func (s *Syncer) SyncAbone(ctx context.Context, client *bot.Client, post bbs.Pos
 				s.Guard.RecordError(uuid.Nil, archErr, time.Now())
 				if !IsJSONError(archErr, JSONErrUnknownChannel) && HTTPStatusCode(archErr) != 404 {
 					errs = append(errs, archErr)
+					mirrorFailed = true
 				}
 			}
 		} else if wasArchived {
@@ -1186,7 +1194,13 @@ func (s *Syncer) SyncAbone(ctx context.Context, client *bot.Client, post bbs.Pos
 				s.Guard.RecordError(uuid.Nil, archErr, time.Now())
 				if !IsJSONError(archErr, JSONErrUnknownChannel) && HTTPStatusCode(archErr) != 404 {
 					errs = append(errs, archErr)
+					mirrorFailed = true
 				}
+			}
+		}
+		if !mirrorFailed {
+			if markErr := s.Service.Store.MarkPostMirrorAboneSynced(ctx, pm.ID); markErr != nil {
+				slog.Warn("bbs failed to mark post mirror abone synced", "mirror_id", pm.ID, "err", markErr)
 			}
 		}
 		s.threadEditLocks.Unlock(tm.DiscordThreadID)

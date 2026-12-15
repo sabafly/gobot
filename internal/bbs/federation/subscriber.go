@@ -545,6 +545,7 @@ func (sub *Subscriber) resyncMountedBoards(ctx context.Context, client *bot.Clie
 		locale         discord.Locale
 		hasMirror      bool
 		minSyncedRes   uint32
+		maxSyncedRes   uint32
 		needsArchive   bool
 		needsNewThread bool
 		activeThread   bbs.Thread
@@ -596,6 +597,7 @@ func (sub *Subscriber) resyncMountedBoards(ctx context.Context, client *bot.Clie
 						locale:       discord.Locale(m.Locale),
 						hasMirror:    true,
 						minSyncedRes: mirror.SyncedUpToRes,
+						maxSyncedRes: mirror.SyncedUpToRes,
 						needsArchive: !mirror.ArchivedSynced,
 					}
 					taskByThread[mirror.ThreadID] = task
@@ -603,6 +605,9 @@ func (sub *Subscriber) resyncMountedBoards(ctx context.Context, client *bot.Clie
 				} else {
 					if !task.hasMirror || mirror.SyncedUpToRes < task.minSyncedRes {
 						task.minSyncedRes = mirror.SyncedUpToRes
+					}
+					if !task.hasMirror || mirror.SyncedUpToRes > task.maxSyncedRes {
+						task.maxSyncedRes = mirror.SyncedUpToRes
 					}
 					task.hasMirror = true
 					if !mirror.ArchivedSynced {
@@ -673,6 +678,16 @@ func (sub *Subscriber) resyncMountedBoards(ctx context.Context, client *bot.Clie
 					}
 					sub.syncer.FanoutPost(ctx, client, task.board, task.activeThread, post, nil, task.locale)
 				}
+				if task.hasMirror && task.maxSyncedRes > 0 {
+					for _, post := range posts {
+						if ctx.Err() != nil {
+							return
+						}
+						if post.Abone && post.ResNumber <= task.maxSyncedRes {
+							sub.reconcileAbonedPost(ctx, client, post, task.activeThread)
+						}
+					}
+				}
 			}
 			return
 		}
@@ -696,6 +711,53 @@ func (sub *Subscriber) resyncMountedBoards(ctx context.Context, client *bot.Clie
 			if thread.Status == bbs.ThreadStatusArchived && task.needsArchive {
 				sub.syncer.SyncArchive(ctx, client, task.board, *thread, thread.ResCount >= thread.Rules.Normalize().MaxRes)
 			}
+			if task.maxSyncedRes > 0 {
+				sub.reconcileThreadAbones(ctx, client, *thread, task.maxSyncedRes)
+			}
 		}
 	})
+}
+
+func (sub *Subscriber) reconcileThreadAbones(ctx context.Context, client *bot.Client, thread bbs.Thread, upToRes uint32) {
+	if sub.syncer == nil || client == nil || upToRes == 0 {
+		return
+	}
+	abonedPosts, err := sub.provider.Client().ListAbonedPostsUpToRes(ctx, thread.ID, upToRes)
+	if err != nil {
+		slog.Warn("bbs federation resync aboned posts failed", "thread_id", thread.ID, "err", err)
+		return
+	}
+	for _, post := range abonedPosts {
+		if ctx.Err() != nil {
+			return
+		}
+		if !post.Abone || post.ResNumber > upToRes {
+			continue
+		}
+		sub.reconcileAbonedPost(ctx, client, post, thread)
+	}
+}
+
+func (sub *Subscriber) reconcileAbonedPost(ctx context.Context, client *bot.Client, post bbs.Post, thread bbs.Thread) {
+	if sub.syncer == nil || client == nil || sub.svc == nil || sub.svc.Store == nil {
+		return
+	}
+	mirrors, err := sub.svc.Store.ListPostMirrorsByPost(ctx, post.ID)
+	if err != nil {
+		slog.Warn("bbs federation resync list post mirrors failed", "post_id", post.ID, "err", err)
+		return
+	}
+	needsSync := false
+	for _, pm := range mirrors {
+		if !pm.AboneSynced {
+			needsSync = true
+			break
+		}
+	}
+	if !needsSync {
+		return
+	}
+	if err := sub.syncer.SyncAbone(ctx, client, post, thread); err != nil {
+		slog.Warn("bbs federation resync sync abone failed", "post_id", post.ID, "err", err)
+	}
 }

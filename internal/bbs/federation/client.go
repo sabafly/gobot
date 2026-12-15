@@ -233,6 +233,29 @@ func (c *Client) ListPostsAfterRes(ctx context.Context, threadID uuid.UUID, afte
 	return out.Posts, nil
 }
 
+func (c *Client) ListAbonedPostsUpToRes(ctx context.Context, threadID uuid.UUID, upToRes uint32) ([]bbs.Post, error) {
+	if upToRes == 0 {
+		return nil, nil
+	}
+	q := url.Values{}
+	q.Set("abone", "true")
+	q.Set("up_to_res", strconv.FormatUint(uint64(upToRes), 10))
+	q.Set("limit", "1000")
+	path := "/api/v1/bbs/federation/threads/" + url.PathEscape(threadID.String()) + "/posts?" + q.Encode()
+	var out PostListResponse
+	if err := c.doJSON(ctx, http.MethodGet, path, "", nil, &out); err != nil {
+		return nil, err
+	}
+	// Filter locally so older Origins that ignore `abone` and `up_to_res` still reconcile cleanly.
+	aboned := make([]bbs.Post, 0)
+	for _, p := range out.Posts {
+		if p.Abone && p.ResNumber <= upToRes {
+			aboned = append(aboned, p)
+		}
+	}
+	return aboned, nil
+}
+
 func (c *Client) GetPost(ctx context.Context, postID uuid.UUID) (*bbs.Post, error) {
 	var out bbs.Post
 	if err := c.doJSON(ctx, http.MethodGet, "/api/v1/bbs/federation/posts/"+url.PathEscape(postID.String()), "", nil, &out); err != nil {

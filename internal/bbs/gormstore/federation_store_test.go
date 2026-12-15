@@ -200,6 +200,24 @@ func TestFederationStore_RemoteUUIDsWithoutNativeFKs(t *testing.T) {
 	if err != nil || transitionedAgain {
 		t.Fatalf("expected second MarkThreadMirrorArchivedSynced=false, got %v, err=%v", transitionedAgain, err)
 	}
+
+	gotPM2, err := store.GetPostMirrorByPostAndGuild(ctx, remotePost2ID, guildID)
+	if err != nil {
+		t.Fatalf("GetPostMirrorByPostAndGuild failed: %v", err)
+	}
+	if gotPM2.AboneSynced {
+		t.Fatal("expected new PostMirror.AboneSynced=false")
+	}
+	if err := store.MarkPostMirrorAboneSynced(ctx, gotPM2.ID); err != nil {
+		t.Fatalf("MarkPostMirrorAboneSynced failed: %v", err)
+	}
+	gotPM2, err = store.GetPostMirrorByPostAndGuild(ctx, remotePost2ID, guildID)
+	if err != nil {
+		t.Fatalf("GetPostMirrorByPostAndGuild after mark failed: %v", err)
+	}
+	if !gotPM2.AboneSynced {
+		t.Fatal("expected PostMirror.AboneSynced=true after MarkPostMirrorAboneSynced")
+	}
 }
 
 func TestFederationStore_BackfillLegacyPostMirrors(t *testing.T) {
