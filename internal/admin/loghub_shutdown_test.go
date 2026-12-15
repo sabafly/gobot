@@ -269,7 +269,10 @@ func TestServer_ListenAndServe_TerminatesActiveSSEOnCancel(t *testing.T) {
 	}
 
 	select {
-	case <-eofCh:
+	case readErr := <-eofCh:
+		if readErr != nil {
+			t.Fatalf("SSE client read returned unexpected error: %v", readErr)
+		}
 	case <-time.After(time.Second):
 		t.Fatal("SSE client did not receive stream termination after server shutdown")
 	}
