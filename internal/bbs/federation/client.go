@@ -228,6 +228,9 @@ func (c *Client) ListPostsAfterRes(ctx context.Context, threadID uuid.UUID, afte
 	path := fmt.Sprintf("/api/v1/bbs/federation/threads/%s/posts?after_res=%d", url.PathEscape(threadID.String()), afterRes)
 	var out PostListResponse
 	if err := c.doJSON(ctx, http.MethodGet, path, "", nil, &out); err != nil {
+		if apiErr, ok := asAPIError(err); ok {
+			return nil, MapAPIErrorToBBS(apiErr)
+		}
 		return nil, err
 	}
 	return out.Posts, nil
