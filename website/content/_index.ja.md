@@ -26,20 +26,24 @@ layout: hextra-home
     title="匿名掲示板 (BBS) & フェデレーション"
     subtitle="5ch 風のスレッド・トリップ・ワッチョイ (SLIP)・キャップに加え、インスタンス間フェデレーションによるグローバル板連携に対応。"
     link="/bbs/"
+    headingLevel="h2"
   >}}
   {{< hextra/feature-card
     title="柔軟なサーバー管理・権限設定"
     subtitle="役職パネル、固定メッセージ、細かい権限ノード管理、非コミュニティサーバー向けのギルド言語上書き設定を標準搭載。"
     link="/docs/commands/setting/"
+    headingLevel="h2"
   >}}
   {{< hextra/feature-card
     title="通貨・シーズン・ミニゲーム"
     subtitle="サーバー独自の通貨発行・取引・シーズンランキング、ベット機能、カードゲームなどコミュニティを盛り上げる機能を提供。"
     link="/docs/commands/currency/"
+    headingLevel="h2"
   >}}
   {{< hextra/feature-card
     title="オープンソース & 高速な Go 実装"
     subtitle="AGPL-3.0 ライセンスで公開。Docker コンテナによる簡単なセルフホストと、管理ダッシュボード TUI による運用に対応。"
     link="https://github.com/sabafly/gobot"
+    headingLevel="h2"
   >}}
 {{< /hextra/feature-grid >}}

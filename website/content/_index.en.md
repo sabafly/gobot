@@ -26,20 +26,24 @@ layout: hextra-home
     title="Anonymous BBS & Federation"
     subtitle="5ch-style anonymous threads, tripcodes, SLIP badges, caps, and OAuth 2.0 cross-instance global board federation."
     link="/en/bbs/"
+    headingLevel="h2"
   >}}
   {{< hextra/feature-card
     title="Server Management & Permissions"
     subtitle="Role panels, pinned sticky messages, fine-grained permission nodes, and per-guild language overrides."
     link="/en/docs/commands/setting/"
+    headingLevel="h2"
   >}}
   {{< hextra/feature-card
     title="Economy, Seasons & Games"
     subtitle="Custom guild currencies, seasons, betting, and built-in mini-games to keep your community active."
     link="/en/docs/commands/currency/"
+    headingLevel="h2"
   >}}
   {{< hextra/feature-card
     title="Open Source & Fast Go Core"
     subtitle="Licensed under AGPL-3.0 with multi-arch Docker images and an interactive TUI admin dashboard."
     link="https://github.com/sabafly/gobot"
+    headingLevel="h2"
   >}}
 {{< /hextra/feature-grid >}}

@@ -26,6 +26,8 @@ import (
 
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/sabafly/gobot/database/models"
 	"github.com/sabafly/gobot/internal/errors"
@@ -36,18 +38,31 @@ func (c *Components) UserCreate(ctx context.Context, u discord.User) (*models.Us
 		return nil, errors.New("bot cannot use to create user")
 	}
 
-	user := models.User{
+	var user models.User
+	err := c.GormDB().Where("id = ?", u.ID).First(&user).Error
+	if err == nil {
+		return &user, nil
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, err
+	}
+
+	user = models.User{
 		ID:   u.ID,
 		Name: u.EffectiveName(),
 	}
 
-	result := c.GormDB().FirstOrCreate(&user, models.User{ID: u.ID})
+	result := c.GormDB().Clauses(clause.OnConflict{DoNothing: true}).Create(&user)
 	if result.Error != nil {
 		return nil, result.Error
 	}
 
 	if result.RowsAffected > 0 {
 		slog.Debug("新規ユーザー作成", "uid", u.ID, "uname", u.Username)
+	} else {
+		if err := c.GormDB().Where("id = ?", u.ID).First(&user).Error; err != nil {
+			return nil, err
+		}
 	}
 
 	return &user, nil

@@ -1,3 +1,8 @@
+/* Keep focused elements and hash targets clear of the sticky navbar (WCAG 2.2 SC 2.4.11 / C43). */
+html {
+  scroll-padding-top: calc(var(--hextra-navbar-height) + 1rem);
+}
+
 /* Keep text-only Hextra cards top-aligned even when neighboring cards wrap to more lines. */
 .hextra-card:not(:has(.hextra-card-image)) > div {
   margin-top: 0;
@@ -62,6 +67,17 @@
   .gobot-mobile-space {
     display: none;
   }
+}
+
+/* Reveal fenced code block copy button on keyboard focus with a visible focus ring. */
+.hextra-code-copy-btn-container:focus-within {
+  opacity: 1;
+}
+
+.hextra-code-copy-btn:focus-visible {
+  opacity: 1;
+  outline: 2px solid var(--hx-color-primary-500);
+  outline-offset: 2px;
 }
 
 /* Keep closed mobile sidebar out of tab order before JS hydration or when scripts fail,
