@@ -21,6 +21,7 @@ package discordsync_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -1597,4 +1598,242 @@ func TestRenderPostComponents_EmptyAndControlMarkerBodyFallback(t *testing.T) {
 			}
 		})
 	}
+}
+
+func makeBenchmarkReaderThread1000() (bbs.Thread, []bbs.Post, func(uint32) (string, bool)) {
+	threadID := uuid.New()
+	thread := bbs.Thread{
+		ID:       threadID,
+		Title:    "1000レスベンチマークスレッド",
+		Status:   bbs.ThreadStatusActive,
+		ResCount: 1000,
+		Rules:    bbs.BoardRules{DefaultName: "名無し", MaxRes: 1000}.Normalize(),
+	}
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, bbs.JSTLocation)
+	posts := make([]bbs.Post, 1000)
+	for i := range posts {
+		resNum := uint32(i + 1)
+		var anchors strings.Builder
+		for k := 1; k <= 10; k++ {
+			target := resNum - uint32(k)
+			if resNum <= uint32(k) {
+				target = uint32(k)
+			}
+			if k > 1 {
+				anchors.WriteByte(' ')
+			}
+			fmt.Fprintf(&anchors, ">>%d", target)
+		}
+		posts[i] = bbs.Post{
+			ID:        uuid.New(),
+			ThreadID:  threadID,
+			ResNumber: resNum,
+			Name:      "名無し",
+			AnonID:    "bench123",
+			Body:      fmt.Sprintf("%s\nテスト本文 %d", anchors.String(), resNum),
+			CreatedAt: now.Add(time.Duration(i) * time.Second),
+		}
+	}
+	resolveURL := func(resNum uint32) (string, bool) {
+		return fmt.Sprintf("https://discord.com/channels/100000000000000001/200000000000000002/%d", 500000+resNum), true
+	}
+	return thread, posts, resolveURL
+}
+
+func TestRenderReaderPage_WindowedAndLatestParity(t *testing.T) {
+	v := discordsync.PayloadValidator{}
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, bbs.JSTLocation)
+	resolveURL := func(resNum uint32) (string, bool) {
+		return fmt.Sprintf("https://discord.com/channels/100000000000000001/200000000000000002/%d", 500000+resNum), true
+	}
+
+	assertSamePayload := func(t *testing.T, label string, wantComps []discord.LayoutComponent, wantS, wantE uint32, gotComps []discord.LayoutComponent, gotS, gotE uint32) {
+		t.Helper()
+		if gotS != wantS || gotE != wantE {
+			t.Fatalf("%s: range mismatch want %d..%d, got %d..%d", label, wantS, wantE, gotS, gotE)
+		}
+		if err := v.ValidateMessageCreate(discord.NewMessageCreateV2(gotComps...).WithEphemeral(true)); err != nil {
+			t.Fatalf("%s: ValidateMessageCreate failed: %v", label, err)
+		}
+		wantJSON, err := json.Marshal(wantComps)
+		if err != nil {
+			t.Fatalf("%s: marshal want failed: %v", label, err)
+		}
+		gotJSON, err := json.Marshal(gotComps)
+		if err != nil {
+			t.Fatalf("%s: marshal got failed: %v", label, err)
+		}
+		if string(wantJSON) != string(gotJSON) {
+			t.Fatalf("%s: component payload mismatch\nwant: %s\ngot:  %s", label, wantJSON, gotJSON)
+		}
+	}
+
+	windowSlice := func(posts []bbs.Post, offset, limit int) []bbs.Post {
+		if offset >= len(posts) {
+			return nil
+		}
+		end := min(len(posts), offset+limit)
+		return posts[offset:end]
+	}
+
+	// 1. Short 3-post thread
+	shortID := uuid.New()
+	shortThread := bbs.Thread{
+		ID: shortID, Title: "Short Thread", Status: bbs.ThreadStatusActive, ResCount: 3,
+		Rules: bbs.BoardRules{DefaultName: "名無し", MaxRes: 1000}.Normalize(),
+	}
+	shortPosts := []bbs.Post{
+		{ID: uuid.New(), ThreadID: shortID, ResNumber: 1, AnonID: "a1", Body: "first", CreatedAt: now},
+		{ID: uuid.New(), ThreadID: shortID, ResNumber: 2, AnonID: "a2", Body: ">>1 second", CreatedAt: now.Add(time.Second)},
+		{ID: uuid.New(), ThreadID: shortID, ResNumber: 3, AnonID: "a3", Body: ">>1 >>2 third", CreatedAt: now.Add(2 * time.Second)},
+	}
+
+	// 2. Media-heavy 15-post thread (each post has a media URL -> 1 extra component per post)
+	mediaID := uuid.New()
+	mediaThread := bbs.Thread{
+		ID: mediaID, Title: "Media Thread", Status: bbs.ThreadStatusActive, ResCount: 15,
+		Rules: bbs.BoardRules{DefaultName: "名無し", MaxRes: 1000}.Normalize(),
+	}
+	mediaPosts := make([]bbs.Post, 15)
+	for i := range mediaPosts {
+		mediaPosts[i] = bbs.Post{
+			ID:        uuid.New(),
+			ThreadID:  mediaID,
+			ResNumber: uint32(i + 1),
+			AnonID:    "med123",
+			Body:      fmt.Sprintf("media post %d https://example.com/img/%d.png", i+1, i+1),
+			CreatedAt: now.Add(time.Duration(i) * time.Second),
+		}
+	}
+
+	// 3. Link-expanded thread where anchor URL expansion pushes size over budget
+	linkID := uuid.New()
+	linkThread := bbs.Thread{
+		ID: linkID, Title: "Link Expanded Thread", Status: bbs.ThreadStatusActive, ResCount: 8,
+		Rules: bbs.BoardRules{DefaultName: "名無し", MaxRes: 1000}.Normalize(),
+	}
+	linkPosts := make([]bbs.Post, 8)
+	for i := range linkPosts {
+		linkPosts[i] = bbs.Post{
+			ID:        uuid.New(),
+			ThreadID:  linkID,
+			ResNumber: uint32(i + 1),
+			AnonID:    "lnk123",
+			Body:      fmt.Sprintf(">>1 >>1 >>1 >>1 >>1 %s", strings.Repeat("あ", 450+(i%3)*300)),
+			CreatedAt: now.Add(time.Duration(i) * time.Second),
+		}
+	}
+
+	// 4. 1,000-post thread with 10 anchors per post
+	bigThread, bigPosts, bigResolve := makeBenchmarkReaderThread1000()
+
+	cases := []struct {
+		name       string
+		thread     bbs.Thread
+		posts      []bbs.Post
+		resolve    func(uint32) (string, bool)
+		targets    []uint32
+		rangePairs [][2]uint32
+	}{
+		{
+			name:       "short_3",
+			thread:     shortThread,
+			posts:      shortPosts,
+			resolve:    resolveURL,
+			targets:    []uint32{1, 2, 3},
+			rangePairs: [][2]uint32{{1, 2}, {2, 3}},
+		},
+		{
+			name:       "media_15",
+			thread:     mediaThread,
+			posts:      mediaPosts,
+			resolve:    nil,
+			targets:    []uint32{1, 5, 8, 12, 15},
+			rangePairs: [][2]uint32{{1, 4}, {6, 10}, {11, 14}},
+		},
+		{
+			name:       "link_expanded_8",
+			thread:     linkThread,
+			posts:      linkPosts,
+			resolve:    resolveURL,
+			targets:    []uint32{1, 3, 6, 8},
+			rangePairs: [][2]uint32{{2, 4}, {5, 7}},
+		},
+		{
+			name:       "thread_1000",
+			thread:     bigThread,
+			posts:      bigPosts,
+			resolve:    bigResolve,
+			targets:    []uint32{1, 2, 7, 500, 995, 1000},
+			rangePairs: [][2]uint32{{1, 4}, {495, 499}, {994, 998}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// "first": full vs windowed (0, MaxReaderPostsPerPage)
+			wantFirst, ws, we := discordsync.RenderReaderPageBounded(tc.thread, tc.posts, 0, 0, tc.resolve, discord.LocaleJapanese)
+			firstWin := windowSlice(tc.posts, 0, discordsync.MaxReaderPostsPerPage)
+			gotFirst, gs, ge := discordsync.RenderReaderPageBounded(tc.thread, firstWin, 0, 0, tc.resolve, discord.LocaleJapanese)
+			assertSamePayload(t, "first", wantFirst, ws, we, gotFirst, gs, ge)
+
+			// "latest": full ComputeLatestReaderStartIndex+RenderReaderPageBounded vs full RenderLatestReaderPage vs windowed RenderLatestReaderPage
+			latestIdx := discordsync.ComputeLatestReaderStartIndex(tc.thread, tc.posts, tc.resolve, discord.LocaleJapanese)
+			wantLatest, ws, we := discordsync.RenderReaderPageBounded(tc.thread, tc.posts, latestIdx, 0, tc.resolve, discord.LocaleJapanese)
+
+			gotLatestFull, gs, ge := discordsync.RenderLatestReaderPage(tc.thread, tc.posts, tc.resolve, discord.LocaleJapanese)
+			assertSamePayload(t, "latest_full", wantLatest, ws, we, gotLatestFull, gs, ge)
+
+			latestOffset := max(0, int(tc.thread.ResCount)-2*discordsync.MaxReaderPostsPerPage)
+			latestWin := windowSlice(tc.posts, latestOffset, 2*discordsync.MaxReaderPostsPerPage)
+			gotLatestWin, gs, ge := discordsync.RenderLatestReaderPage(tc.thread, latestWin, tc.resolve, discord.LocaleJapanese)
+			assertSamePayload(t, "latest_windowed", wantLatest, ws, we, gotLatestWin, gs, ge)
+
+			// Single target res numbers
+			for _, targetRes := range tc.targets {
+				wantComps, ws, we := discordsync.RenderReaderPageBounded(tc.thread, tc.posts, int(targetRes-1), 0, tc.resolve, discord.LocaleJapanese)
+				offset := max(0, int(targetRes)-(discordsync.MaxReaderPostsPerPage+1))
+				windowStartRes := offset + 1
+				limit := int(targetRes) - windowStartRes + discordsync.MaxReaderPostsPerPage
+				win := windowSlice(tc.posts, offset, limit)
+				startIdx := int(targetRes) - windowStartRes
+				gotComps, gs, ge := discordsync.RenderReaderPageBounded(tc.thread, win, startIdx, 0, tc.resolve, discord.LocaleJapanese)
+				assertSamePayload(t, fmt.Sprintf("target_%d", targetRes), wantComps, ws, we, gotComps, gs, ge)
+			}
+
+			// Bounded ranges
+			for _, rp := range tc.rangePairs {
+				targetRes, maxEndRes := rp[0], rp[1]
+				wantComps, ws, we := discordsync.RenderReaderPageBounded(tc.thread, tc.posts, int(targetRes-1), maxEndRes, tc.resolve, discord.LocaleJapanese)
+				offset := max(0, int(targetRes)-(discordsync.MaxReaderPostsPerPage+1))
+				windowStartRes := offset + 1
+				limit := int(targetRes) - windowStartRes + discordsync.MaxReaderPostsPerPage
+				win := windowSlice(tc.posts, offset, limit)
+				startIdx := int(targetRes) - windowStartRes
+				gotComps, gs, ge := discordsync.RenderReaderPageBounded(tc.thread, win, startIdx, maxEndRes, tc.resolve, discord.LocaleJapanese)
+				assertSamePayload(t, fmt.Sprintf("range_%d_%d", targetRes, maxEndRes), wantComps, ws, we, gotComps, gs, ge)
+			}
+		})
+	}
+}
+
+func BenchmarkRenderReaderPage_1000Posts(b *testing.B) {
+	thread, posts, resolveURL := makeBenchmarkReaderThread1000()
+	b.Run("FullSlice_Latest", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			startIdx := discordsync.ComputeLatestReaderStartIndex(thread, posts, resolveURL, discord.LocaleJapanese)
+			_, _, _ = discordsync.RenderReaderPage(thread, posts, startIdx, resolveURL, discord.LocaleJapanese)
+		}
+	})
+	b.Run("Windowed_RenderLatestReaderPage", func(b *testing.B) {
+		offset := max(0, int(thread.ResCount)-2*discordsync.MaxReaderPostsPerPage)
+		window := posts[offset:]
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			_, _, _ = discordsync.RenderLatestReaderPage(thread, window, resolveURL, discord.LocaleJapanese)
+		}
+	})
 }

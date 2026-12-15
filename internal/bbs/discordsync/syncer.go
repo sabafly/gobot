@@ -20,6 +20,7 @@
 package discordsync
 
 import (
+	"container/heap"
 	"context"
 	"errors"
 	"fmt"
@@ -78,6 +79,52 @@ type mountThreadKey struct {
 	threadID uuid.UUID
 }
 
+type postSyncWaiter struct {
+	resNumber uint32
+	seq       uint64
+	ready     chan struct{}
+	index     int
+	granted   bool
+}
+
+type postSyncWaiterHeap []*postSyncWaiter
+
+func (h postSyncWaiterHeap) Len() int { return len(h) }
+
+func (h postSyncWaiterHeap) Less(i, j int) bool {
+	if h[i].resNumber != h[j].resNumber {
+		return h[i].resNumber < h[j].resNumber
+	}
+	return h[i].seq < h[j].seq
+}
+
+func (h postSyncWaiterHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index = i
+	h[j].index = j
+}
+
+func (h *postSyncWaiterHeap) Push(x any) {
+	w := x.(*postSyncWaiter)
+	w.index = len(*h)
+	*h = append(*h, w)
+}
+
+func (h *postSyncWaiterHeap) Pop() any {
+	old := *h
+	n := len(old)
+	w := old[n-1]
+	old[n-1] = nil
+	w.index = -1
+	*h = old[:n-1]
+	return w
+}
+
+type postSyncQueue struct {
+	running bool
+	waiters postSyncWaiterHeap
+}
+
 // Syncer bridges BBS domain state with Discord channels, threads, and multi-guild mirrors.
 type Syncer struct {
 	Service               *bbs.Service
@@ -95,6 +142,9 @@ type Syncer struct {
 	anchorQ           map[snowflake.ID]*anchorQueue
 	localeRefreshMu   sync.Mutex
 	localeRefresh     map[snowflake.ID]*guildLocaleRefreshState
+	postSyncMu        sync.Mutex
+	postSyncSeq       uint64
+	postSyncQ         map[mountThreadKey]*postSyncQueue
 	threadEditLocks   bbs.KeyedMutex[snowflake.ID]
 	channelGuideLocks bbs.KeyedMutex[snowflake.ID]
 	mountThreadLocks  bbs.KeyedMutex[mountThreadKey]
@@ -856,6 +906,86 @@ func (s *Syncer) ensureThreadMirror(
 	return mirror, nil
 }
 
+func (s *Syncer) acquirePostSyncTurn(ctx context.Context, key mountThreadKey, resNumber uint32) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	s.postSyncMu.Lock()
+	if s.postSyncQ == nil {
+		s.postSyncQ = make(map[mountThreadKey]*postSyncQueue)
+	}
+	q, ok := s.postSyncQ[key]
+	if !ok {
+		q = &postSyncQueue{}
+		s.postSyncQ[key] = q
+	}
+	if !q.running {
+		q.running = true
+		s.postSyncMu.Unlock()
+		return func() { s.releasePostSyncTurn(key, q) }, nil
+	}
+
+	s.postSyncSeq++
+	w := &postSyncWaiter{
+		resNumber: resNumber,
+		seq:       s.postSyncSeq,
+		ready:     make(chan struct{}),
+		index:     -1,
+	}
+	heap.Push(&q.waiters, w)
+	s.postSyncMu.Unlock()
+
+	select {
+	case <-w.ready:
+		if err := ctx.Err(); err != nil {
+			s.releasePostSyncTurn(key, q)
+			return nil, err
+		}
+		return func() { s.releasePostSyncTurn(key, q) }, nil
+	case <-ctx.Done():
+		s.postSyncMu.Lock()
+		if w.granted {
+			s.postSyncMu.Unlock()
+			s.releasePostSyncTurn(key, q)
+			return nil, ctx.Err()
+		}
+		if w.index >= 0 {
+			heap.Remove(&q.waiters, w.index)
+		}
+		if !q.running && len(q.waiters) == 0 && s.postSyncQ[key] == q {
+			delete(s.postSyncQ, key)
+		}
+		s.postSyncMu.Unlock()
+		return nil, ctx.Err()
+	}
+}
+
+func (s *Syncer) releasePostSyncTurn(key mountThreadKey, q *postSyncQueue) {
+	s.postSyncMu.Lock()
+	defer s.postSyncMu.Unlock()
+
+	if len(q.waiters) > 0 {
+		next := heap.Pop(&q.waiters).(*postSyncWaiter)
+		next.granted = true
+		close(next.ready)
+		return
+	}
+	q.running = false
+	if s.postSyncQ[key] == q {
+		delete(s.postSyncQ, key)
+	}
+}
+
+func (s *Syncer) postSyncQueueLen() int {
+	s.postSyncMu.Lock()
+	defer s.postSyncMu.Unlock()
+	return len(s.postSyncQ)
+}
+
 func (s *Syncer) mirrorPostToMount(
 	ctx context.Context,
 	client *bot.Client,
@@ -866,6 +996,12 @@ func (s *Syncer) mirrorPostToMount(
 	backwardRefs []uint32,
 	locale discord.Locale,
 ) (snowflake.ID, snowflake.ID, error) {
+	releaseTurn, err := s.acquirePostSyncTurn(ctx, mountThreadKey{mountID: mount.ID, threadID: thread.ID}, post.ResNumber)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer releaseTurn()
+
 	allowed, probeSeq, release := s.Guard.AcquireMountWithProbe(mount.ID, time.Now())
 	if !allowed {
 		return 0, 0, errors.New("sync skipped due to circuit breaker or invalid-request throttle")
@@ -877,12 +1013,21 @@ func (s *Syncer) mirrorPostToMount(
 		return 0, 0, err
 	}
 	if existingPM, pmErr := s.Service.Store.GetPostMirrorByPostAndGuild(ctx, post.ID, mount.GuildID); pmErr == nil && existingPM != nil {
+		if post.ResNumber == mirror.SyncedUpToRes+1 {
+			if newWatermark, advErr := s.Service.Store.AdvanceThreadMirrorSyncContiguous(ctx, mirror.ID, post.ResNumber); advErr == nil {
+				mirror.SyncedUpToRes = newWatermark
+			}
+		}
 		return mirror.DiscordThreadID, existingPM.DiscordMessageID, nil
 	}
 
 	mountLocale := s.resolveMountLocaleWithFallback(ctx, client, mount, locale)
 
-	resolveURL := s.guildURLResolver(ctx, thread.ID, mount.GuildID, mirror.DiscordThreadID)
+	var preloadAnchors []uint32
+	if !post.Abone {
+		preloadAnchors = bbs.ExtractAnchors(post.Body, thread.Rules.Normalize().MaxRes)
+	}
+	resolveURL := s.guildURLResolver(ctx, thread.ID, mount.GuildID, mirror.DiscordThreadID, preloadAnchors...)
 	msgCreate := RenderPostMessageCreate(post, thread, resolveURL, mountLocale)
 	if err := s.Validator.ValidateMessageCreate(msgCreate); err != nil {
 		return 0, 0, err
@@ -899,6 +1044,11 @@ func (s *Syncer) mirrorPostToMount(
 		if existingPM, pmErr := s.Service.Store.GetPostMirrorByPostAndGuild(ctx, post.ID, mount.GuildID); pmErr == nil && existingPM != nil {
 			alreadyMirrored = true
 			sent = &discord.Message{ID: existingPM.DiscordMessageID}
+			if post.ResNumber == mirror.SyncedUpToRes+1 {
+				if newWatermark, advErr := s.Service.Store.AdvanceThreadMirrorSyncContiguous(ctx, mirror.ID, post.ResNumber); advErr == nil {
+					mirror.SyncedUpToRes = newWatermark
+				}
+			}
 			return
 		}
 
@@ -930,12 +1080,25 @@ func (s *Syncer) mirrorPostToMount(
 			DiscordMessageID: sent.ID,
 			CreatedAt:        time.Now(),
 		}); dbErr != nil {
+			if delErr := client.Rest.DeleteMessage(mirror.DiscordThreadID, sent.ID); delErr != nil {
+				slog.Warn("bbs failed to cleanup orphan discord message after post mirror save error",
+					"discord_thread_id", mirror.DiscordThreadID,
+					"discord_message_id", sent.ID,
+					"post_id", post.ID,
+					"err", delErr)
+			}
 			sendMirrorErr = dbErr
 			return
 		}
 
-		mirror.SyncedUpToRes = max(mirror.SyncedUpToRes, post.ResNumber)
-		_ = s.Service.Store.AdvanceThreadMirrorSync(ctx, mirror.ID, post.ResNumber)
+		if newWatermark, advErr := s.Service.Store.AdvanceThreadMirrorSyncContiguous(ctx, mirror.ID, post.ResNumber); advErr != nil {
+			slog.Warn("bbs failed to advance thread mirror contiguous sync watermark",
+				"mirror_id", mirror.ID,
+				"res_number", post.ResNumber,
+				"err", advErr)
+		} else {
+			mirror.SyncedUpToRes = newWatermark
+		}
 
 		if freshTh, tErr := s.Service.GetThread(ctx, thread.ID); tErr == nil && freshTh != nil {
 			latestThread = *freshTh
@@ -1081,7 +1244,7 @@ func (s *Syncer) processAnchorJob(discordThreadID snowflake.ID, job anchorItem) 
 	if err != nil {
 		return
 	}
-	resolveURL := s.guildURLResolver(ctx, job.thread.ID, job.guildID, discordThreadID)
+	maxRes := job.thread.Rules.Normalize().MaxRes
 	for _, resNum := range job.resNums {
 		func() {
 			s.threadEditLocks.Lock(discordThreadID)
@@ -1097,6 +1260,8 @@ func (s *Syncer) processAnchorJob(discordThreadID snowflake.ID, job anchorItem) 
 			if err != nil {
 				return
 			}
+			preloadAnchors := bbs.ExtractAnchors(post.Body, maxRes)
+			resolveURL := s.guildURLResolver(ctx, job.thread.ID, job.guildID, discordThreadID, preloadAnchors...)
 			mu := RenderPostMessageUpdate(*post, job.thread, resolveURL, job.locale)
 			if err := s.Validator.ValidateMessageUpdate(mu, true); err != nil {
 				return
@@ -1540,10 +1705,24 @@ func CanSendDMToUser(ctx context.Context, gdb *database.DB, userID snowflake.ID)
 	return u.DMEnabled
 }
 
-func (s *Syncer) guildURLResolver(ctx context.Context, threadID uuid.UUID, guildID snowflake.ID, discordThreadID snowflake.ID) func(resNum uint32) (string, bool) {
+func (s *Syncer) guildURLResolver(ctx context.Context, threadID uuid.UUID, guildID snowflake.ID, discordThreadID snowflake.ID, preload ...uint32) func(resNum uint32) (string, bool) {
 	var mu sync.Mutex
-	cache := make(map[uint32]string)
+	cache := make(map[uint32]string, len(preload))
 	missed := make(map[uint32]bool)
+	if len(preload) > 0 {
+		if mirrors, err := s.Service.Store.ListPostMirrorsByResNumbersAndGuild(ctx, threadID, preload, guildID); err == nil {
+			for _, resNum := range preload {
+				if resNum == 0 {
+					continue
+				}
+				if pm, ok := mirrors[resNum]; ok && pm.DiscordMessageID != 0 {
+					cache[resNum] = discord.MessageURL(guildID, discordThreadID, pm.DiscordMessageID)
+				} else {
+					missed[resNum] = true
+				}
+			}
+		}
+	}
 	return func(resNum uint32) (string, bool) {
 		mu.Lock()
 		if u, ok := cache[resNum]; ok {

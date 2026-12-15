@@ -28,6 +28,7 @@ import (
 	"github.com/sabafly/gobot/database"
 	"github.com/sabafly/gobot/database/models"
 	"github.com/sabafly/gobot/internal/i18n"
+	"github.com/sabafly/gobot/internal/permissions"
 
 	"github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/discord"
@@ -120,39 +121,14 @@ func (c *Components) OnGuildLeave() func(event *events.GuildLeave) {
 
 		// Use transaction for deletion
 		if err := c.GormDB().Transaction(func(tx *gorm.DB) error {
-			if err := tx.Where("guild_id = ?", event.Guild.ID).Delete(&models.Member{}).Error; err != nil {
-				slog.Error("ギルド脱退 メンバー削除に失敗", "err", err)
-				return err
+			// Explicitly delete guild-scoped word suffixes rather than nullifying guild_id.
+			if tx.Migrator().HasTable(&models.WordSuffix{}) {
+				if err := tx.Where("guild_id = ?", event.Guild.ID).Delete(&models.WordSuffix{}).Error; err != nil {
+					slog.Error("ギルド脱退 ワードサフィックス削除に失敗", "err", err)
+					return err
+				}
 			}
-			if err := tx.Where("guild_id = ?", event.Guild.ID).Delete(&models.MessagePin{}).Error; err != nil {
-				slog.Error("ギルド脱退 メッセージピン削除に失敗", "err", err)
-				return err
-			}
-			if err := tx.Where("guild_id = ?", event.Guild.ID).Delete(&models.MessageRemind{}).Error; err != nil {
-				slog.Error("ギルド脱退 メッセージリマインド削除に失敗", "err", err)
-				return err
-			}
-			if err := tx.Where("guild_id = ?", event.Guild.ID).Delete(&models.BumpSchedule{}).Error; err != nil {
-				slog.Error("ギルド脱退 Bumpスケジュール削除に失敗", "err", err)
-				return err
-			}
-			if err := tx.Where("guild_id = ?", event.Guild.ID).Delete(&models.RolePanelPlaced{}).Error; err != nil {
-				slog.Error("ギルド脱退 ロールパネル配置削除に失敗", "err", err)
-				return err
-			}
-			if err := tx.Where("guild_id = ?", event.Guild.ID).Delete(&models.RolePanelEdit{}).Error; err != nil {
-				slog.Error("ギルド脱退 ロールパネル編集削除に失敗", "err", err)
-				return err
-			}
-			if err := tx.Where("guild_id = ?", event.Guild.ID).Delete(&models.RolePanel{}).Error; err != nil {
-				slog.Error("ギルド脱退 ロールパネル削除に失敗", "err", err)
-				return err
-			}
-			if err := tx.Where("guild_id = ?", event.Guild.ID).Delete(&models.WordSuffix{}).Error; err != nil {
-				slog.Error("ギルド脱退 ワードサフィックス削除に失敗", "err", err)
-				return err
-			}
-			if err := tx.Delete(&models.Guild{ID: event.Guild.ID}).Error; err != nil {
+			if _, err := database.DeleteGuildsWithDependentsTx(tx, []snowflake.ID{event.Guild.ID}); err != nil {
 				slog.Error("ギルド脱退 ギルド削除に失敗", "err", err)
 				return err
 			}
@@ -161,6 +137,7 @@ func (c *Components) OnGuildLeave() func(event *events.GuildLeave) {
 			slog.Error("ギルド脱退 データベースからの削除に失敗", "err", err)
 			return
 		}
+		c.EvictGuildLocaleOverride(event.Guild.ID)
 	}
 }
 
@@ -176,9 +153,10 @@ func (c *Components) GuildCreate(ctx context.Context, ownerID snowflake.ID, g *d
 
 	slog.Debug("新規ギルド作成", "gid", g.ID)
 	guild = models.Guild{
-		ID:      g.ID,
-		Name:    g.Name,
-		OwnerID: &ownerID,
+		ID:          g.ID,
+		Name:        g.Name,
+		OwnerID:     &ownerID,
+		Permissions: make(map[snowflake.ID]permissions.Permission),
 	}
 	if err := c.GormDB().Create(&guild).Error; err != nil {
 		return nil, err
@@ -207,10 +185,14 @@ func (c *Components) GuildRequest(client *bot.Client, gid snowflake.ID) (*discor
 
 func (c *Components) InitializeGuild(ctx context.Context, guild discord.Guild) error {
 	g := models.Guild{
+		ID:          guild.ID,
+		OwnerID:     &guild.OwnerID,
+		Permissions: make(map[snowflake.ID]permissions.Permission),
+	}
+	if err := c.GormDB().Where(models.Guild{
 		ID:      guild.ID,
 		OwnerID: &guild.OwnerID,
-	}
-	if err := c.GormDB().Where(g).FirstOrCreate(&g).Error; err != nil {
+	}).FirstOrCreate(&g).Error; err != nil {
 		return err
 	}
 	return nil
@@ -284,6 +266,20 @@ func (c *Components) SetGuildLocaleOverride(ctx context.Context, guildID snowfla
 	c.guildLocaleCache[guildID] = locale
 	c.guildLocaleCacheMu.Unlock()
 	return nil
+}
+
+// EvictGuildLocaleOverride removes cached locale overrides for the given guild IDs.
+func (c *Components) EvictGuildLocaleOverride(guildIDs ...snowflake.ID) {
+	if c == nil || len(guildIDs) == 0 {
+		return
+	}
+	c.guildLocaleCacheMu.Lock()
+	if c.guildLocaleCache != nil {
+		for _, id := range guildIDs {
+			delete(c.guildLocaleCache, id)
+		}
+	}
+	c.guildLocaleCacheMu.Unlock()
 }
 
 // ResolveGuildLocale returns the effective locale for guildID:

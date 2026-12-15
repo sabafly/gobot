@@ -229,9 +229,13 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ authCo
 	dbConnected := false
 	var dbLatencyMs int64
 	var dbErrStr string
-	var dbGuilds, dbUsers int64
+	var dbGuilds, dbUsers, activeSessions int64
+	var bbsSummary BBSSummary
 
 	if s.db != nil && s.db.DB != nil {
+		if s.bbsSvc != nil {
+			bbsSummary.Available = true
+		}
 		pingStart := time.Now()
 		if sqlDB, err := s.db.DB.DB(); err != nil {
 			dbErrStr = err.Error()
@@ -242,16 +246,23 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ authCo
 			dbLatencyMs = time.Since(pingStart).Milliseconds()
 		}
 
-		gdb := s.db.DB.WithContext(ctx)
-		if gdb.Migrator().HasTable(&models.Guild{}) {
-			_ = gdb.Model(&models.Guild{}).Count(&dbGuilds).Error
-		}
-		if gdb.Migrator().HasTable(&models.User{}) {
-			_ = gdb.Model(&models.User{}).Count(&dbUsers).Error
+		if dbConnected {
+			counts := s.collectOverviewCounts(ctx, now)
+			dbGuilds = counts.DBGuilds
+			dbUsers = counts.DBUsers
+			activeSessions = counts.ActiveSessions
+			if s.bbsSvc != nil {
+				bbsSummary.Categories = counts.BBSCategories
+				bbsSummary.Boards = counts.BBSBoards
+				bbsSummary.ActiveMounts = counts.BBSActiveMounts
+				bbsSummary.Threads = counts.BBSThreads
+				bbsSummary.Posts = counts.BBSPosts
+				bbsSummary.OpenReports = counts.BBSOpenReports
+				bbsSummary.ActiveBans = counts.BBSActiveBans
+			}
 		}
 	}
 
-	activeSessions, _ := s.sessions.CountActive(ctx)
 	logLen, logCap := s.logHub.Stats()
 
 	var botConnected bool
@@ -305,8 +316,6 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ authCo
 		}
 	}
 
-	bbsSummary := s.collectBBSSummary(ctx)
-
 	writeJSON(w, http.StatusOK, OverviewResponse{
 		Version:        s.version,
 		StartedAt:      s.startedAt,
@@ -332,34 +341,132 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request, _ authCo
 	})
 }
 
-func (s *Server) collectBBSSummary(ctx context.Context) BBSSummary {
-	if s.bbsSvc == nil || s.db == nil || s.db.DB == nil {
-		return BBSSummary{}
+type overviewCounts struct {
+	DBGuilds        int64 `gorm:"column:db_guilds"`
+	DBUsers         int64 `gorm:"column:db_users"`
+	ActiveSessions  int64 `gorm:"column:active_sessions"`
+	BBSCategories   int64 `gorm:"column:bbs_categories"`
+	BBSBoards       int64 `gorm:"column:bbs_boards"`
+	BBSActiveMounts int64 `gorm:"column:bbs_active_mounts"`
+	BBSThreads      int64 `gorm:"column:bbs_threads"`
+	BBSPosts        int64 `gorm:"column:bbs_posts"`
+	BBSOpenReports  int64 `gorm:"column:bbs_open_reports"`
+	BBSActiveBans   int64 `gorm:"column:bbs_active_bans"`
+}
+
+type overviewCountSpec struct {
+	table string
+	expr  string
+	args  []any
+}
+
+func (s *Server) overviewCountSpecs(now time.Time) []overviewCountSpec {
+	specs := make([]overviewCountSpec, 0, 10)
+	specs = append(specs,
+		overviewCountSpec{
+			table: "guilds",
+			expr:  "(SELECT COUNT(*) FROM guilds) AS db_guilds",
+		},
+		overviewCountSpec{
+			table: "users",
+			expr:  "(SELECT COUNT(*) FROM users) AS db_users",
+		},
+	)
+	if s.sessions != nil && s.sessions.db != nil {
+		specs = append(specs, overviewCountSpec{
+			table: models.AdminSession{}.TableName(),
+			expr:  "(SELECT COUNT(*) FROM admin_sessions WHERE revoked_at IS NULL AND expires_at > ?) AS active_sessions",
+			args:  []any{now},
+		})
+	}
+	if s.bbsSvc != nil {
+		specs = append(specs,
+			overviewCountSpec{
+				table: gormstore.BBSCategory{}.TableName(),
+				expr:  "(SELECT COUNT(*) FROM bbs_categories) AS bbs_categories",
+			},
+			overviewCountSpec{
+				table: gormstore.BBSBoard{}.TableName(),
+				expr:  "(SELECT COUNT(*) FROM bbs_boards) AS bbs_boards",
+			},
+			overviewCountSpec{
+				table: gormstore.BBSBoardMount{}.TableName(),
+				expr:  "(SELECT COUNT(*) FROM bbs_board_mounts WHERE active = ?) AS bbs_active_mounts",
+				args:  []any{true},
+			},
+			overviewCountSpec{
+				table: gormstore.BBSThread{}.TableName(),
+				expr:  "(SELECT COUNT(*) FROM bbs_threads) AS bbs_threads",
+			},
+			overviewCountSpec{
+				table: gormstore.BBSPost{}.TableName(),
+				expr:  "(SELECT COUNT(*) FROM bbs_posts) AS bbs_posts",
+			},
+			overviewCountSpec{
+				table: gormstore.BBSReport{}.TableName(),
+				expr:  "(SELECT COUNT(*) FROM bbs_reports WHERE status = ?) AS bbs_open_reports",
+				args:  []any{string(bbs.ReportStatusOpen)},
+			},
+			overviewCountSpec{
+				table: gormstore.BBSBan{}.TableName(),
+				expr:  "(SELECT COUNT(*) FROM bbs_bans WHERE expires_at IS NULL OR expires_at > ?) AS bbs_active_bans",
+				args:  []any{now},
+			},
+		)
+	}
+	return specs
+}
+
+func runOverviewCountQuery(gdb *gorm.DB, specs []overviewCountSpec) (overviewCounts, error) {
+	if len(specs) == 0 {
+		return overviewCounts{}, nil
+	}
+	exprs := make([]string, 0, len(specs))
+	args := make([]any, 0, len(specs))
+	for _, spec := range specs {
+		exprs = append(exprs, spec.expr)
+		args = append(args, spec.args...)
+	}
+	var counts overviewCounts
+	query := "SELECT " + strings.Join(exprs, ", ")
+	if err := gdb.Raw(query, args...).Scan(&counts).Error; err != nil {
+		return overviewCounts{}, err
+	}
+	return counts, nil
+}
+
+func (s *Server) collectOverviewCounts(ctx context.Context, now time.Time) overviewCounts {
+	if s.db == nil || s.db.DB == nil {
+		return overviewCounts{}
 	}
 	gdb := s.db.DB.WithContext(ctx)
-	summary := BBSSummary{Available: true}
-	if gdb.Migrator().HasTable(&gormstore.BBSCategory{}) {
-		_ = gdb.Model(&gormstore.BBSCategory{}).Count(&summary.Categories).Error
+	specs := s.overviewCountSpecs(now)
+
+	counts, err := runOverviewCountQuery(gdb, specs)
+	if err == nil || ctx.Err() != nil {
+		return counts
 	}
-	if gdb.Migrator().HasTable(&gormstore.BBSBoard{}) {
-		_ = gdb.Model(&gormstore.BBSBoard{}).Count(&summary.Boards).Error
+
+	tables, tableErr := gdb.Migrator().GetTables()
+	if tableErr != nil {
+		return overviewCounts{}
 	}
-	if gdb.Migrator().HasTable(&gormstore.BBSBoardMount{}) {
-		_ = gdb.Model(&gormstore.BBSBoardMount{}).Where("active = ?", true).Count(&summary.ActiveMounts).Error
+	existing := make(map[string]struct{}, len(tables))
+	for _, table := range tables {
+		existing[strings.ToLower(table)] = struct{}{}
 	}
-	if gdb.Migrator().HasTable(&gormstore.BBSThread{}) {
-		_ = gdb.Model(&gormstore.BBSThread{}).Count(&summary.Threads).Error
+
+	filtered := make([]overviewCountSpec, 0, len(specs))
+	for _, spec := range specs {
+		if _, ok := existing[strings.ToLower(spec.table)]; ok {
+			filtered = append(filtered, spec)
+		}
 	}
-	if gdb.Migrator().HasTable(&gormstore.BBSPost{}) {
-		_ = gdb.Model(&gormstore.BBSPost{}).Count(&summary.Posts).Error
+	if len(filtered) == 0 {
+		return overviewCounts{}
 	}
-	if gdb.Migrator().HasTable(&gormstore.BBSReport{}) {
-		_ = gdb.Model(&gormstore.BBSReport{}).Where("status = ?", string(bbs.ReportStatusOpen)).Count(&summary.OpenReports).Error
-	}
-	if gdb.Migrator().HasTable(&gormstore.BBSBan{}) {
-		_ = gdb.Model(&gormstore.BBSBan{}).Where("expires_at IS NULL OR expires_at > ?", time.Now().UTC()).Count(&summary.ActiveBans).Error
-	}
-	return summary
+	counts, _ = runOverviewCountQuery(gdb, filtered)
+	return counts
 }
 
 // --- Logs ---
@@ -769,6 +876,9 @@ func (s *Server) handleDeleteGuild(w http.ResponseWriter, r *http.Request, auth 
 		writeError(w, http.StatusNotFound, "not_found", "guild not found in database")
 		return
 	}
+	if s.components != nil {
+		s.components.EvictGuildLocaleOverride(gid)
+	}
 	s.audit.RecordAction(ctx, auth.Session.UserID, auth.Principal.DisplayName, auth.Principal.Role,
 		"guild.delete", "guild", gid.String(),
 		fmt.Sprintf("Deleted guild %s from database", gid.String()),
@@ -911,6 +1021,9 @@ func (s *Server) handlePruneGuilds(w http.ResponseWriter, r *http.Request, auth 
 			map[string]any{"error": err.Error()}, "error", s.clientRemoteAddr(r))
 		writeError(w, http.StatusInternalServerError, "guild_prune_failed", err.Error())
 		return
+	}
+	if s.components != nil {
+		s.components.EvictGuildLocaleOverride(ids...)
 	}
 
 	resp.DeletedCount = int(deletedTotal)

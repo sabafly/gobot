@@ -212,17 +212,20 @@ func TestSubscriber_SSEBurst256NoOverflowUnderSlowSyncer(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 
-	// Give the worker enough time to finish at least 3 events to verify FIFO ordering and cursor advancement.
+	// Give the worker enough time to finish at least 3 events and advance the cursor.
 	orderDeadline := time.Now().Add(5 * time.Second)
 	for {
 		mu.Lock()
 		n := len(processedSeqs)
 		mu.Unlock()
-		if n >= 3 {
+		sub.mu.Lock()
+		curLastSeq := sub.lastSeq
+		sub.mu.Unlock()
+		if n >= 3 && curLastSeq >= 3 {
 			break
 		}
 		if time.Now().After(orderDeadline) {
-			t.Fatalf("timed out waiting for worker to complete events, got %d", n)
+			t.Fatalf("timed out waiting for worker to complete events, got processed=%d lastSeq=%d", n, curLastSeq)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -249,11 +252,15 @@ func TestSubscriber_SSEBurst256NoOverflowUnderSlowSyncer(t *testing.T) {
 		}
 	}
 
+	lastCompleted := seqs[len(seqs)-1]
 	sub.mu.Lock()
 	gotLastSeq := sub.lastSeq
 	sub.mu.Unlock()
-	if gotLastSeq != seqs[len(seqs)-1] {
-		t.Fatalf("expected lastSeq=%d to match last completed event, got %d", seqs[len(seqs)-1], gotLastSeq)
+	// Because connectOnce intentionally skips advancing lastSeq if workerCtx is cancelled
+	// after eventHandler returns, gotLastSeq may trail lastCompleted by at most 1 when
+	// cancel() races with the final completed event.
+	if gotLastSeq < 3 || gotLastSeq > lastCompleted || gotLastSeq < lastCompleted-1 {
+		t.Fatalf("expected lastSeq in [%d, %d] (and >= 3) after cancellation, got %d", lastCompleted-1, lastCompleted, gotLastSeq)
 	}
 }
 
@@ -765,7 +772,9 @@ func TestSubscriber_ResyncMountedBoardsDeduplicatesAndRunsConcurrently(t *testin
 	)
 	subSerial.resyncConcurrency = 1
 	startSerial := time.Now()
-	subSerial.resyncMountedBoards(context.Background(), nil, nil)
+	if err := subSerial.resyncMountedBoards(context.Background(), nil, nil); err != nil {
+		t.Fatalf("serial resyncMountedBoards failed: %v", err)
+	}
 	serialDur := time.Since(startSerial)
 
 	subConcurrent, getBoardConcurrent, maxInFlightConcurrent, _ := setupResyncBenchmarkEnv(
@@ -773,7 +782,9 @@ func TestSubscriber_ResyncMountedBoardsDeduplicatesAndRunsConcurrently(t *testin
 	)
 	subConcurrent.resyncConcurrency = targetConcurrency
 	startConcurrent := time.Now()
-	subConcurrent.resyncMountedBoards(context.Background(), nil, nil)
+	if err := subConcurrent.resyncMountedBoards(context.Background(), nil, nil); err != nil {
+		t.Fatalf("concurrent resyncMountedBoards failed: %v", err)
+	}
 	concurrentDur := time.Since(startConcurrent)
 
 	// Verify GetBoard deduplication: 2 unique boards across 6 mounts => 2 GetBoard calls.
@@ -897,7 +908,9 @@ func BenchmarkSubscriber_ResyncMountedBoards(b *testing.B) {
 		sub.resyncConcurrency = 1
 		b.ResetTimer()
 		for b.Loop() {
-			sub.resyncMountedBoards(context.Background(), nil, nil)
+			if err := sub.resyncMountedBoards(context.Background(), nil, nil); err != nil {
+				b.Fatalf("resyncMountedBoards failed: %v", err)
+			}
 		}
 	})
 
@@ -906,7 +919,9 @@ func BenchmarkSubscriber_ResyncMountedBoards(b *testing.B) {
 		sub.resyncConcurrency = defaultResyncConcurrency
 		b.ResetTimer()
 		for b.Loop() {
-			sub.resyncMountedBoards(context.Background(), nil, nil)
+			if err := sub.resyncMountedBoards(context.Background(), nil, nil); err != nil {
+				b.Fatalf("resyncMountedBoards failed: %v", err)
+			}
 		}
 	})
 }

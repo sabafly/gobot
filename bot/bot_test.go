@@ -21,11 +21,18 @@ package bot
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
+
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
+
+	"github.com/sabafly/gobot/database"
 )
 
 func TestPprofFlagDefaults(t *testing.T) {
@@ -133,4 +140,121 @@ func TestServePprof_GracefulShutdown(t *testing.T) {
 		t.Fatalf("expected port %s to be released after shutdown, got: %v", addr, err)
 	}
 	_ = ln2.Close()
+}
+
+func TestReadyWaiter_CancelBeforeReady(t *testing.T) {
+	w := newReadyWaiter()
+	ctx, cancel := context.WithCancel(context.Background())
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- w.Wait(ctx)
+	}()
+
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for readyWaiter.Wait to unblock on context cancel")
+	}
+}
+
+func TestReadyWaiter_MultipleReadySignalsDoNotBlock(t *testing.T) {
+	w := newReadyWaiter()
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			w.Signal()
+		})
+	}
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("multiple concurrent Signal calls blocked")
+	}
+
+	// Additional signal after Wait must also not block or panic.
+	if err := w.Wait(context.Background()); err != nil {
+		t.Fatalf("expected nil from Wait after Signal, got %v", err)
+	}
+	w.Signal()
+}
+
+type fakeDiscordCloser struct {
+	called   bool
+	ctxErr   error
+	deadline time.Time
+	hasDead  bool
+}
+
+func (f *fakeDiscordCloser) Close(ctx context.Context) {
+	f.called = true
+	if ctx != nil {
+		f.ctxErr = ctx.Err()
+		f.deadline, f.hasDead = ctx.Deadline()
+	}
+}
+
+func TestCloseDiscordClient_UsesFreshBoundedTimeoutContext(t *testing.T) {
+	fake := &fakeDiscordCloser{}
+	before := time.Now()
+	closeDiscordClient(fake)
+
+	if !fake.called {
+		t.Fatal("expected Close to be called on discord client")
+	}
+	if fake.ctxErr != nil {
+		t.Fatalf("expected uncanceled context for Close, got %v", fake.ctxErr)
+	}
+	if !fake.hasDead {
+		t.Fatal("expected bounded deadline on Close context")
+	}
+	remaining := fake.deadline.Sub(before)
+	if remaining <= 0 || remaining > discordCloseTimeout+time.Second {
+		t.Fatalf("expected deadline within (0, %v], got %v", discordCloseTimeout+time.Second, remaining)
+	}
+
+	// Nil client must be safe.
+	closeDiscordClient(nil)
+}
+
+func TestCloseGormDB_ClosesSQLPool(t *testing.T) {
+	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open sqlite failed: %v", err)
+	}
+	sqlDB, err := gdb.DB()
+	if err != nil {
+		t.Fatalf("sqlDB failed: %v", err)
+	}
+	if err := sqlDB.Ping(); err != nil {
+		t.Fatalf("expected open DB before closeGormDB, got %v", err)
+	}
+
+	if err := closeGormDB(&database.DB{DB: gdb}); err != nil {
+		t.Fatalf("closeGormDB returned unexpected error: %v", err)
+	}
+	if err := sqlDB.Ping(); err == nil {
+		t.Fatal("expected sqlDB.Ping to fail after closeGormDB")
+	}
+
+	// Nil inputs must be safe.
+	if err := closeGormDB(nil); err != nil {
+		t.Fatalf("expected nil error for nil DB, got %v", err)
+	}
+	if err := closeGormDB(&database.DB{}); err != nil {
+		t.Fatalf("expected nil error for empty DB wrapper, got %v", err)
+	}
 }
