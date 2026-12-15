@@ -77,7 +77,61 @@ var cmd = &cobra.Command{
 	},
 }
 
-const defaultPprofAddr = "127.0.0.1:6060"
+const (
+	defaultPprofAddr    = "127.0.0.1:6060"
+	discordCloseTimeout = 5 * time.Second
+)
+
+type readyWaiter struct {
+	once sync.Once
+	ch   chan struct{}
+}
+
+func newReadyWaiter() *readyWaiter {
+	return &readyWaiter{
+		ch: make(chan struct{}),
+	}
+}
+
+func (w *readyWaiter) Signal() {
+	w.once.Do(func() {
+		close(w.ch)
+	})
+}
+
+func (w *readyWaiter) Wait(ctx context.Context) error {
+	select {
+	case <-w.ch:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func closeDiscordClient(client interface{ Close(context.Context) }) {
+	if client == nil {
+		return
+	}
+	closeCtx, cancel := context.WithTimeout(context.Background(), discordCloseTimeout)
+	defer cancel()
+	client.Close(closeCtx)
+}
+
+func closeGormDB(gormDB *database.DB) error {
+	if gormDB == nil || gormDB.DB == nil {
+		return nil
+	}
+	sqlDB, err := gormDB.DB.DB()
+	if err != nil {
+		slog.Error("データベース接続の取得に失敗しました", slog.Any("error", err))
+		return err
+	}
+	if err := sqlDB.Close(); err != nil {
+		slog.Error("データベース接続のクローズに失敗しました", slog.Any("error", err))
+		return err
+	}
+	return nil
+}
 
 func init() {
 	cmd.Flags().BoolVarP(&usePprof, "pprof", "p", false, "pprofを有効にする")
@@ -204,6 +258,9 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("gormとの接続を開けません: %w", err)
 	}
+	defer func() {
+		_ = closeGormDB(gormDB)
+	}()
 
 	// c, err := caches.Open(config.Redis...)
 	// if err != nil {
@@ -232,7 +289,7 @@ func run() error {
 
 	component.AddCommands(commands.BuildRuntimeCommands(component, bbsSys)...)
 
-	ready := make(chan *events.Ready)
+	ready := newReadyWaiter()
 	var readyShardsMu sync.RWMutex
 	readyShards := make(map[int]bool)
 
@@ -265,7 +322,9 @@ func run() error {
 		bot.WithEventManagerConfigOpts(
 			bot.WithAsyncEventsEnabled(),
 			bot.WithListeners(
-				bot.NewListenerChan(ready),
+				bot.NewListenerFunc(func(_ *events.Ready) {
+					ready.Signal()
+				}),
 				bot.NewListenerFunc(func(e *events.GuildsReady) {
 					readyShardsMu.Lock()
 					readyShards[e.ShardID()] = true
@@ -278,11 +337,29 @@ func run() error {
 		return fmt.Errorf("クライアントを作成できません: %w", err)
 	}
 
+	var shardManagerOpened bool
+	defer func() {
+		if shardManagerOpened {
+			closeDiscordClient(client)
+		}
+	}()
+
+	defer func() {
+		cancel()
+		component.WaitSchedulers()
+	}()
+
 	if err := component.Initialize(client); err != nil {
 		return fmt.Errorf("コンポーネントを初期化できません: %w", err)
 	}
 
 	var adminDone chan struct{}
+	defer func() {
+		cancel()
+		if adminDone != nil {
+			<-adminDone
+		}
+	}()
 	if config.Admin.Enabled {
 		guildsReadyFn := func() bool {
 			if client == nil || client.Caches == nil || client.ShardManager == nil {
@@ -317,6 +394,10 @@ func run() error {
 	}
 
 	var fedWG sync.WaitGroup
+	defer func() {
+		cancel()
+		fedWG.Wait()
+	}()
 	if fedRuntime != nil {
 		if fedRuntime.server != nil {
 			fedRuntime.server.SetDiscordClient(client)
@@ -349,9 +430,12 @@ func run() error {
 	if err := client.OpenShardManager(ctx); err != nil {
 		return fmt.Errorf("discord ゲートウェイを開けません: %w", err)
 	}
-	defer client.Close(ctx)
+	shardManagerOpened = true
 
-	<-ready
+	if err := ready.Wait(ctx); err != nil {
+		slog.Info("Bot is shutting down before ready", slog.Any("error", err))
+		return nil
+	}
 	slog.Info("bots are now ready")
 
 	if fedRuntime != nil {
@@ -389,10 +473,6 @@ func run() error {
 	slog.Info("Bot is now running")
 	<-ctx.Done()
 	slog.Info("Bot is shutting down")
-	if adminDone != nil {
-		<-adminDone
-	}
-	fedWG.Wait()
 
 	return nil
 }
