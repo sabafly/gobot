@@ -38,6 +38,7 @@ import (
 	"github.com/sabafly/gobot/internal/builtin"
 	"github.com/sabafly/gobot/internal/discordutil"
 	"github.com/sabafly/gobot/internal/i18n"
+	"github.com/sabafly/gobot/internal/xppoint"
 )
 
 // Definition returns the static command specification without requiring runtime dependencies.
@@ -390,62 +391,138 @@ func buildCommand() *generic.Command {
 	}
 }
 
-func addXp(ctx context.Context, xp uint64, client *bot.Client, m *models.Member, g *models.Guild, channelID snowflake.ID, username string, ignoreCooldown bool, db *gorm.DB) (*models.Member, error) {
-	before := builtin.NonNilOrDefault(m.LastNotifiedLevel, m.XP.Level())
-	if ignoreCooldown || time.Now().After(m.LastXP.Add(time.Minute*3)) {
-		m.XP.Add(xp)
-		m.LastXP = time.Now()
-	}
-	after := m.XP.Level()
-	m.MessageCount++
+type levelUpDispatch struct {
+	guildID   snowflake.ID
+	userID    snowflake.ID
+	channelID snowflake.ID
+	username  string
+	before    uint64
+	after     uint64
+	xp        xppoint.XP
+}
 
-	lastGranted := before
-	roleFailed := false
+func applyXpToMember(m *models.Member, xp uint64, ignoreCooldown bool, now time.Time) (before, after uint64) {
+	before = builtin.NonNilOrDefault(m.LastNotifiedLevel, m.XP.Level())
+	if ignoreCooldown || now.After(m.LastXP.Add(time.Minute*3)) {
+		m.XP.Add(xp)
+		m.LastXP = now
+	}
+	after = m.XP.Level()
+	m.MessageCount++
 	if before < after {
-		for lvl := before + 1; lvl <= after; lvl++ {
-			if err := levelUp(g, lvl, client, g.ID, m); err != nil {
-				roleFailed = true
-				break
-			}
-			lastGranted = lvl
+		// Record the pre-level-up baseline if LastNotifiedLevel was unset so that
+		// a post-commit role grant failure retries from before on the next XP update.
+		if m.LastNotifiedLevel == nil {
+			b := before
+			m.LastNotifiedLevel = &b
+		}
+	} else {
+		m.LastNotifiedLevel = &after
+	}
+	return before, after
+}
+
+func dispatchLevelUp(db *gorm.DB, client *bot.Client, g *models.Guild, d *levelUpDispatch) (*uint64, error) {
+	if d == nil || d.before >= d.after || client == nil || client.Rest == nil {
+		return nil, nil
+	}
+
+	lastGranted := d.before
+	roleFailed := false
+	memberRef := &models.Member{UserID: d.userID}
+	for lvl := d.before + 1; lvl <= d.after; lvl++ {
+		if err := levelUp(g, lvl, client, d.guildID, memberRef); err != nil {
+			roleFailed = true
+			break
+		}
+		lastGranted = lvl
+	}
+
+	var updatedNotified *uint64
+	if !roleFailed {
+		if res, err := updateLastNotifiedLevel(db, d.guildID, d.userID, d.after); err != nil {
+			return nil, err
+		} else {
+			updatedNotified = res
+		}
+	} else if lastGranted > d.before {
+		if res, err := updateLastNotifiedLevel(db, d.guildID, d.userID, lastGranted); err != nil {
+			return nil, err
+		} else {
+			updatedNotified = res
 		}
 	}
-	if !roleFailed {
-		m.LastNotifiedLevel = &after
-	} else if lastGranted > before {
-		m.LastNotifiedLevel = &lastGranted
+
+	replacer := strings.NewReplacer(
+		"{user}", discord.UserMention(d.userID),
+		"{username}", d.username,
+		"{before_level}", strconv.FormatUint(d.before, 10),
+		"{after_level}", strconv.FormatUint(d.after, 10),
+		"{xp}", strconv.FormatUint(uint64(d.xp), 10),
+	)
+	content := replacer.Replace(g.LevelUpMessage)
+
+	targetChannel := d.channelID
+	if g.LevelUpChannel != nil && *g.LevelUpChannel != 0 {
+		targetChannel = *g.LevelUpChannel
 	}
 
-	if err := db.Save(m).Error; err != nil {
+	if _, err := client.Rest.CreateMessage(targetChannel, discordutil.NewMessageBuilder().
+		SetContent(content).
+		SetAllowedMentions(&discord.AllowedMentions{
+			Parse: []discord.AllowedMentionType{},
+			Users: []snowflake.ID{d.userID},
+		}).
+		BuildCreate()); err != nil {
+		return updatedNotified, err
+	}
+	return updatedNotified, nil
+}
+
+func addXp(ctx context.Context, xp uint64, client *bot.Client, m *models.Member, g *models.Guild, channelID snowflake.ID, username string, ignoreCooldown bool, db *gorm.DB) (*models.Member, error) {
+	unlock := lockMembersForSQLite(db, g.ID, m.UserID)
+	var (
+		updated  *models.Member
+		dispatch *levelUpDispatch
+	)
+	err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		locked, err := loadLockedMember(tx, g.ID, m.UserID)
+		if err != nil {
+			return err
+		}
+		before, after := applyXpToMember(locked, xp, ignoreCooldown, time.Now())
+		if err := updateMemberLevelFields(tx, locked, "xp", "last_xp", "message_count", "last_notified_level"); err != nil {
+			return err
+		}
+		updated = locked
+		if before < after {
+			dispatch = &levelUpDispatch{
+				guildID:   g.ID,
+				userID:    locked.UserID,
+				channelID: channelID,
+				username:  username,
+				before:    before,
+				after:     after,
+				xp:        locked.XP,
+			}
+		}
+		return nil
+	})
+	unlock()
+	if err != nil {
 		return m, err
 	}
 
-	if before < after {
-		replacer := strings.NewReplacer(
-			"{user}", discord.UserMention(m.UserID),
-			"{username}", username,
-			"{before_level}", strconv.FormatUint(before, 10),
-			"{after_level}", strconv.FormatUint(after, 10),
-			"{xp}", strconv.FormatUint(uint64(m.XP), 10),
-		)
-		content := replacer.Replace(g.LevelUpMessage)
-
-		targetChannel := channelID
-		if g.LevelUpChannel != nil && *g.LevelUpChannel != 0 {
-			targetChannel = *g.LevelUpChannel
+	if dispatch != nil {
+		newNotified, err := dispatchLevelUp(db, client, g, dispatch)
+		if newNotified != nil {
+			updated.LastNotifiedLevel = newNotified
 		}
-
-		if _, err := client.Rest.CreateMessage(targetChannel, discordutil.NewMessageBuilder().
-			SetContent(content).
-			SetAllowedMentions(&discord.AllowedMentions{
-				Parse: []discord.AllowedMentionType{},
-				Users: []snowflake.ID{m.UserID},
-			}).
-			BuildCreate()); err != nil {
-			return m, err
+		if err != nil {
+			return updated, err
 		}
 	}
-	return m, nil
+	return updated, nil
 }
 
 func levelUp(g *models.Guild, after uint64, client *bot.Client, guildID snowflake.ID, m *models.Member) error {

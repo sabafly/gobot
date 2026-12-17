@@ -35,6 +35,7 @@ import (
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 	"github.com/google/uuid"
+	"golang.org/x/sync/errgroup"
 	"gorm.io/gorm"
 
 	"github.com/sabafly/gobot/bot/components"
@@ -48,6 +49,8 @@ import (
 	"github.com/sabafly/gobot/internal/i18n"
 	"github.com/sabafly/gobot/internal/ratelimit"
 )
+
+const rolePanelRestConcurrency = 4
 
 // Definition returns the static command specification without requiring runtime dependencies.
 func Definition() components.CommandDefinition {
@@ -268,6 +271,9 @@ func buildCommand() *generic.Command {
 					if err := c.GormDB().Where("id = ? AND guild_id = ?", panelID, g.ID).First(&panel).Error; err != nil {
 						return errors.NewError(errors.ErrorMessage("errors.not_exist", event))
 					}
+					if err := event.DeferCreateMessage(false); err != nil {
+						return errors.NewError(err)
+					}
 
 					var places []models.RolePanelPlaced
 					if err := c.GormDB().Transaction(func(tx *gorm.DB) error {
@@ -288,18 +294,25 @@ func buildCommand() *generic.Command {
 						return errors.NewError(err)
 					}
 
+					var eg errgroup.Group
+					eg.SetLimit(rolePanelRestConcurrency)
 					for _, place := range places {
 						if place.MessageID == nil {
 							continue
 						}
-						if err := event.Client().Rest.DeleteMessage(place.ChannelID, *place.MessageID); err != nil {
-							if isDiscordNotFoundError(err) {
-								slog.Debug("Placed role panel message or channel already deleted", "panel_id", panel.ID, "channel_id", place.ChannelID, "message_id", *place.MessageID)
-								continue
+						channelID, messageID := place.ChannelID, *place.MessageID
+						eg.Go(func() error {
+							if err := event.Client().Rest.DeleteMessage(channelID, messageID); err != nil {
+								if isDiscordNotFoundError(err) {
+									slog.Debug("Placed role panel message or channel already deleted", "panel_id", panel.ID, "channel_id", channelID, "message_id", messageID)
+									return nil
+								}
+								slog.Error("Failed to delete message", "error", err, "panel_id", panel.ID, "channel_id", channelID, "message_id", messageID)
 							}
-							slog.Error("Failed to delete message", "error", err, "panel_id", panel.ID, "channel_id", place.ChannelID, "message_id", *place.MessageID)
-						}
+							return nil
+						})
 					}
+					_ = eg.Wait()
 
 					builder := discordutil.NewMessageBuilder()
 					builder.SetEmbeds(
@@ -308,7 +321,7 @@ func buildCommand() *generic.Command {
 								WithTitle(i18n.TranslateText(event.Locale(), "components.role.panel.delete.message.embed.title", nil)).
 								WithDescription(i18n.TranslateText(event.Locale(), "components.role.panel.delete.message.embed.description", map[string]any{"role_panel": panel.Name})),
 						))
-					if err := event.CreateMessage(builder.BuildCreate()); err != nil {
+					if _, err := event.Client().Rest.UpdateInteractionResponse(event.ApplicationID(), event.Token(), builder.BuildUpdate()); err != nil {
 						return errors.NewError(err)
 					}
 					return nil
@@ -702,11 +715,14 @@ func buildCommand() *generic.Command {
 						if len(panel.Roles) < 1 {
 							return errors.NewError(errors.ErrorMessage("errors.not_exist", event))
 						}
+						if err := event.DeferUpdateMessage(); err != nil {
+							return errors.NewError(err)
+						}
 						if err := rolePanelPlace(c.Ctx(), &place, event.Locale(), event.Client(), true, c); err != nil {
 							return errors.NewError(err)
 						}
 						embed := discord.NewEmbed().WithTitle(i18n.TranslateText(event.Locale(), "components.role.panel.create.message", nil)).WithDescription(i18n.TranslateText(event.Locale(), "components.role.panel.create.description", nil))
-						if err := event.UpdateMessage(discordutil.NewMessageBuilder().
+						if _, err := event.Client().Rest.UpdateInteractionResponse(event.ApplicationID(), event.Token(), discordutil.NewMessageBuilder().
 							SetEmbeds(embeds.SetEmbedProperties(embed)).
 							BuildUpdate()); err != nil {
 							return errors.NewError(err)
@@ -784,34 +800,72 @@ func buildCommand() *generic.Command {
 						return errors.NewError(err)
 					}
 				case "select_menu":
+					if err := event.DeferCreateMessage(true); err != nil {
+						return errors.NewError(err)
+					}
 					var selectedRoles []snowflake.ID
 					for _, v := range event.StringSelectMenuInteractionData().Values {
 						selectedRoles = append(selectedRoles, snowflake.MustParse(v))
 					}
-					var addRoles, removedRoles, unchangedRole, failedRoles []snowflake.ID
+					type roleUpdateOutcome uint8
+					const (
+						roleOutcomeNone roleUpdateOutcome = iota
+						roleOutcomeAdded
+						roleOutcomeUnchanged
+						roleOutcomeRemoved
+						roleOutcomeFailed
+					)
+					outcomes := make([]roleUpdateOutcome, len(place.Roles))
+					guildID := *event.GuildID()
+					userID := event.User().ID
 					reason := rest.WithReason(fmt.Sprintf("Role Panel \"%s\" (%s)", place.Name, place.ID))
-					for _, role := range place.Roles {
+					var eg errgroup.Group
+					eg.SetLimit(rolePanelRestConcurrency)
+					for i, role := range place.Roles {
 						hasRole := slices.Contains(event.Member().RoleIDs, role.ID)
 						if slices.Contains(selectedRoles, role.ID) {
 							if hasRole {
-								unchangedRole = append(unchangedRole, role.ID)
-							} else if _, ok := event.Client().Caches.Role(*event.GuildID(), role.ID); ok {
-								if err := event.Client().Rest.AddMemberRole(*event.GuildID(), event.User().ID, role.ID, reason); err != nil {
-									slog.Warn("Failed to add member role", "error", err, "guild_id", *event.GuildID(), "user_id", event.User().ID, "role_id", role.ID, "place_id", place.ID)
-									failedRoles = append(failedRoles, role.ID)
-								} else {
-									addRoles = append(addRoles, role.ID)
-								}
+								outcomes[i] = roleOutcomeUnchanged
+							} else if _, ok := event.Client().Caches.Role(guildID, role.ID); ok {
+								idx, roleID := i, role.ID
+								eg.Go(func() error {
+									if err := event.Client().Rest.AddMemberRole(guildID, userID, roleID, reason); err != nil {
+										slog.Warn("Failed to add member role", "error", err, "guild_id", guildID, "user_id", userID, "role_id", roleID, "place_id", place.ID)
+										outcomes[idx] = roleOutcomeFailed
+									} else {
+										outcomes[idx] = roleOutcomeAdded
+									}
+									return nil
+								})
 							}
 						} else if hasRole {
-							if _, ok := event.Client().Caches.Role(*event.GuildID(), role.ID); ok {
-								if err := event.Client().Rest.RemoveMemberRole(*event.GuildID(), event.User().ID, role.ID, reason); err != nil {
-									slog.Warn("Failed to remove member role", "error", err, "guild_id", *event.GuildID(), "user_id", event.User().ID, "role_id", role.ID, "place_id", place.ID)
-									failedRoles = append(failedRoles, role.ID)
-								} else {
-									removedRoles = append(removedRoles, role.ID)
-								}
+							if _, ok := event.Client().Caches.Role(guildID, role.ID); ok {
+								idx, roleID := i, role.ID
+								eg.Go(func() error {
+									if err := event.Client().Rest.RemoveMemberRole(guildID, userID, roleID, reason); err != nil {
+										slog.Warn("Failed to remove member role", "error", err, "guild_id", guildID, "user_id", userID, "role_id", roleID, "place_id", place.ID)
+										outcomes[idx] = roleOutcomeFailed
+									} else {
+										outcomes[idx] = roleOutcomeRemoved
+									}
+									return nil
+								})
 							}
+						}
+					}
+					_ = eg.Wait()
+
+					var addRoles, removedRoles, unchangedRole, failedRoles []snowflake.ID
+					for i, role := range place.Roles {
+						switch outcomes[i] {
+						case roleOutcomeAdded:
+							addRoles = append(addRoles, role.ID)
+						case roleOutcomeUnchanged:
+							unchangedRole = append(unchangedRole, role.ID)
+						case roleOutcomeRemoved:
+							removedRoles = append(removedRoles, role.ID)
+						case roleOutcomeFailed:
+							failedRoles = append(failedRoles, role.ID)
 						}
 					}
 					embed := discord.NewEmbed().WithTitle(i18n.TranslateText(event.Locale(), "components.role.panel.use.changed", nil))
@@ -847,7 +901,8 @@ func buildCommand() *generic.Command {
 					if len(fields) > 0 {
 						embed = embed.WithFields(fields...)
 					}
-					if err := discordutil.RespondMessage(event, discordutil.NewMessageBuilder().SetEmbeds(embeds.SetEmbedProperties(embed)).SetFlags(discord.MessageFlagEphemeral)); err != nil {
+					builder := discordutil.NewMessageBuilder().SetEmbeds(embeds.SetEmbedProperties(embed)).SetFlags(discord.MessageFlagEphemeral)
+					if _, err := event.Client().Rest.UpdateInteractionResponse(event.ApplicationID(), event.Token(), builder.BuildUpdate()); err != nil {
 						return errors.NewError(err)
 					}
 				}

@@ -951,23 +951,35 @@ func (c *bbsCommand) handleBoardList(_ discord.SlashCommandInteractionData, e *h
 		return nil
 	}
 	loc := e.Locale()
+	sr := discordsync.NewSafeResponder(e.ID().Time())
+	if err := sr.DeferCreate(e, true); err != nil {
+		slog.Warn("bbs board list defer failed", "err", err)
+	}
 	mounts, err := c.sys.Service.Store.ListBoardMountsByGuild(e.Ctx, *guildID)
 	if err != nil {
-		c.sys.replyCommandError(e,
+		_ = sr.RespondMessageCreate(e, discordsync.RenderError(loc,
 			i18n.TranslateText(loc, "components.bbs.errors.title.fetch_failed"),
 			describeBBSError(loc, err),
-		)
+		))
 		return nil
 	}
 	listTitle := i18n.TranslateText(loc, "components.bbs.cmd.board.list_title")
 	if len(mounts) == 0 {
-		c.sys.replyCommandNotice(e, listTitle, i18n.TranslateText(loc, "components.bbs.cmd.board.list_empty"), discordsync.ColorNotice)
+		_ = sr.RespondMessageCreate(e, discordsync.RenderNotice(loc, listTitle, i18n.TranslateText(loc, "components.bbs.cmd.board.list_empty"), discordsync.ColorNotice).WithEphemeral(true))
+		return nil
+	}
+	boardsByID, err := c.sys.Service.GetBoardsByMounts(e.Ctx, mounts)
+	if err != nil {
+		_ = sr.RespondMessageCreate(e, discordsync.RenderError(loc,
+			i18n.TranslateText(loc, "components.bbs.errors.title.fetch_failed"),
+			describeBBSError(loc, err),
+		))
 		return nil
 	}
 	var lines []string
 	for _, m := range mounts {
-		b, bErr := c.sys.Service.GetBoard(e.Ctx, m.BoardID)
-		if bErr != nil {
+		b, ok := boardsByID[m.BoardID]
+		if !ok {
 			continue
 		}
 		scopeKey := "components.bbs.common.scope.local"
@@ -980,17 +992,17 @@ func (c *bbsCommand) handleBoardList(_ discord.SlashCommandInteractionData, e *h
 		}
 		lines = append(lines, i18n.TranslateText(loc, "components.bbs.cmd.board.list_entry", map[string]any{
 			"scope":      i18n.TranslateText(loc, scopeKey),
-			"name":       formatBoardDisplayName(c.sys.Service, *b, loc),
+			"name":       formatBoardDisplayName(c.sys.Service, b, loc),
 			"channel_id": m.ChannelID,
 			"mode":       i18n.TranslateText(loc, modeKey),
 			"max_res":    b.Rules.Normalize().MaxRes,
 		}))
 	}
 	if len(lines) == 0 {
-		c.sys.replyCommandNotice(e, listTitle, i18n.TranslateText(loc, "components.bbs.cmd.board.list_none_visible"), discordsync.ColorNotice)
+		_ = sr.RespondMessageCreate(e, discordsync.RenderNotice(loc, listTitle, i18n.TranslateText(loc, "components.bbs.cmd.board.list_none_visible"), discordsync.ColorNotice).WithEphemeral(true))
 		return nil
 	}
-	c.sys.replyCommandNotice(e, listTitle, strings.Join(lines, "\n"), discordsync.ColorLocalBoard)
+	_ = sr.RespondMessageCreate(e, discordsync.RenderNotice(loc, listTitle, strings.Join(lines, "\n"), discordsync.ColorLocalBoard).WithEphemeral(true))
 	return nil
 }
 
@@ -1460,11 +1472,15 @@ func (c *bbsCommand) autocompleteSubscribedGlobalBoards(e *handler.AutocompleteE
 	if err != nil {
 		return e.AutocompleteResult(nil)
 	}
+	boardsByID, err := c.sys.Service.GetBoardsByMounts(e.Ctx, mounts)
+	if err != nil {
+		return e.AutocompleteResult(nil)
+	}
 	var boards []bbscore.Board
 	for _, m := range mounts {
-		b, bErr := c.sys.Service.GetBoard(e.Ctx, m.BoardID)
-		if bErr == nil && b.Scope == bbscore.ScopeGlobal {
-			boards = append(boards, *b)
+		b, ok := boardsByID[m.BoardID]
+		if ok && b.Scope == bbscore.ScopeGlobal {
+			boards = append(boards, b)
 		}
 	}
 	return c.respondBoardChoices(e, boards)

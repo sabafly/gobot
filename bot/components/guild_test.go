@@ -1,15 +1,23 @@
 package components_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/cache"
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
+	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
@@ -517,5 +525,304 @@ func TestGuildCreateAndInitializeGuild_InitializePermissionsMap(t *testing.T) {
 	}
 	if !reloaded2.Permissions[roleID].Enabled("permission.check") {
 		t.Fatalf("expected existing role permission to be preserved, got %+v", reloaded2.Permissions)
+	}
+}
+
+func setupGuildLifecycleTestDB(t *testing.T) (*gorm.DB, *components.Components, *int) {
+	t.Helper()
+
+	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed to open sqlite DB: %v", err)
+	}
+	for _, model := range []any{&models.User{}, &models.Guild{}, &models.Member{}} {
+		if err := createSQLiteTable(gdb, model); err != nil {
+			t.Fatalf("failed to create table for %T: %v", model, err)
+		}
+	}
+
+	var selectCount int
+	if err := gdb.Callback().Query().Before("gorm:query").Register("test_count_guild_lifecycle_queries", func(_ *gorm.DB) {
+		selectCount++
+	}); err != nil {
+		t.Fatalf("failed to register query callback: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = gdb.Callback().Query().Remove("test_count_guild_lifecycle_queries")
+	})
+
+	c := components.New(context.Background(), components.Config{}, &database.DB{DB: gdb})
+	return gdb, c, &selectCount
+}
+
+func newGuildLifecycleMockRestClient(t *testing.T, ownerID snowflake.ID, username string, isBot bool) (*bot.Client, *atomic.Int32) {
+	t.Helper()
+
+	var restCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		restCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		payload := map[string]any{
+			"user": map[string]any{
+				"id":       ownerID.String(),
+				"username": username,
+				"bot":      isBot,
+			},
+		}
+		_ = json.NewEncoder(w).Encode(payload)
+	}))
+	t.Cleanup(srv.Close)
+
+	client := &bot.Client{
+		Caches: cache.New(cache.WithCaches(cache.FlagsAll)),
+		Rest:   rest.New(rest.NewClient("Bot test-token", rest.WithURL(srv.URL), rest.WithHTTPClient(srv.Client()))),
+	}
+	return client, &restCalls
+}
+
+func dispatchGuildLifecycleEvent(c *components.Components, kind string, client *bot.Client, guildID, ownerID snowflake.ID, guildName string) {
+	generic := &events.GenericGuild{
+		GenericEvent: events.NewGenericEvent(client, 0, 0),
+		GuildID:      guildID,
+	}
+	cacheGuild := discord.CacheGuild{
+		Guild: discord.Guild{
+			ID:      guildID,
+			Name:    guildName,
+			OwnerID: ownerID,
+		},
+		MemberCount: 42,
+	}
+	switch kind {
+	case "OnGuildReady":
+		c.OnGuildReady()(&events.GuildReady{GenericGuild: generic, Guild: cacheGuild})
+	case "OnGuildJoin":
+		c.OnGuildJoin()(&events.GuildJoin{GenericGuild: generic, Guild: cacheGuild})
+	default:
+		panic("unexpected event kind: " + kind)
+	}
+}
+
+func TestOnGuildReadyAndJoin_CacheDBRestAndDebugQueryCounts(t *testing.T) {
+	for _, kind := range []string{"OnGuildReady", "OnGuildJoin"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Run("cache_hit_existing_guild_info_level", func(t *testing.T) {
+				oldLogger := slog.Default()
+				slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelInfo})))
+				t.Cleanup(func() { slog.SetDefault(oldLogger) })
+
+				gdb, c, selectCount := setupGuildLifecycleTestDB(t)
+				ownerID := snowflake.ID(70001)
+				guildID := snowflake.ID(80001)
+
+				if err := gdb.Create(&models.User{ID: ownerID, Name: "CachedOwner"}).Error; err != nil {
+					t.Fatalf("seed user: %v", err)
+				}
+				if err := gdb.Create(&models.Guild{ID: guildID, Name: "ExistingGuild", OwnerID: &ownerID}).Error; err != nil {
+					t.Fatalf("seed guild: %v", err)
+				}
+
+				client, restCalls := newGuildLifecycleMockRestClient(t, ownerID, "CachedOwner", false)
+				client.Caches.AddMember(discord.Member{
+					GuildID: guildID,
+					User: discord.User{
+						ID:       ownerID,
+						Username: "CachedOwner",
+					},
+				})
+
+				*selectCount = 0
+				dispatchGuildLifecycleEvent(c, kind, client, guildID, ownerID, "ExistingGuild")
+
+				if got := restCalls.Load(); got != 0 {
+					t.Fatalf("expected 0 REST calls on cache hit, got %d", got)
+				}
+				if *selectCount != 2 {
+					t.Fatalf("expected 2 SELECT queries (users + guilds) at info level, got %d", *selectCount)
+				}
+			})
+
+			t.Run("cache_miss_existing_user_db_fallback_info_level", func(t *testing.T) {
+				oldLogger := slog.Default()
+				slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelInfo})))
+				t.Cleanup(func() { slog.SetDefault(oldLogger) })
+
+				gdb, c, selectCount := setupGuildLifecycleTestDB(t)
+				ownerID := snowflake.ID(70002)
+				guildID := snowflake.ID(80002)
+
+				if err := gdb.Create(&models.User{ID: ownerID, Name: "DBOwner"}).Error; err != nil {
+					t.Fatalf("seed user: %v", err)
+				}
+				if err := gdb.Create(&models.Guild{ID: guildID, Name: "ExistingGuild", OwnerID: &ownerID}).Error; err != nil {
+					t.Fatalf("seed guild: %v", err)
+				}
+
+				client, restCalls := newGuildLifecycleMockRestClient(t, ownerID, "DBOwner", false)
+
+				*selectCount = 0
+				dispatchGuildLifecycleEvent(c, kind, client, guildID, ownerID, "ExistingGuild")
+
+				if got := restCalls.Load(); got != 0 {
+					t.Fatalf("expected 0 REST calls when owner exists in DB, got %d", got)
+				}
+				if *selectCount != 2 {
+					t.Fatalf("expected 2 SELECT queries (users + guilds) at info level, got %d", *selectCount)
+				}
+			})
+
+			t.Run("cold_cache_and_db_miss_rest_fallback_caches_member", func(t *testing.T) {
+				oldLogger := slog.Default()
+				slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelInfo})))
+				t.Cleanup(func() { slog.SetDefault(oldLogger) })
+
+				gdb, c, selectCount := setupGuildLifecycleTestDB(t)
+				ownerID := snowflake.ID(70003)
+				guildID := snowflake.ID(80003)
+
+				client, restCalls := newGuildLifecycleMockRestClient(t, ownerID, "RestOwner", false)
+
+				*selectCount = 0
+				dispatchGuildLifecycleEvent(c, kind, client, guildID, ownerID, "BrandNewGuild")
+
+				if got := restCalls.Load(); got != 1 {
+					t.Fatalf("expected 1 REST call on cold cache and DB miss, got %d", got)
+				}
+				// Expect 3 SELECT queries: owner DB miss, UserCreate existence check, GuildCreate existence check (0 debug queries).
+				if *selectCount != 3 {
+					t.Fatalf("expected 3 SELECT queries on cold miss at info level, got %d", *selectCount)
+				}
+
+				cachedMember, ok := client.Caches.Member(guildID, ownerID)
+				if !ok {
+					t.Fatalf("expected fetched owner member to be added to DisGo cache")
+				}
+				if cachedMember.User.ID != ownerID || cachedMember.User.Username != "RestOwner" {
+					t.Fatalf("unexpected cached member: %+v", cachedMember)
+				}
+
+				var createdUser models.User
+				if err := gdb.First(&createdUser, "id = ?", ownerID).Error; err != nil {
+					t.Fatalf("expected owner user row to be created: %v", err)
+				}
+				if createdUser.Name != "RestOwner" {
+					t.Fatalf("expected created user name RestOwner, got %q", createdUser.Name)
+				}
+
+				var createdGuild models.Guild
+				if err := gdb.First(&createdGuild, "id = ?", guildID).Error; err != nil {
+					t.Fatalf("expected guild row to be created: %v", err)
+				}
+				if createdGuild.OwnerID == nil || *createdGuild.OwnerID != ownerID {
+					t.Fatalf("expected guild owner_id %d, got %v", ownerID, createdGuild.OwnerID)
+				}
+				if createdGuild.Permissions == nil {
+					t.Fatalf("expected non-nil Permissions map on created guild")
+				}
+
+				// Second invocation hits cache and performs 0 REST calls and 2 SELECT queries.
+				*selectCount = 0
+				dispatchGuildLifecycleEvent(c, kind, client, guildID, ownerID, "BrandNewGuild")
+				if got := restCalls.Load(); got != 1 {
+					t.Fatalf("expected no additional REST calls after caching member, got %d total", got)
+				}
+				if *selectCount != 2 {
+					t.Fatalf("expected 2 SELECT queries on warm cache replay, got %d", *selectCount)
+				}
+			})
+
+			t.Run("debug_level_executes_debug_queries_and_logs", func(t *testing.T) {
+				var logBuf bytes.Buffer
+				oldLogger := slog.Default()
+				slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+				t.Cleanup(func() { slog.SetDefault(oldLogger) })
+
+				gdb, c, selectCount := setupGuildLifecycleTestDB(t)
+				ownerID := snowflake.ID(70004)
+				guildID := snowflake.ID(80004)
+
+				if err := gdb.Create(&models.User{ID: ownerID, Name: "DebugOwner"}).Error; err != nil {
+					t.Fatalf("seed user: %v", err)
+				}
+				if err := gdb.Create(&models.Guild{ID: guildID, Name: "DebugGuild", OwnerID: &ownerID}).Error; err != nil {
+					t.Fatalf("seed guild: %v", err)
+				}
+				if err := gdb.Create(&models.Member{UserID: ownerID, GuildID: guildID}).Error; err != nil {
+					t.Fatalf("seed member: %v", err)
+				}
+
+				client, restCalls := newGuildLifecycleMockRestClient(t, ownerID, "DebugOwner", false)
+
+				*selectCount = 0
+				dispatchGuildLifecycleEvent(c, kind, client, guildID, ownerID, "DebugGuild")
+
+				if got := restCalls.Load(); got != 0 {
+					t.Fatalf("expected 0 REST calls, got %d", got)
+				}
+				// 2 baseline SELECTs (users + guilds) + 3 debug SELECTs (ownedGuilds + members + Preload("Guild")).
+				if *selectCount != 5 {
+					t.Fatalf("expected 5 SELECT queries at debug level (2 baseline + 3 debug), got %d", *selectCount)
+				}
+				if !strings.Contains(logBuf.String(), "ギルドオーナー情報") {
+					t.Fatalf("expected debug log to contain ギルドオーナー情報, got %q", logBuf.String())
+				}
+			})
+
+			t.Run("edge_cases_nil_client_db_error_and_bot_owner", func(t *testing.T) {
+				oldLogger := slog.Default()
+				slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelInfo})))
+				t.Cleanup(func() { slog.SetDefault(oldLogger) })
+
+				// 1. Nil client with existing DB owner succeeds without panicking.
+				gdb, c, _ := setupGuildLifecycleTestDB(t)
+				ownerID := snowflake.ID(70005)
+				guildID := snowflake.ID(80005)
+				if err := gdb.Create(&models.User{ID: ownerID, Name: "NilClientOwner"}).Error; err != nil {
+					t.Fatalf("seed user: %v", err)
+				}
+				dispatchGuildLifecycleEvent(c, kind, nil, guildID, ownerID, "NilClientGuild")
+				var created models.Guild
+				if err := gdb.First(&created, "id = ?", guildID).Error; err != nil {
+					t.Fatalf("expected guild created via DB owner fallback with nil client: %v", err)
+				}
+
+				// 2. Partial client (nil Caches and nil Rest) on DB miss returns cleanly without panicking.
+				dispatchGuildLifecycleEvent(c, kind, &bot.Client{}, snowflake.ID(80006), snowflake.ID(70006), "MissingRestGuild")
+
+				// 3. Bot owner returned from REST fallback is rejected by UserCreate (no user or guild created).
+				botOwnerID := snowflake.ID(70007)
+				botGuildID := snowflake.ID(80007)
+				botClient, botRestCalls := newGuildLifecycleMockRestClient(t, botOwnerID, "BotOwner", true)
+				dispatchGuildLifecycleEvent(c, kind, botClient, botGuildID, botOwnerID, "BotGuild")
+				if got := botRestCalls.Load(); got != 1 {
+					t.Fatalf("expected 1 REST call for bot owner lookup, got %d", got)
+				}
+				var count int64
+				if err := gdb.Model(&models.User{}).Where("id = ?", botOwnerID).Count(&count).Error; err != nil {
+					t.Fatalf("count bot user: %v", err)
+				}
+				if count != 0 {
+					t.Fatalf("expected bot owner user not to be created, got %d rows", count)
+				}
+				if err := gdb.Model(&models.Guild{}).Where("id = ?", botGuildID).Count(&count).Error; err != nil {
+					t.Fatalf("count bot guild: %v", err)
+				}
+				if count != 0 {
+					t.Fatalf("expected guild with rejected bot owner not to be created, got %d rows", count)
+				}
+
+				// 4. Non-ErrRecordNotFound DB error during owner lookup returns early without calling REST.
+				errDB, errComp, _ := setupGuildLifecycleTestDB(t)
+				if err := errDB.Exec("DROP TABLE users").Error; err != nil {
+					t.Fatalf("drop users table: %v", err)
+				}
+				errClient, errRestCalls := newGuildLifecycleMockRestClient(t, snowflake.ID(70008), "ErrOwner", false)
+				dispatchGuildLifecycleEvent(errComp, kind, errClient, snowflake.ID(80008), snowflake.ID(70008), "ErrGuild")
+				if got := errRestCalls.Load(); got != 0 {
+					t.Fatalf("expected 0 REST calls on DB error, got %d", got)
+				}
+			})
+		})
 	}
 }
