@@ -39,6 +39,8 @@ type EventHub struct {
 	mu     sync.RWMutex
 	seq    uint64
 	buf    []WireEvent
+	head   int
+	count  int
 	nextID uint64
 	subs   map[uint64]*hubSubscriber
 }
@@ -111,10 +113,11 @@ func (h *EventHub) Publish(ev bbs.Event) {
 	}
 
 	if len(h.buf) >= h.bufferSize {
-		copy(h.buf, h.buf[1:])
-		h.buf[len(h.buf)-1] = we
+		h.buf[h.head] = we
+		h.head = (h.head + 1) % h.bufferSize
 	} else {
 		h.buf = append(h.buf, we)
+		h.count++
 	}
 
 	for id, sub := range h.subs {
@@ -153,9 +156,9 @@ func (h *EventHub) Subscribe(afterSeq uint64, clientEpoch string) (
 	} else if afterSeq > 0 {
 		if afterSeq > h.seq {
 			resyncRequired = true
-		} else if len(h.buf) > 0 {
-			oldest := h.buf[0].Seq
-			if afterSeq+1 < oldest {
+		} else if h.count > 0 {
+			oldest := h.buf[h.head].Seq
+			if afterSeq < oldest-1 {
 				resyncRequired = true
 			}
 		} else if h.seq > 0 {
@@ -163,10 +166,20 @@ func (h *EventHub) Subscribe(afterSeq uint64, clientEpoch string) (
 		}
 	}
 
-	if !resyncRequired && len(h.buf) > 0 {
-		for _, we := range h.buf {
-			if we.Seq > afterSeq {
-				replay = append(replay, we)
+	if !resyncRequired && h.count > 0 && afterSeq < h.seq {
+		oldest := h.buf[h.head].Seq
+		startOffset := 0
+		if afterSeq >= oldest {
+			startOffset = int(afterSeq - oldest + 1)
+		}
+		replayCount := h.count - startOffset
+		if replayCount > 0 {
+			replay = make([]WireEvent, replayCount)
+			startIdx := (h.head + startOffset) % len(h.buf)
+			first := min(replayCount, len(h.buf)-startIdx)
+			copy(replay, h.buf[startIdx:startIdx+first])
+			if first < replayCount {
+				copy(replay[first:], h.buf[:replayCount-first])
 			}
 		}
 	}

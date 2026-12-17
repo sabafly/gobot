@@ -290,14 +290,30 @@ func formatGuildLocaleView(c *components.Components, client *bot.Client, userLoc
 			"locale": i18n.LocaleDisplayName(g.LocaleOverride),
 		})
 	}
-	var gid snowflake.ID
+	var effective discord.Locale
 	if g != nil {
-		gid = g.ID
+		effective = resolveAutoGuildLocale(client, g.ID, guildLocale, i18n.DefaultLocale())
+	} else {
+		effective = c.ResolveGuildLocaleWithInteraction(c.Ctx(), client, 0, guildLocale, i18n.DefaultLocale())
 	}
-	effective := c.ResolveGuildLocaleWithInteraction(c.Ctx(), client, gid, guildLocale, i18n.DefaultLocale())
 	return i18n.TranslateText(userLocale, "components.setting.locale.view.auto", map[string]any{
 		"locale": i18n.LocaleDisplayName(effective),
 	})
+}
+
+func resolveAutoGuildLocale(client *bot.Client, guildID snowflake.ID, interactionGuildLocale *discord.Locale, fallback discord.Locale) discord.Locale {
+	if client != nil && client.Caches != nil && guildID != 0 {
+		if cg, ok := client.Caches.Guild(guildID); ok && cg.PreferredLocale != "" && cg.PreferredLocale != discord.LocaleUnknown.Code() {
+			return discord.Locale(cg.PreferredLocale)
+		}
+	}
+	if interactionGuildLocale != nil && *interactionGuildLocale != "" && *interactionGuildLocale != discord.LocaleUnknown {
+		return *interactionGuildLocale
+	}
+	if fallback != "" && fallback != discord.LocaleUnknown {
+		return fallback
+	}
+	return i18n.DefaultLocale()
 }
 
 var (
@@ -331,23 +347,14 @@ var (
 	}
 )
 
-func hasAnyPermission(c *components.Components, event generic.PermCheckEvent, perms []generic.Permission) bool {
-	for _, p := range perms {
-		if generic.CheckEventPermission(c.Ctx(), event, c, []generic.Permission{p}, discord.PermissionManageGuild) {
-			return true
-		}
-	}
-	return false
-}
-
-func resolveInitialSettingsTab(c *components.Components, event generic.PermCheckEvent) string {
-	if hasAnyPermission(c, event, generalSettingsPerms) {
+func resolveInitialSettingsTab(eval *generic.PermissionEvaluator) string {
+	if eval.AllowsAny(generalSettingsPerms) {
 		return settingTabGeneral
 	}
-	if hasAnyPermission(c, event, bumpSettingsPerms) {
+	if eval.AllowsAny(bumpSettingsPerms) {
 		return settingTabBump
 	}
-	if hasAnyPermission(c, event, upSettingsPerms) {
+	if eval.AllowsAny(upSettingsPerms) {
 		return settingTabUp
 	}
 	return settingTabGeneral
@@ -357,15 +364,16 @@ func handleSettingsCommand(c *components.Components, event *events.ApplicationCo
 	if event.GuildID() == nil {
 		return errors.NewError(stderrors.New("guild only"))
 	}
-	if !hasAnyPermission(c, event, allSettingsAccessPerms) {
+	eval := generic.NewPermissionEvaluator(c.Ctx(), event, c, discord.PermissionManageGuild)
+	if !eval.AllowsAny(allSettingsAccessPerms) {
 		_ = generic.NoPermissionMessage(event, []generic.Permission{generic.PermissionString("setting.view")})
 		return nil
 	}
-	g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
+	g, err := eval.Guild()
 	if err != nil {
 		return errors.NewError(err)
 	}
-	initialTab := resolveInitialSettingsTab(c, event)
+	initialTab := resolveInitialSettingsTab(eval)
 	screen := renderGuildSettingsScreen(c, event.Client(), event.Locale(), event.GuildLocale(), g, initialTab)
 	if err := event.CreateMessage(
 		discordutil.NewMessageBuilder().
@@ -384,11 +392,12 @@ func handleTabSwitch(tab string) func(c *components.Components, event *events.Co
 		if event.GuildID() == nil {
 			return errors.NewError(stderrors.New("guild only"))
 		}
-		if !hasAnyPermission(c, event, allSettingsAccessPerms) {
+		eval := generic.NewPermissionEvaluator(c.Ctx(), event, c, discord.PermissionManageGuild)
+		if !eval.AllowsAny(allSettingsAccessPerms) {
 			_ = generic.NoPermissionMessage(event, []generic.Permission{generic.PermissionString("setting.view")})
 			return nil
 		}
-		g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
+		g, err := eval.Guild()
 		if err != nil {
 			return errors.NewError(err)
 		}
