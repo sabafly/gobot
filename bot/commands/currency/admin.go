@@ -1,8 +1,10 @@
 package currency
 
 import (
+	"bytes"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -604,9 +606,34 @@ func collectPendingTaxesChunkTx(tx *gorm.DB, guildID snowflake.ID, chunk []model
 		return 0, 0, nil
 	}
 
-	userIDSet := make(map[snowflake.ID]struct{}, len(chunk))
-	userIDs := make([]snowflake.ID, 0, len(chunk))
+	chunkIDSet := make(map[uuid.UUID]struct{}, len(chunk))
+	chunkIDs := make([]uuid.UUID, 0, len(chunk))
 	for _, tax := range chunk {
+		if _, exists := chunkIDSet[tax.ID]; !exists {
+			chunkIDSet[tax.ID] = struct{}{}
+			chunkIDs = append(chunkIDs, tax.ID)
+		}
+	}
+	slices.SortFunc(chunkIDs, func(a, b uuid.UUID) int {
+		return bytes.Compare(a[:], b[:])
+	})
+
+	var lockedTaxes []models.CurrencyPendingTax
+	if err := lockForUpdate(tx).
+		Where("id IN ? AND collected = ? AND exempted = ?", chunkIDs, false, false).
+		Order("id ASC").
+		Find(&lockedTaxes).Error; err != nil {
+		return 0, 0, err
+	}
+	if len(lockedTaxes) == 0 {
+		return 0, 0, nil
+	}
+
+	lockedByID := make(map[uuid.UUID]models.CurrencyPendingTax, len(lockedTaxes))
+	userIDSet := make(map[snowflake.ID]struct{}, len(lockedTaxes))
+	userIDs := make([]snowflake.ID, 0, len(lockedTaxes))
+	for _, tax := range lockedTaxes {
+		lockedByID[tax.ID] = tax
 		if _, exists := userIDSet[tax.UserID]; !exists {
 			userIDSet[tax.UserID] = struct{}{}
 			userIDs = append(userIDs, tax.UserID)
@@ -629,7 +656,13 @@ func collectPendingTaxesChunkTx(tx *gorm.DB, guildID snowflake.ID, chunk []model
 	var exemptedIDs []uuid.UUID
 	var chunkCollected, chunkExempted int
 
-	for _, tax := range chunk {
+	for _, c := range chunk {
+		tax, ok := lockedByID[c.ID]
+		if !ok {
+			continue
+		}
+		delete(lockedByID, c.ID)
+
 		pts, exists := balances[tax.UserID]
 		if !exists {
 			exemptedIDs = append(exemptedIDs, tax.ID)
@@ -640,13 +673,18 @@ func collectPendingTaxesChunkTx(tx *gorm.DB, guildID snowflake.ID, chunk []model
 			exemptedIDs = append(exemptedIDs, tax.ID)
 			chunkExempted++
 		} else {
-			pts -= tax.TaxAmount
-			if pts < 0 {
-				pts = 0
-			}
-			balances[tax.UserID] = pts
 			if tax.TaxAmount > 0 {
-				deductions[tax.UserID] += tax.TaxAmount
+				if pts > tax.TaxAmount {
+					pts -= tax.TaxAmount
+				} else {
+					pts = 0
+				}
+				balances[tax.UserID] = pts
+				if tax.TaxAmount > math.MaxInt64-deductions[tax.UserID] {
+					deductions[tax.UserID] = math.MaxInt64
+				} else {
+					deductions[tax.UserID] += tax.TaxAmount
+				}
 			}
 			collectedIDs = append(collectedIDs, tax.ID)
 			chunkCollected++
@@ -688,7 +726,7 @@ func collectPendingTaxesChunkTx(tx *gorm.DB, guildID snowflake.ID, chunk []model
 				continue
 			}
 			deductUserIDs = append(deductUserIDs, uid)
-			caseExpr.WriteString(" WHEN ? THEN CASE WHEN points > ? THEN points - ? ELSE 0 END")
+			caseExpr.WriteString(" WHEN ? THEN CASE WHEN points >= ? THEN points - ? ELSE 0 END")
 			args = append(args, uid, amt, amt)
 		}
 		caseExpr.WriteString(" ELSE points END")

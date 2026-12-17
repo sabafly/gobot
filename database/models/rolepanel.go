@@ -39,8 +39,8 @@ func (r *RolePanel) BeforeCreate(tx *gorm.DB) error {
 
 type RolePanelEdit struct {
 	ID           uuid.UUID     `gorm:"type:uuid;primary_key;"`
-	ChannelID    snowflake.ID  `gorm:"type:bigint(20);index:idx_role_panel_edits_channel_id"`
-	EmojiAuthor  *snowflake.ID `gorm:"type:bigint(20)"`
+	ChannelID    snowflake.ID  `gorm:"type:bigint(20);index:idx_role_panel_edits_channel_id;index:idx_role_panel_edits_channel_emoji_author,priority:1"`
+	EmojiAuthor  *snowflake.ID `gorm:"type:bigint(20);index:idx_role_panel_edits_channel_emoji_author,priority:2"`
 	Token        *string
 	SelectedRole *snowflake.ID `gorm:"type:bigint(20)"`
 	Modified     bool          `gorm:"default:false"`

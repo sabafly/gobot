@@ -80,6 +80,20 @@ html {
   outline-offset: 2px;
 }
 
+/* Constrain docs heading width and scale font size on narrow viewports for WCAG 2.2 reflow */
+.content h1:not(.not-prose) {
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+
+@media (max-width: 639px) {
+  .content h1:not(.not-prose) {
+    font-size: 1.875rem;
+    line-height: 2.25rem;
+  }
+}
+
 /* Keep closed mobile sidebar out of tab order before JS hydration or when scripts fail,
    while preserving Hextra's 0.4s transform slide transition. */
 @media not all and (min-width: 48rem) {
