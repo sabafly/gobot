@@ -38,6 +38,7 @@ import (
 	"gorm.io/gorm"
 
 	"github.com/sabafly/gobot/bot/components"
+	"github.com/sabafly/gobot/database"
 	"github.com/sabafly/gobot/database/models"
 	"github.com/sabafly/gobot/internal/builtin"
 	"github.com/sabafly/gobot/internal/discordutil"
@@ -311,18 +312,20 @@ func upMessageChannelHandler(c *components.Components, event *events.Application
 	if err != nil {
 		return errors.NewError(err)
 	}
+	var levelUpChannel *snowflake.ID
 	if channel, ok := event.SlashCommandInteractionData().OptChannel("channel"); ok {
-		g.LevelUpChannel = &channel.ID
-	} else {
-		g.LevelUpChannel = nil
+		levelUpChannel = &channel.ID
 	}
-	if err := c.GormDB().Save(g).Error; err != nil {
+	if err := c.GormDB().Model(&models.Guild{}).
+		Where("id = ?", g.ID).
+		Select("level_up_channel").
+		Updates(&models.Guild{LevelUpChannel: levelUpChannel}).Error; err != nil {
 		return errors.NewError(err)
 	}
 
 	var channelText string
-	if g.LevelUpChannel != nil {
-		channelText = discord.ChannelMention(builtin.NonNil(g.LevelUpChannel))
+	if levelUpChannel != nil {
+		channelText = discord.ChannelMention(builtin.NonNil(levelUpChannel))
 	} else {
 		channelText = i18n.TranslateText(event.Locale(), "components.level.up.message-channel.default", nil)
 	}
@@ -349,12 +352,26 @@ func excludeChannelAddHandler(c *components.Components, event *events.Applicatio
 		return errors.NewError(err)
 	}
 	channel := event.SlashCommandInteractionData().Channel("channel")
-	if slices.Contains(g.LevelUpExcludeChannel, channel.ID) {
-		return errors.NewError(errors.ErrorMessage("errors.already_exist", event))
-	}
-	g.LevelUpExcludeChannel = append(g.LevelUpExcludeChannel, channel.ID)
-	if err := c.GormDB().Save(g).Error; err != nil {
+	var alreadyExist bool
+	if err := c.GormDB().Transaction(func(tx *gorm.DB) error {
+		var guild models.Guild
+		if err := database.LockForUpdate(tx).Where("id = ?", g.ID).First(&guild).Error; err != nil {
+			return err
+		}
+		if slices.Contains(guild.LevelUpExcludeChannel, channel.ID) {
+			alreadyExist = true
+			return nil
+		}
+		guild.LevelUpExcludeChannel = append(guild.LevelUpExcludeChannel, channel.ID)
+		return tx.Model(&models.Guild{}).
+			Where("id = ?", g.ID).
+			Select("level_up_exclude_channel").
+			Updates(&models.Guild{LevelUpExcludeChannel: guild.LevelUpExcludeChannel}).Error
+	}); err != nil {
 		return errors.NewError(err)
+	}
+	if alreadyExist {
+		return errors.NewError(errors.ErrorMessage("errors.already_exist", event))
 	}
 
 	content := i18n.TranslateText(event.Locale(), "components.level.exclude-channel.add.message",
@@ -377,13 +394,27 @@ func excludeChannelRemoveHandler(c *components.Components, event *events.Applica
 		return errors.NewError(err)
 	}
 	channel := event.SlashCommandInteractionData().Channel("channel")
-	index := slices.Index(g.LevelUpExcludeChannel, channel.ID)
-	if index == -1 {
-		return errors.NewError(errors.ErrorMessage("errors.not_exist", event))
-	}
-	g.LevelUpExcludeChannel = slices.Delete(g.LevelUpExcludeChannel, index, index+1)
-	if err := c.GormDB().Save(g).Error; err != nil {
+	var notExist bool
+	if err := c.GormDB().Transaction(func(tx *gorm.DB) error {
+		var guild models.Guild
+		if err := database.LockForUpdate(tx).Where("id = ?", g.ID).First(&guild).Error; err != nil {
+			return err
+		}
+		index := slices.Index(guild.LevelUpExcludeChannel, channel.ID)
+		if index == -1 {
+			notExist = true
+			return nil
+		}
+		guild.LevelUpExcludeChannel = slices.Delete(guild.LevelUpExcludeChannel, index, index+1)
+		return tx.Model(&models.Guild{}).
+			Where("id = ?", g.ID).
+			Select("level_up_exclude_channel").
+			Updates(&models.Guild{LevelUpExcludeChannel: guild.LevelUpExcludeChannel}).Error
+	}); err != nil {
 		return errors.NewError(err)
+	}
+	if notExist {
+		return errors.NewError(errors.ErrorMessage("errors.not_exist", event))
 	}
 
 	content := i18n.TranslateText(event.Locale(), "components.level.exclude-channel.remove.message",
@@ -405,8 +436,10 @@ func excludeChannelClearHandler(c *components.Components, event *events.Applicat
 	if err != nil {
 		return errors.NewError(err)
 	}
-	g.LevelUpExcludeChannel = []snowflake.ID{}
-	if err := c.GormDB().Save(g).Error; err != nil {
+	if err := c.GormDB().Model(&models.Guild{}).
+		Where("id = ?", g.ID).
+		Select("level_up_exclude_channel").
+		Updates(&models.Guild{LevelUpExcludeChannel: []snowflake.ID{}}).Error; err != nil {
 		return errors.NewError(err)
 	}
 
@@ -542,8 +575,10 @@ func importMee6Handler(c *components.Components, event *events.ApplicationComman
 		}
 	}
 
-	g.LevelMee6Imported = true
-	if err := c.GormDB().Save(g).Error; err != nil {
+	if err := c.GormDB().Model(&models.Guild{}).
+		Where("id = ?", g.ID).
+		Select("level_mee6_imported").
+		Updates(&models.Guild{LevelMee6Imported: true}).Error; err != nil {
 		return errors.NewError(err)
 	}
 
@@ -588,9 +623,6 @@ func roleSetHandler(c *components.Components, event *events.ApplicationCommandIn
 	if err != nil {
 		return errors.NewError(err)
 	}
-	if len(g.LevelRole) >= 20 {
-		return errors.NewError(errors.ErrorMessage("errors.create.reach_max", event))
-	}
 	levelNum := event.SlashCommandInteractionData().Int("level")
 	role := event.SlashCommandInteractionData().Role("role")
 	checker, err := discordutil.NewRoleHierarchyChecker(event.Client(), *event.GuildID(), event.User().ID, event.Member())
@@ -600,11 +632,27 @@ func roleSetHandler(c *components.Components, event *events.ApplicationCommandIn
 	if !checker.CanAssign(role) {
 		return errors.NewError(errors.ErrorMessage("errors.invalid.role", event))
 	}
-	g.LevelRole = builtin.NonNilMap(g.LevelRole)
-	g.LevelRole[levelNum] = role.ID
-
-	if err := c.GormDB().Save(g).Error; err != nil {
+	var reachMax bool
+	if err := c.GormDB().Transaction(func(tx *gorm.DB) error {
+		var guild models.Guild
+		if err := database.LockForUpdate(tx).Where("id = ?", g.ID).First(&guild).Error; err != nil {
+			return err
+		}
+		if len(guild.LevelRole) >= 20 {
+			reachMax = true
+			return nil
+		}
+		guild.LevelRole = builtin.NonNilMap(guild.LevelRole)
+		guild.LevelRole[levelNum] = role.ID
+		return tx.Model(&models.Guild{}).
+			Where("id = ?", g.ID).
+			Select("level_role").
+			Updates(&models.Guild{LevelRole: guild.LevelRole}).Error
+	}); err != nil {
 		return errors.NewError(err)
+	}
+	if reachMax {
+		return errors.NewError(errors.ErrorMessage("errors.create.reach_max", event))
 	}
 
 	embed := discord.NewEmbed().
@@ -629,16 +677,31 @@ func roleRemoveHandler(c *components.Components, event *events.ApplicationComman
 	if err != nil {
 		return errors.NewError(err)
 	}
-	g.LevelRole = builtin.NonNilMap(g.LevelRole)
 	levelNum := event.SlashCommandInteractionData().Int("level")
-	rID, ok := g.LevelRole[levelNum]
-	if !ok {
-		return errors.NewError(errors.ErrorMessage("errors.not_exist", event))
-	}
-	delete(g.LevelRole, levelNum)
-
-	if err := c.GormDB().Save(g).Error; err != nil {
+	var rID snowflake.ID
+	var notExist bool
+	if err := c.GormDB().Transaction(func(tx *gorm.DB) error {
+		var guild models.Guild
+		if err := database.LockForUpdate(tx).Where("id = ?", g.ID).First(&guild).Error; err != nil {
+			return err
+		}
+		guild.LevelRole = builtin.NonNilMap(guild.LevelRole)
+		var ok bool
+		rID, ok = guild.LevelRole[levelNum]
+		if !ok {
+			notExist = true
+			return nil
+		}
+		delete(guild.LevelRole, levelNum)
+		return tx.Model(&models.Guild{}).
+			Where("id = ?", g.ID).
+			Select("level_role").
+			Updates(&models.Guild{LevelRole: guild.LevelRole}).Error
+	}); err != nil {
 		return errors.NewError(err)
+	}
+	if notExist {
+		return errors.NewError(errors.ErrorMessage("errors.not_exist", event))
 	}
 
 	embed := discord.NewEmbed().

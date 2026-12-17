@@ -780,12 +780,14 @@ func buildCommand() *generic.Command {
 						AuthorID:  event.Member().User.ID,
 						Name:      event.Data.Text("name"),
 					}
-					if err := c.GormDB().Create(&remind).Error; err != nil {
-						return errors.NewError(err)
-					}
-
-					g.RemindCount++
-					if err := c.GormDB().Save(g).Error; err != nil {
+					if err := c.GormDB().Transaction(func(tx *gorm.DB) error {
+						if err := tx.Create(&remind).Error; err != nil {
+							return err
+						}
+						return tx.Model(&models.Guild{}).
+							Where("id = ?", g.ID).
+							UpdateColumn("remind_count", gorm.Expr("COALESCE(remind_count, 0) + ?", 1)).Error
+					}); err != nil {
 						return errors.NewError(err)
 					}
 

@@ -39,6 +39,7 @@ import (
 
 	"github.com/sabafly/gobot/bot/components"
 	"github.com/sabafly/gobot/bot/components/generic"
+	"github.com/sabafly/gobot/database"
 	"github.com/sabafly/gobot/database/models"
 	"github.com/sabafly/gobot/internal/builtin"
 	"github.com/sabafly/gobot/internal/discordutil"
@@ -622,10 +623,27 @@ func buildCommand() *generic.Command {
 							return errors.NewError(err)
 						}
 					case "apply_change":
+						if len(panel.Roles) < 1 {
+							return errors.NewError(errors.ErrorMessage("errors.ratelimited", event))
+						}
 						var ok bool
-						g.RolePanelEditTimes, ok = ratelimit.CheckLimit(g.RolePanelEditTimes, []ratelimit.Rule{{Limit: 3, Unit: time.Minute * 10}, {Limit: 5, Unit: time.Minute * 30}})
-						c.GormDB().Save(g)
-						if !ok || len(panel.Roles) < 1 {
+						if err := c.GormDB().Transaction(func(tx *gorm.DB) error {
+							var guild models.Guild
+							if err := database.LockForUpdate(tx).Where("id = ?", g.ID).First(&guild).Error; err != nil {
+								return err
+							}
+							guild.RolePanelEditTimes, ok = ratelimit.CheckLimit(guild.RolePanelEditTimes, []ratelimit.Rule{{Limit: 3, Unit: time.Minute * 10}, {Limit: 5, Unit: time.Minute * 30}})
+							if !ok {
+								return nil
+							}
+							return tx.Model(&models.Guild{}).
+								Where("id = ?", g.ID).
+								Select("role_panel_edit_times").
+								Updates(&models.Guild{RolePanelEditTimes: guild.RolePanelEditTimes}).Error
+						}); err != nil {
+							return errors.NewError(err)
+						}
+						if !ok {
 							return errors.NewError(errors.ErrorMessage("errors.ratelimited", event))
 						}
 						panel.AppliedAt = time.Now()

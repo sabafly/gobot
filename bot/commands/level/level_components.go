@@ -33,6 +33,7 @@ import (
 
 	"github.com/sabafly/gobot/bot/commands/currency"
 	"github.com/sabafly/gobot/bot/components"
+	"github.com/sabafly/gobot/database/models"
 	"github.com/sabafly/gobot/internal/discordutil"
 	"github.com/sabafly/gobot/internal/embeds"
 	"github.com/sabafly/gobot/internal/errors"
@@ -44,14 +45,17 @@ func upMessageModalHandler(c *components.Components, event *events.ModalSubmitIn
 	if err != nil {
 		return errors.NewError(err)
 	}
-	g.LevelUpMessage = event.Data.Text("message")
-	if err := c.GormDB().Save(g).Error; err != nil {
+	msg := event.Data.Text("message")
+	if err := c.GormDB().Model(&models.Guild{}).
+		Where("id = ?", g.ID).
+		Select("level_up_message").
+		Updates(&models.Guild{LevelUpMessage: msg}).Error; err != nil {
 		return errors.NewError(err)
 	}
 
 	embed := discord.NewEmbed().
 		WithTitle(i18n.TranslateText(event.Locale(), "components.level.up.message.message", nil)).
-		WithDescription(g.LevelUpMessage)
+		WithDescription(msg)
 
 	if err := event.CreateMessage(
 		discordutil.NewMessageBuilder().
