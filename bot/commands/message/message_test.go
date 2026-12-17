@@ -88,8 +88,12 @@ type mockDiscordServer struct {
 	server *httptest.Server
 	client *bot.Client
 
-	mu       sync.Mutex
-	requests []capturedRequest
+	mu            sync.Mutex
+	requests      []capturedRequest
+	memberRoleIDs []snowflake.ID
+	roles         []discord.Role
+	rolesStatus   int
+	threadID      snowflake.ID
 }
 
 func newMockDiscordServer(t *testing.T, botAppID, guildID, channelID, webhookID, authorID, replyMsgID snowflake.ID) *mockDiscordServer {
@@ -104,10 +108,22 @@ func newMockDiscordServer(t *testing.T, botAppID, guildID, channelID, webhookID,
 			Path:   r.URL.Path,
 			Body:   body,
 		})
+		memberRoleIDs := slices.Clone(m.memberRoleIDs)
+		roles := slices.Clone(m.roles)
+		rolesStatus := m.rolesStatus
+		threadID := m.threadID
 		m.mu.Unlock()
 
 		w.Header().Set("Content-Type", "application/json")
 		switch {
+		case threadID != 0 && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, fmt.Sprintf("/channels/%d", threadID)):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"id":        threadID.String(),
+				"type":      int(discord.ChannelTypeGuildPublicThread),
+				"guild_id":  guildID.String(),
+				"parent_id": channelID.String(),
+				"name":      "thread-general",
+			})
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, fmt.Sprintf("/channels/%d", channelID)):
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id":       channelID.String(),
@@ -131,13 +147,27 @@ func newMockDiscordServer(t *testing.T, botAppID, guildID, channelID, webhookID,
 				},
 			})
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, fmt.Sprintf("/guilds/%d/members/%d", guildID, authorID)):
+			roleStrings := make([]string, len(memberRoleIDs))
+			for i, id := range memberRoleIDs {
+				roleStrings[i] = id.String()
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"user": map[string]any{
 					"id":       authorID.String(),
 					"username": "tester",
 				},
-				"roles": []string{},
+				"roles": roleStrings,
 			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, fmt.Sprintf("/guilds/%d/roles", guildID)):
+			if rolesStatus != 0 && rolesStatus != http.StatusOK {
+				w.WriteHeader(rolesStatus)
+				_, _ = w.Write([]byte(`{"message":"mock error"}`))
+				return
+			}
+			if roles == nil {
+				roles = []discord.Role{}
+			}
+			_ = json.NewEncoder(w).Encode(roles)
 		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, fmt.Sprintf("/channels/%d/messages/%d", channelID, replyMsgID)):
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id":         replyMsgID.String(),
@@ -189,6 +219,18 @@ func (m *mockDiscordServer) reset() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.requests = nil
+}
+
+func (m *mockDiscordServer) countRequests(method, pathSubstring string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	count := 0
+	for _, r := range m.requests {
+		if r.Method == method && strings.Contains(r.Path, pathSubstring) {
+			count++
+		}
+	}
+	return count
 }
 
 func (m *mockDiscordServer) lastMatchingRequest(t *testing.T, method, pathSubstring string) capturedRequest {
@@ -509,12 +551,20 @@ func TestMessageHandlers_SuppressEveryoneMentions(t *testing.T) {
 		assertPayloadSuppressesEveryone(t, req.Body)
 	})
 
-	// 6. WordSuffixRuleWebhook (L1090-L1100) preserves Users, Roles, and RepliedUser allowlist
+	// 6. WordSuffixRuleWebhook (L1090-L1100) preserves Users, mentionable Roles, and RepliedUser allowlist
 	t.Run("word_suffix_webhook_preserves_allowlist", func(t *testing.T) {
 		mock.reset()
 		mentionedUserID := userID
 		mentionedRoleID := snowflake.ID(777)
 		replyMsgID := snowflake.ID(600)
+
+		mock.mu.Lock()
+		mock.roles = []discord.Role{
+			{ID: mentionedRoleID, GuildID: guildID, Name: "pingable", Mentionable: true},
+		}
+		mock.rolesStatus = 0
+		mock.memberRoleIDs = nil
+		mock.mu.Unlock()
 
 		w := models.WordSuffix{
 			ID:      uuidv7.New(),
@@ -580,6 +630,529 @@ func TestMessageHandlers_SuppressEveryoneMentions(t *testing.T) {
 
 		if replied, _ := amMap["replied_user"].(bool); !replied {
 			t.Errorf("expected allowed_mentions.replied_user to be true, got %v", amMap["replied_user"])
+		}
+	})
+}
+
+func newTestGuildTextChannel(t *testing.T, channelID, guildID snowflake.ID, overwrites []map[string]any) discord.GuildTextChannel {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"id":                    channelID.String(),
+		"type":                  int(discord.ChannelTypeGuildText),
+		"guild_id":              guildID.String(),
+		"name":                  "general",
+		"permission_overwrites": overwrites,
+	})
+	if err != nil {
+		t.Fatalf("failed to marshal test guild text channel: %v", err)
+	}
+	var ch discord.GuildTextChannel
+	if err := json.Unmarshal(raw, &ch); err != nil {
+		t.Fatalf("failed to unmarshal test guild text channel: %v", err)
+	}
+	return ch
+}
+
+func decodeWebhookAllowedMentions(t *testing.T, raw []byte) struct {
+	Parse       []string `json:"parse"`
+	Roles       []string `json:"roles"`
+	Users       []string `json:"users"`
+	RepliedUser bool     `json:"replied_user"`
+} {
+	t.Helper()
+	var payload struct {
+		AllowedMentions struct {
+			Parse       []string `json:"parse"`
+			Roles       []string `json:"roles"`
+			Users       []string `json:"users"`
+			RepliedUser bool     `json:"replied_user"`
+		} `json:"allowed_mentions"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("failed to unmarshal webhook payload %q: %v", string(raw), err)
+	}
+	return payload.AllowedMentions
+}
+
+func TestWordSuffixWebhook_RoleMentionFiltering(t *testing.T) {
+	guildID := snowflake.ID(200)
+	channelID := snowflake.ID(300)
+	userID := snowflake.ID(500)
+	nonMentionableRoleID := snowflake.ID(777)
+	mentionableRoleID := snowflake.ID(778)
+	modRoleID := snowflake.ID(779)
+	adminRoleID := snowflake.ID(780)
+	unknownRoleID := snowflake.ID(781)
+
+	t.Run("event_handler_blocks_non_mentionable_role_for_unprivileged_member", func(t *testing.T) {
+		comp, gdb, mock := setupMessageTestEnv(t)
+		mock.client.Caches = cache.New(cache.WithCaches(cache.FlagsAll))
+		mock.client.Caches.AddRole(discord.Role{
+			ID:          nonMentionableRoleID,
+			GuildID:     guildID,
+			Name:        "staff",
+			Mentionable: false,
+		})
+		mock.mu.Lock()
+		mock.memberRoleIDs = []snowflake.ID{}
+		mock.roles = []discord.Role{
+			{ID: nonMentionableRoleID, GuildID: guildID, Name: "staff", Mentionable: false},
+		}
+		mock.mu.Unlock()
+
+		if err := gdb.Create(&models.Guild{
+			ID:     guildID,
+			Name:   "test-guild",
+			Locale: discord.LocaleEnglishUS,
+		}).Error; err != nil {
+			t.Fatalf("failed to seed guild: %v", err)
+		}
+		if err := gdb.Create(&models.User{
+			ID:     userID,
+			Locale: discord.LocaleEnglishUS,
+		}).Error; err != nil {
+			t.Fatalf("failed to seed user: %v", err)
+		}
+		if err := gdb.Create(&models.WordSuffix{
+			ID:      uuidv7.New(),
+			GuildID: &guildID,
+			OwnerID: userID,
+			Suffix:  "nya",
+			Rule:    WordSuffixRuleWebhook,
+		}).Error; err != nil {
+			t.Fatalf("failed to seed word suffix: %v", err)
+		}
+
+		cmd := Command(comp)
+		ev := &events.GuildMessageCreate{
+			GenericGuildMessage: &events.GenericGuildMessage{
+				GenericEvent: events.NewGenericEvent(mock.client, 0, 0),
+				GuildID:      guildID,
+				ChannelID:    channelID,
+				MessageID:    snowflake.ID(9100),
+				Message: discord.Message{
+					ID:        snowflake.ID(9100),
+					ChannelID: channelID,
+					Type:      discord.MessageTypeDefault,
+					Content:   fmt.Sprintf("ping <@&%d>", nonMentionableRoleID),
+					Author: discord.User{
+						ID:       userID,
+						Username: "tester",
+					},
+					MentionRoles: []snowflake.ID{nonMentionableRoleID},
+				},
+			},
+		}
+
+		if err := cmd.EventHandler(comp, ev); err != nil {
+			t.Fatalf("EventHandler failed: %v", err)
+		}
+
+		req := mock.lastMatchingRequest(t, http.MethodPost, "/webhooks/400/mock-webhook-token")
+		am := decodeWebhookAllowedMentions(t, req.Body)
+		if slices.Contains(am.Parse, "roles") || slices.Contains(am.Roles, nonMentionableRoleID.String()) {
+			t.Fatalf("REPRODUCED: webhook repost forwarded non-mentionable role %d: %+v", nonMentionableRoleID, am)
+		}
+	})
+
+	t.Run("unprivileged_member_mixed_roles_keeps_only_mentionable", func(t *testing.T) {
+		comp, _, mock := setupMessageTestEnv(t)
+		mock.client.Caches = cache.New(cache.WithCaches(cache.FlagsAll))
+		mock.client.Caches.AddRole(discord.Role{
+			ID:          nonMentionableRoleID,
+			GuildID:     guildID,
+			Name:        "staff",
+			Mentionable: false,
+		})
+		mock.client.Caches.AddRole(discord.Role{
+			ID:          mentionableRoleID,
+			GuildID:     guildID,
+			Name:        "announcements",
+			Mentionable: true,
+		})
+
+		w := models.WordSuffix{
+			ID:      uuidv7.New(),
+			GuildID: &guildID,
+			OwnerID: userID,
+			Suffix:  "nya",
+			Rule:    WordSuffixRuleWebhook,
+		}
+		u := &models.User{ID: userID, Locale: discord.LocaleEnglishUS}
+		ev := &events.GuildMessageCreate{
+			GenericGuildMessage: &events.GenericGuildMessage{
+				GenericEvent: events.NewGenericEvent(mock.client, 0, 0),
+				GuildID:      guildID,
+				ChannelID:    channelID,
+				MessageID:    snowflake.ID(9101),
+				Message: discord.Message{
+					ID:           snowflake.ID(9101),
+					ChannelID:    channelID,
+					Type:         discord.MessageTypeDefault,
+					Content:      "hello roles",
+					Author:       discord.User{ID: userID, Username: "tester"},
+					Mentions:     []discord.User{{ID: userID}},
+					MentionRoles: []snowflake.ID{nonMentionableRoleID, mentionableRoleID},
+				},
+			},
+		}
+
+		if err := messageSuffixMessageCreateHandler(&w, u, ev, comp); err != nil {
+			t.Fatalf("messageSuffixMessageCreateHandler failed: %v", err)
+		}
+
+		req := mock.lastMatchingRequest(t, http.MethodPost, "/webhooks/400/mock-webhook-token")
+		am := decodeWebhookAllowedMentions(t, req.Body)
+		if slices.Contains(am.Roles, nonMentionableRoleID.String()) {
+			t.Errorf("expected non-mentionable role %d to be omitted, got %v", nonMentionableRoleID, am.Roles)
+		}
+		if !slices.Contains(am.Roles, mentionableRoleID.String()) {
+			t.Errorf("expected mentionable role %d to be preserved, got %v", mentionableRoleID, am.Roles)
+		}
+		if !slices.Contains(am.Users, userID.String()) {
+			t.Errorf("expected user mention %d to be preserved, got %v", userID, am.Users)
+		}
+		if got := mock.countRequests(http.MethodGet, fmt.Sprintf("/guilds/%d/roles", guildID)); got != 0 {
+			t.Errorf("expected 0 REST GetRoles calls when cache is warm, got %d", got)
+		}
+	})
+
+	t.Run("privileged_member_mention_everyone_retains_non_mentionable_roles", func(t *testing.T) {
+		comp, _, mock := setupMessageTestEnv(t)
+		mock.client.Caches = cache.New(cache.WithCaches(cache.FlagsAll))
+		mock.client.Caches.AddRole(discord.Role{
+			ID:          nonMentionableRoleID,
+			GuildID:     guildID,
+			Name:        "staff",
+			Mentionable: false,
+		})
+		mock.client.Caches.AddRole(discord.Role{
+			ID:          modRoleID,
+			GuildID:     guildID,
+			Name:        "mod",
+			Permissions: discord.PermissionMentionEveryone,
+		})
+		mock.mu.Lock()
+		mock.memberRoleIDs = []snowflake.ID{modRoleID}
+		mock.mu.Unlock()
+
+		w := models.WordSuffix{
+			ID:      uuidv7.New(),
+			GuildID: &guildID,
+			OwnerID: userID,
+			Suffix:  "nya",
+			Rule:    WordSuffixRuleWebhook,
+		}
+		u := &models.User{ID: userID, Locale: discord.LocaleEnglishUS}
+		ev := &events.GuildMessageCreate{
+			GenericGuildMessage: &events.GenericGuildMessage{
+				GenericEvent: events.NewGenericEvent(mock.client, 0, 0),
+				GuildID:      guildID,
+				ChannelID:    channelID,
+				MessageID:    snowflake.ID(9102),
+				Message: discord.Message{
+					ID:           snowflake.ID(9102),
+					ChannelID:    channelID,
+					Type:         discord.MessageTypeDefault,
+					Content:      "mod ping",
+					Author:       discord.User{ID: userID, Username: "tester"},
+					MentionRoles: []snowflake.ID{nonMentionableRoleID},
+				},
+			},
+		}
+
+		if err := messageSuffixMessageCreateHandler(&w, u, ev, comp); err != nil {
+			t.Fatalf("messageSuffixMessageCreateHandler failed: %v", err)
+		}
+
+		req := mock.lastMatchingRequest(t, http.MethodPost, "/webhooks/400/mock-webhook-token")
+		am := decodeWebhookAllowedMentions(t, req.Body)
+		if !slices.Contains(am.Roles, nonMentionableRoleID.String()) {
+			t.Errorf("expected privileged member to retain role %d, got %v", nonMentionableRoleID, am.Roles)
+		}
+	})
+
+	t.Run("channel_overwrite_denies_mention_everyone", func(t *testing.T) {
+		comp, _, mock := setupMessageTestEnv(t)
+		mock.client.Caches = cache.New(cache.WithCaches(cache.FlagsAll))
+		mock.client.Caches.AddRole(discord.Role{
+			ID:          nonMentionableRoleID,
+			GuildID:     guildID,
+			Name:        "staff",
+			Mentionable: false,
+		})
+		mock.client.Caches.AddRole(discord.Role{
+			ID:          modRoleID,
+			GuildID:     guildID,
+			Name:        "mod",
+			Permissions: discord.PermissionMentionEveryone,
+		})
+		mock.client.Caches.AddChannel(newTestGuildTextChannel(t, channelID, guildID, []map[string]any{
+			{
+				"id":    modRoleID.String(),
+				"type":  int(discord.PermissionOverwriteTypeRole),
+				"allow": "0",
+				"deny":  fmt.Sprintf("%d", discord.PermissionMentionEveryone),
+			},
+		}))
+		mock.mu.Lock()
+		mock.memberRoleIDs = []snowflake.ID{modRoleID}
+		mock.mu.Unlock()
+
+		w := models.WordSuffix{
+			ID:      uuidv7.New(),
+			GuildID: &guildID,
+			OwnerID: userID,
+			Suffix:  "nya",
+			Rule:    WordSuffixRuleWebhook,
+		}
+		u := &models.User{ID: userID, Locale: discord.LocaleEnglishUS}
+		ev := &events.GuildMessageCreate{
+			GenericGuildMessage: &events.GenericGuildMessage{
+				GenericEvent: events.NewGenericEvent(mock.client, 0, 0),
+				GuildID:      guildID,
+				ChannelID:    channelID,
+				MessageID:    snowflake.ID(9103),
+				Message: discord.Message{
+					ID:           snowflake.ID(9103),
+					ChannelID:    channelID,
+					Type:         discord.MessageTypeDefault,
+					Content:      "denied in channel",
+					Author:       discord.User{ID: userID, Username: "tester"},
+					MentionRoles: []snowflake.ID{nonMentionableRoleID},
+				},
+			},
+		}
+
+		if err := messageSuffixMessageCreateHandler(&w, u, ev, comp); err != nil {
+			t.Fatalf("messageSuffixMessageCreateHandler failed: %v", err)
+		}
+
+		req := mock.lastMatchingRequest(t, http.MethodPost, "/webhooks/400/mock-webhook-token")
+		am := decodeWebhookAllowedMentions(t, req.Body)
+		if slices.Contains(am.Roles, nonMentionableRoleID.String()) {
+			t.Errorf("expected channel overwrite deny to block non-mentionable role %d, got %v", nonMentionableRoleID, am.Roles)
+		}
+	})
+
+	t.Run("privileged_member_administrator_overrides_channel_deny", func(t *testing.T) {
+		comp, _, mock := setupMessageTestEnv(t)
+		mock.client.Caches = cache.New(cache.WithCaches(cache.FlagsAll))
+		mock.client.Caches.AddRole(discord.Role{
+			ID:          nonMentionableRoleID,
+			GuildID:     guildID,
+			Name:        "staff",
+			Mentionable: false,
+		})
+		mock.client.Caches.AddRole(discord.Role{
+			ID:          adminRoleID,
+			GuildID:     guildID,
+			Name:        "admin",
+			Permissions: discord.PermissionAdministrator,
+		})
+		mock.client.Caches.AddChannel(newTestGuildTextChannel(t, channelID, guildID, []map[string]any{
+			{
+				"id":    adminRoleID.String(),
+				"type":  int(discord.PermissionOverwriteTypeRole),
+				"allow": "0",
+				"deny":  fmt.Sprintf("%d", discord.PermissionMentionEveryone),
+			},
+		}))
+		mock.mu.Lock()
+		mock.memberRoleIDs = []snowflake.ID{adminRoleID}
+		mock.mu.Unlock()
+
+		w := models.WordSuffix{
+			ID:      uuidv7.New(),
+			GuildID: &guildID,
+			OwnerID: userID,
+			Suffix:  "nya",
+			Rule:    WordSuffixRuleWebhook,
+		}
+		u := &models.User{ID: userID, Locale: discord.LocaleEnglishUS}
+		ev := &events.GuildMessageCreate{
+			GenericGuildMessage: &events.GenericGuildMessage{
+				GenericEvent: events.NewGenericEvent(mock.client, 0, 0),
+				GuildID:      guildID,
+				ChannelID:    channelID,
+				MessageID:    snowflake.ID(9104),
+				Message: discord.Message{
+					ID:           snowflake.ID(9104),
+					ChannelID:    channelID,
+					Type:         discord.MessageTypeDefault,
+					Content:      "admin ping",
+					Author:       discord.User{ID: userID, Username: "tester"},
+					MentionRoles: []snowflake.ID{nonMentionableRoleID},
+				},
+			},
+		}
+
+		if err := messageSuffixMessageCreateHandler(&w, u, ev, comp); err != nil {
+			t.Fatalf("messageSuffixMessageCreateHandler failed: %v", err)
+		}
+
+		req := mock.lastMatchingRequest(t, http.MethodPost, "/webhooks/400/mock-webhook-token")
+		am := decodeWebhookAllowedMentions(t, req.Body)
+		if !slices.Contains(am.Roles, nonMentionableRoleID.String()) {
+			t.Errorf("expected administrator to retain role %d, got %v", nonMentionableRoleID, am.Roles)
+		}
+	})
+
+	t.Run("thread_channel_inherits_parent_overwrites_without_panic", func(t *testing.T) {
+		comp, _, mock := setupMessageTestEnv(t)
+		threadID := snowflake.ID(301)
+		mock.client.Caches = cache.New(cache.WithCaches(cache.FlagsAll))
+		mock.client.Caches.AddRole(discord.Role{
+			ID:          nonMentionableRoleID,
+			GuildID:     guildID,
+			Name:        "staff",
+			Mentionable: false,
+		})
+		mock.client.Caches.AddRole(discord.Role{
+			ID:          modRoleID,
+			GuildID:     guildID,
+			Name:        "mod",
+			Permissions: discord.PermissionMentionEveryone,
+		})
+		mock.client.Caches.AddChannel(newTestGuildTextChannel(t, channelID, guildID, []map[string]any{
+			{
+				"id":    modRoleID.String(),
+				"type":  int(discord.PermissionOverwriteTypeRole),
+				"allow": "0",
+				"deny":  fmt.Sprintf("%d", discord.PermissionMentionEveryone),
+			},
+		}))
+		mock.mu.Lock()
+		mock.memberRoleIDs = []snowflake.ID{modRoleID}
+		mock.threadID = threadID
+		mock.mu.Unlock()
+
+		w := models.WordSuffix{
+			ID:      uuidv7.New(),
+			GuildID: &guildID,
+			OwnerID: userID,
+			Suffix:  "nya",
+			Rule:    WordSuffixRuleWebhook,
+		}
+		u := &models.User{ID: userID, Locale: discord.LocaleEnglishUS}
+		ev := &events.GuildMessageCreate{
+			GenericGuildMessage: &events.GenericGuildMessage{
+				GenericEvent: events.NewGenericEvent(mock.client, 0, 0),
+				GuildID:      guildID,
+				ChannelID:    threadID,
+				MessageID:    snowflake.ID(9105),
+				Message: discord.Message{
+					ID:           snowflake.ID(9105),
+					ChannelID:    threadID,
+					Type:         discord.MessageTypeDefault,
+					Content:      "thread ping",
+					Author:       discord.User{ID: userID, Username: "tester"},
+					MentionRoles: []snowflake.ID{nonMentionableRoleID},
+				},
+			},
+		}
+
+		if err := messageSuffixMessageCreateHandler(&w, u, ev, comp); err != nil {
+			t.Fatalf("messageSuffixMessageCreateHandler in thread failed: %v", err)
+		}
+
+		req := mock.lastMatchingRequest(t, http.MethodPost, "/webhooks/400/mock-webhook-token")
+		am := decodeWebhookAllowedMentions(t, req.Body)
+		if slices.Contains(am.Roles, nonMentionableRoleID.String()) {
+			t.Errorf("expected thread to inherit parent deny overwrite and filter role %d, got %v", nonMentionableRoleID, am.Roles)
+		}
+	})
+
+	t.Run("cold_cache_fetches_roles_once_and_omits_unknown", func(t *testing.T) {
+		comp, _, mock := setupMessageTestEnv(t)
+		mock.mu.Lock()
+		mock.roles = []discord.Role{
+			{ID: nonMentionableRoleID, GuildID: guildID, Name: "staff", Mentionable: false},
+			{ID: mentionableRoleID, GuildID: guildID, Name: "pingable", Mentionable: true},
+		}
+		mock.mu.Unlock()
+
+		w := models.WordSuffix{
+			ID:      uuidv7.New(),
+			GuildID: &guildID,
+			OwnerID: userID,
+			Suffix:  "nya",
+			Rule:    WordSuffixRuleWebhook,
+		}
+		u := &models.User{ID: userID, Locale: discord.LocaleEnglishUS}
+		ev := &events.GuildMessageCreate{
+			GenericGuildMessage: &events.GenericGuildMessage{
+				GenericEvent: events.NewGenericEvent(mock.client, 0, 0),
+				GuildID:      guildID,
+				ChannelID:    channelID,
+				MessageID:    snowflake.ID(9106),
+				Message: discord.Message{
+					ID:           snowflake.ID(9106),
+					ChannelID:    channelID,
+					Type:         discord.MessageTypeDefault,
+					Content:      "cold cache roles",
+					Author:       discord.User{ID: userID, Username: "tester"},
+					MentionRoles: []snowflake.ID{nonMentionableRoleID, mentionableRoleID, unknownRoleID},
+				},
+			},
+		}
+
+		if err := messageSuffixMessageCreateHandler(&w, u, ev, comp); err != nil {
+			t.Fatalf("messageSuffixMessageCreateHandler failed: %v", err)
+		}
+
+		req := mock.lastMatchingRequest(t, http.MethodPost, "/webhooks/400/mock-webhook-token")
+		am := decodeWebhookAllowedMentions(t, req.Body)
+		if len(am.Roles) != 1 || am.Roles[0] != mentionableRoleID.String() {
+			t.Errorf("expected only mentionable role [%s], got %v", mentionableRoleID, am.Roles)
+		}
+		if got := mock.countRequests(http.MethodGet, fmt.Sprintf("/guilds/%d/roles", guildID)); got != 1 {
+			t.Errorf("expected exactly 1 REST GetRoles call per message, got %d", got)
+		}
+	})
+
+	t.Run("cold_cache_rest_error_fails_closed", func(t *testing.T) {
+		comp, _, mock := setupMessageTestEnv(t)
+		mock.mu.Lock()
+		mock.rolesStatus = http.StatusInternalServerError
+		mock.mu.Unlock()
+
+		w := models.WordSuffix{
+			ID:      uuidv7.New(),
+			GuildID: &guildID,
+			OwnerID: userID,
+			Suffix:  "nya",
+			Rule:    WordSuffixRuleWebhook,
+		}
+		u := &models.User{ID: userID, Locale: discord.LocaleEnglishUS}
+		ev := &events.GuildMessageCreate{
+			GenericGuildMessage: &events.GenericGuildMessage{
+				GenericEvent: events.NewGenericEvent(mock.client, 0, 0),
+				GuildID:      guildID,
+				ChannelID:    channelID,
+				MessageID:    snowflake.ID(9107),
+				Message: discord.Message{
+					ID:           snowflake.ID(9107),
+					ChannelID:    channelID,
+					Type:         discord.MessageTypeDefault,
+					Content:      "rest error",
+					Author:       discord.User{ID: userID, Username: "tester"},
+					MentionRoles: []snowflake.ID{mentionableRoleID, nonMentionableRoleID},
+				},
+			},
+		}
+
+		if err := messageSuffixMessageCreateHandler(&w, u, ev, comp); err != nil {
+			t.Fatalf("messageSuffixMessageCreateHandler failed: %v", err)
+		}
+
+		req := mock.lastMatchingRequest(t, http.MethodPost, "/webhooks/400/mock-webhook-token")
+		am := decodeWebhookAllowedMentions(t, req.Body)
+		if len(am.Roles) != 0 {
+			t.Errorf("expected fail-closed empty allowed_mentions.roles on REST error, got %v", am.Roles)
+		}
+		if got := mock.countRequests(http.MethodGet, fmt.Sprintf("/guilds/%d/roles", guildID)); got != 1 {
+			t.Errorf("expected exactly 1 REST GetRoles attempt per message, got %d", got)
 		}
 	})
 }
