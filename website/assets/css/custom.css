@@ -79,3 +79,17 @@ html {
   outline: 2px solid var(--hx-color-primary-500);
   outline-offset: 2px;
 }
+
+/* Constrain docs heading width and scale font size on narrow viewports for WCAG 2.2 reflow */
+.content h1:not(.not-prose) {
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+
+@media (max-width: 639px) {
+  .content h1:not(.not-prose) {
+    font-size: 1.875rem;
+    line-height: 2.25rem;
+  }
+}

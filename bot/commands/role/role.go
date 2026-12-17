@@ -860,24 +860,35 @@ func buildCommand() *generic.Command {
 				if event.Message.Author.Bot || event.Message.Author.System {
 					return nil
 				}
-				u, err := c.UserCreate(c.Ctx(), event.Message.Author)
-				if err != nil {
-					return errors.NewError(err)
+				if !emoji.MatchString(event.Message.Content) {
+					return nil
 				}
 				var edits []models.RolePanelEdit
-				c.GormDB().Where("channel_id = ?", event.ChannelID).Find(&edits)
+				c.GormDB().Where("channel_id = ? AND emoji_author = ? AND token IS NOT NULL", event.ChannelID, event.Message.Author.ID).Find(&edits)
+				if len(edits) == 0 {
+					return nil
+				}
+				emojis := emoji.FindAllString(event.Message.Content)
+				if len(emojis) < 1 {
+					return nil
+				}
+				componentEmoji := discordutil.ParseComponentEmoji(emojis[0])
+				var u *models.User
 				for _, edit := range edits {
-					if edit.EmojiAuthor == nil || *edit.EmojiAuthor != event.Message.Author.ID || edit.Token == nil {
+					if edit.Token == nil {
 						continue
 					}
-					token, emojis := *edit.Token, emoji.FindAllString(event.Message.Content)
-					if len(emojis) < 1 {
-						continue
-					}
-					componentEmoji := discordutil.ParseComponentEmoji(emojis[0])
+					token := *edit.Token
 					var panel models.RolePanel
 					if err := c.GormDB().Where("id = ?", edit.ParentID).First(&panel).Error; err != nil {
 						continue
+					}
+					if u == nil {
+						var err error
+						u, err = c.UserCreate(c.Ctx(), event.Message.Author)
+						if err != nil {
+							return errors.NewError(err)
+						}
 					}
 					initialize(&edit, &panel)
 					if edit.SelectedRole != nil {
@@ -905,15 +916,20 @@ func buildCommand() *generic.Command {
 				if event.Member.User.Bot || event.Member.User.System {
 					return nil
 				}
-				u, err := c.UserCreate(c.Ctx(), event.Member.User)
-				if err != nil {
-					return errors.NewError(err)
-				}
 				var place models.RolePanelPlaced
 				if err := c.GormDB().Where("channel_id = ? AND message_id = ?", event.ChannelID, event.MessageID).First(&place).Error; err != nil {
 					return nil
 				}
 				_ = event.Client().Rest.RemoveUserReaction(event.ChannelID, event.MessageID, event.Emoji.Reaction(), event.UserID)
+				var u *models.User
+				getUser := func() (*models.User, error) {
+					if u != nil {
+						return u, nil
+					}
+					var err error
+					u, err = c.UserCreate(c.Ctx(), event.Member.User)
+					return u, err
+				}
 				for i, role := range place.Roles {
 					emojiVal := role.Emoji
 					if emojiVal == nil {
@@ -933,7 +949,11 @@ func buildCommand() *generic.Command {
 						err = event.Client().Rest.AddMemberRole(event.GuildID, event.UserID, role.ID)
 					}
 					if err != nil {
-						embed := discord.NewEmbed().WithTitlef("❗ %s", i18n.TranslateText(u.Locale, "errors.fail.role.panel", nil)).WithDescription(i18n.TranslateText(u.Locale, "errors.fail.role.panel.description", nil)).WithColor(0xff2121)
+						user, userErr := getUser()
+						if userErr != nil {
+							return errors.NewError(userErr)
+						}
+						embed := discord.NewEmbed().WithTitlef("❗ %s", i18n.TranslateText(user.Locale, "errors.fail.role.panel", nil)).WithDescription(i18n.TranslateText(user.Locale, "errors.fail.role.panel.description", nil)).WithColor(0xff2121)
 						m, err := event.Client().Rest.CreateMessage(event.ChannelID, discordutil.NewMessageBuilder().
 							SetEmbeds(embeds.SetEmbedProperties(embed)).
 							SetFlags(discord.MessageFlagEphemeral).
@@ -948,6 +968,10 @@ func buildCommand() *generic.Command {
 						return nil
 					}
 					if !place.HideNotice {
+						user, userErr := getUser()
+						if userErr != nil {
+							return errors.NewError(userErr)
+						}
 						useTitleKey := "components.role.panel.use.removed"
 						useDescKey := "components.role.panel.use.removed.description"
 						if !contains {
@@ -955,8 +979,8 @@ func buildCommand() *generic.Command {
 							useDescKey = "components.role.panel.use.added.description"
 						}
 						embed := discord.NewEmbed().
-							WithTitle(i18n.TranslateText(u.Locale, useTitleKey, nil)).
-							WithDescription(i18n.TranslateText(u.Locale, useDescKey, map[string]any{"role": discord.RoleMention(role.ID)}))
+							WithTitle(i18n.TranslateText(user.Locale, useTitleKey, nil)).
+							WithDescription(i18n.TranslateText(user.Locale, useDescKey, map[string]any{"role": discord.RoleMention(role.ID)}))
 						m, err := event.Client().Rest.CreateMessage(event.ChannelID, discordutil.NewMessageBuilder().
 							SetContent(discord.UserMention(event.UserID)).
 							SetAllowedMentions(&discord.AllowedMentions{Users: []snowflake.ID{event.UserID}}).

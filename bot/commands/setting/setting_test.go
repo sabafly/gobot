@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -79,7 +80,7 @@ func createSQLiteTable(db *gorm.DB, model any) error {
 	return nil
 }
 
-func setupTestComponent(t *testing.T) (*components.Components, *gorm.DB) {
+func setupTestComponent(t testing.TB) (*components.Components, *gorm.DB) {
 	t.Helper()
 	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	if err != nil {
@@ -1325,4 +1326,365 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
+}
+
+func registerQueryCounter(t testing.TB, gdb *gorm.DB) *atomic.Int64 {
+	t.Helper()
+	var count atomic.Int64
+	if err := gdb.Callback().Query().Before("gorm:query").Register("test:count_queries", func(_ *gorm.DB) {
+		count.Add(1)
+	}); err != nil {
+		t.Fatalf("failed to register query counter callback: %v", err)
+	}
+	return &count
+}
+
+func setupDelegatedSettingsFixture(t testing.TB, totalRoles, memberRoleCount int) (
+	*components.Components,
+	*gorm.DB,
+	*bot.Client,
+	snowflake.ID,
+	snowflake.ID,
+	[]snowflake.ID,
+) {
+	t.Helper()
+	if err := i18n.LoadLocales(filepath.Join("..", "..", "..", "locales")); err != nil {
+		t.Fatalf("LoadLocales failed: %v", err)
+	}
+
+	c, gdb := setupTestComponent(t)
+	guildID := snowflake.ID(92001)
+	userID := snowflake.ID(223456)
+
+	client := &bot.Client{
+		Caches: cache.New(cache.WithCaches(cache.FlagsAll)),
+	}
+	client.Caches.AddGuild(discord.CacheGuild{
+		Guild: discord.Guild{
+			ID:              guildID,
+			Name:            "BenchGuild",
+			PreferredLocale: "en-US",
+		},
+	})
+	client.Caches.AddRole(discord.Role{
+		ID:       guildID,
+		GuildID:  guildID,
+		Name:     "@everyone",
+		Position: 0,
+	})
+
+	memberRoleIDs := make([]snowflake.ID, 0, memberRoleCount)
+	for i := 1; i <= totalRoles; i++ {
+		roleID := snowflake.ID(93000 + i)
+		client.Caches.AddRole(discord.Role{
+			ID:       roleID,
+			GuildID:  guildID,
+			Name:     fmt.Sprintf("role-%d", i),
+			Position: i,
+		})
+		if i <= memberRoleCount {
+			memberRoleIDs = append(memberRoleIDs, roleID)
+		}
+	}
+
+	var upMsgPerm permissions.Permission
+	upMsgPerm.Set("setting.up.message", true)
+	grantedRoleID := memberRoleIDs[len(memberRoleIDs)-1]
+
+	if err := gdb.Create(&models.Guild{
+		ID:          guildID,
+		Name:        "BenchGuild",
+		Permissions: map[snowflake.ID]permissions.Permission{grantedRoleID: upMsgPerm},
+	}).Error; err != nil {
+		t.Fatalf("create guild failed: %v", err)
+	}
+	if err := gdb.Create(&models.Member{
+		GuildID:    guildID,
+		UserID:     userID,
+		Permission: permissions.Permission{},
+	}).Error; err != nil {
+		t.Fatalf("create member failed: %v", err)
+	}
+
+	return c, gdb, client, guildID, userID, memberRoleIDs
+}
+
+func newDelegatedSettingsCommandEvent(
+	t testing.TB,
+	client *bot.Client,
+	guildID, userID snowflake.ID,
+	roleIDs []snowflake.ID,
+) (*events.ApplicationCommandInteractionCreate, *discord.InteractionResponseType, *discord.InteractionResponseData) {
+	t.Helper()
+	roleStrs := make([]string, len(roleIDs))
+	for i, id := range roleIDs {
+		roleStrs[i] = id.String()
+	}
+	payload := map[string]any{
+		"type":           discord.InteractionTypeApplicationCommand,
+		"id":             snowflake.New(time.Now()).String(),
+		"application_id": "999000",
+		"token":          "settings-token",
+		"guild_id":       guildID.String(),
+		"locale":         "en-US",
+		"channel":        map[string]any{"id": "555001", "type": 0},
+		"member": map[string]any{
+			"user":        map[string]any{"id": userID.String(), "username": "delegated"},
+			"roles":       roleStrs,
+			"permissions": "0",
+		},
+		"data": map[string]any{
+			"id":   "111",
+			"name": "settings",
+			"type": discord.ApplicationCommandTypeSlash,
+		},
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal command interaction: %v", err)
+	}
+	var aci discord.ApplicationCommandInteraction
+	if err := json.Unmarshal(raw, &aci); err != nil {
+		t.Fatalf("unmarshal command interaction: %v", err)
+	}
+	var rt discord.InteractionResponseType
+	var rd discord.InteractionResponseData
+	ev := &events.ApplicationCommandInteractionCreate{
+		GenericEvent:                  events.NewGenericEvent(client, 0, 0),
+		ApplicationCommandInteraction: aci,
+		Respond: func(respType discord.InteractionResponseType, data discord.InteractionResponseData, _ ...rest.RequestOpt) error {
+			rt = respType
+			rd = data
+			return nil
+		},
+	}
+	return ev, &rt, &rd
+}
+
+func newDelegatedTabSwitchEvent(
+	t testing.TB,
+	client *bot.Client,
+	guildID, userID snowflake.ID,
+	roleIDs []snowflake.ID,
+	customID string,
+) (*events.ComponentInteractionCreate, *discord.InteractionResponseType, *discord.InteractionResponseData) {
+	t.Helper()
+	roleStrs := make([]string, len(roleIDs))
+	for i, id := range roleIDs {
+		roleStrs[i] = id.String()
+	}
+	payload := map[string]any{
+		"type":           discord.InteractionTypeComponent,
+		"id":             snowflake.New(time.Now()).String(),
+		"application_id": "999000",
+		"token":          "tab-token",
+		"guild_id":       guildID.String(),
+		"locale":         "en-US",
+		"channel":        map[string]any{"id": "555001", "type": 0},
+		"member": map[string]any{
+			"user":        map[string]any{"id": userID.String(), "username": "delegated"},
+			"roles":       roleStrs,
+			"permissions": "0",
+		},
+		"message": map[string]any{"id": "777001", "channel_id": "555001", "content": ""},
+		"data": map[string]any{
+			"component_type": discord.ComponentTypeButton,
+			"custom_id":      customID,
+		},
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal component interaction: %v", err)
+	}
+	var ci discord.ComponentInteraction
+	if err := json.Unmarshal(raw, &ci); err != nil {
+		t.Fatalf("unmarshal component interaction: %v", err)
+	}
+	var rt discord.InteractionResponseType
+	var rd discord.InteractionResponseData
+	ev := &events.ComponentInteractionCreate{
+		GenericEvent:         events.NewGenericEvent(client, 0, 0),
+		ComponentInteraction: ci,
+		Respond: func(respType discord.InteractionResponseType, data discord.InteractionResponseData, _ ...rest.RequestOpt) error {
+			rt = respType
+			rd = data
+			return nil
+		},
+	}
+	return ev, &rt, &rd
+}
+
+func TestSettingsPermission_QueryCountRegression(t *testing.T) {
+	c, gdb, client, guildID, userID, memberRoleIDs := setupDelegatedSettingsFixture(t, 100, 5)
+
+	var total, guilds, members atomic.Int64
+	if err := gdb.Callback().Query().Before("gorm:query").Register("test:settings_query_regression", func(db *gorm.DB) {
+		total.Add(1)
+		if db.Statement != nil {
+			switch db.Statement.Table {
+			case "guilds":
+				guilds.Add(1)
+			case "members":
+				members.Add(1)
+			}
+		}
+	}); err != nil {
+		t.Fatalf("failed to register query counter: %v", err)
+	}
+
+	// 1. Opening /settings for a delegated user holding only setting.up.message
+	//    must execute at most 2 SQL queries (1 guilds, 1 members) and select the up tab.
+	total.Store(0)
+	guilds.Store(0)
+	members.Store(0)
+
+	cmdEv, cmdRT, cmdRD := newDelegatedSettingsCommandEvent(t, client, guildID, userID, memberRoleIDs)
+	if err := handleSettingsCommand(c, cmdEv); err != nil {
+		t.Fatalf("handleSettingsCommand returned error: %v", err)
+	}
+	if *cmdRT != discord.InteractionResponseTypeCreateMessage {
+		t.Fatalf("expected CreateMessage response, got %v", *cmdRT)
+	}
+	rawCmdResp, err := json.Marshal(*cmdRD)
+	if err != nil {
+		t.Fatalf("marshal settings response: %v", err)
+	}
+	if !strings.Contains(string(rawCmdResp), customIDUpMessageOpen) {
+		t.Fatalf("expected initial tab to be 'up' (containing %q), got %s", customIDUpMessageOpen, string(rawCmdResp))
+	}
+	if total.Load() > 2 || guilds.Load() > 1 || members.Load() > 1 {
+		t.Fatalf("expected /settings to execute at most 2 SQL queries (1 guilds, 1 members), got total=%d guilds=%d members=%d",
+			total.Load(), guilds.Load(), members.Load())
+	}
+
+	// 2. Switching tabs for the same delegated user must execute at most 2 SQL queries
+	//    (1 guilds, 1 members) and update the message.
+	total.Store(0)
+	guilds.Store(0)
+	members.Store(0)
+
+	tabEv, tabRT, tabRD := newDelegatedTabSwitchEvent(t, client, guildID, userID, memberRoleIDs, customIDTabBump)
+	if err := handleTabSwitch(settingTabBump)(c, tabEv); err != nil {
+		t.Fatalf("handleTabSwitch returned error: %v", err)
+	}
+	if *tabRT != discord.InteractionResponseTypeUpdateMessage {
+		t.Fatalf("expected UpdateMessage response on tab switch, got %v", *tabRT)
+	}
+	rawTabResp, err := json.Marshal(*tabRD)
+	if err != nil {
+		t.Fatalf("marshal tab switch response: %v", err)
+	}
+	if !strings.Contains(string(rawTabResp), customIDBumpMessageOpen) {
+		t.Fatalf("expected bump tab response (containing %q), got %s", customIDBumpMessageOpen, string(rawTabResp))
+	}
+	if total.Load() > 2 || guilds.Load() > 1 || members.Load() > 1 {
+		t.Fatalf("expected tab switch to execute at most 2 SQL queries (1 guilds, 1 members), got total=%d guilds=%d members=%d",
+			total.Load(), guilds.Load(), members.Load())
+	}
+
+	// 3. Guild manager with PermissionManageGuild and explicit member denial on setting.view
+	//    must still be allowed access and select the first permitted tab (general).
+	adminUserID := snowflake.ID(223999)
+	var partialDeny permissions.Permission
+	partialDeny.Set("setting.view", false)
+	if err := gdb.Create(&models.Member{
+		GuildID:    guildID,
+		UserID:     adminUserID,
+		Permission: partialDeny,
+	}).Error; err != nil {
+		t.Fatalf("create partially denied manager failed: %v", err)
+	}
+
+	total.Store(0)
+	guilds.Store(0)
+	members.Store(0)
+
+	adminPayload := map[string]any{
+		"type":           discord.InteractionTypeApplicationCommand,
+		"id":             snowflake.New(time.Now()).String(),
+		"application_id": "999000",
+		"token":          "admin-partial-deny-token",
+		"guild_id":       guildID.String(),
+		"locale":         "en-US",
+		"channel":        map[string]any{"id": "555001", "type": 0},
+		"member": map[string]any{
+			"user":        map[string]any{"id": adminUserID.String(), "username": "manager"},
+			"permissions": strconv.FormatInt(int64(discord.PermissionManageGuild), 10),
+		},
+		"data": map[string]any{
+			"id":   "111",
+			"name": "settings",
+			"type": discord.ApplicationCommandTypeSlash,
+		},
+	}
+	rawAdmin, err := json.Marshal(adminPayload)
+	if err != nil {
+		t.Fatalf("marshal admin command interaction: %v", err)
+	}
+	var adminACI discord.ApplicationCommandInteraction
+	if err := json.Unmarshal(rawAdmin, &adminACI); err != nil {
+		t.Fatalf("unmarshal admin command interaction: %v", err)
+	}
+	var adminRT discord.InteractionResponseType
+	var adminRD discord.InteractionResponseData
+	adminEv := &events.ApplicationCommandInteractionCreate{
+		GenericEvent:                  events.NewGenericEvent(client, 0, 0),
+		ApplicationCommandInteraction: adminACI,
+		Respond: func(respType discord.InteractionResponseType, data discord.InteractionResponseData, _ ...rest.RequestOpt) error {
+			adminRT = respType
+			adminRD = data
+			return nil
+		},
+	}
+	if err := handleSettingsCommand(c, adminEv); err != nil {
+		t.Fatalf("handleSettingsCommand for partially denied manager failed: %v", err)
+	}
+	if adminRT != discord.InteractionResponseTypeCreateMessage {
+		t.Fatalf("expected CreateMessage for partially denied manager, got %v", adminRT)
+	}
+	rawAdminResp, err := json.Marshal(adminRD)
+	if err != nil {
+		t.Fatalf("marshal admin response: %v", err)
+	}
+	if !strings.Contains(string(rawAdminResp), customIDLocaleSelect) {
+		t.Fatalf("expected general tab for partially denied manager (containing %q), got %s", customIDLocaleSelect, string(rawAdminResp))
+	}
+	if total.Load() > 2 || guilds.Load() > 1 || members.Load() > 1 {
+		t.Fatalf("expected manager /settings to execute at most 2 SQL queries (1 guilds, 1 members), got total=%d guilds=%d members=%d",
+			total.Load(), guilds.Load(), members.Load())
+	}
+}
+
+func BenchmarkSettingsPermission(b *testing.B) {
+	c, gdb, client, guildID, userID, memberRoleIDs := setupDelegatedSettingsFixture(b, 100, 5)
+	queryCount := registerQueryCounter(b, gdb)
+
+	b.Run("OpenSettings", func(b *testing.B) {
+		ev, _, _ := newDelegatedSettingsCommandEvent(b, client, guildID, userID, memberRoleIDs)
+		queryCount.Store(0)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if err := handleSettingsCommand(c, ev); err != nil {
+				b.Fatalf("handleSettingsCommand failed: %v", err)
+			}
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(queryCount.Load())/float64(b.N), "queries/op")
+	})
+
+	b.Run("TabSwitch", func(b *testing.B) {
+		ev, _, _ := newDelegatedTabSwitchEvent(b, client, guildID, userID, memberRoleIDs, customIDTabUp)
+		tabHandler := handleTabSwitch(settingTabUp)
+		queryCount.Store(0)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if err := tabHandler(c, ev); err != nil {
+				b.Fatalf("handleTabSwitch failed: %v", err)
+			}
+		}
+		b.StopTimer()
+		b.ReportMetric(float64(queryCount.Load())/float64(b.N), "queries/op")
+	})
 }
