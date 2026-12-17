@@ -1224,19 +1224,55 @@ func advanceToNextRoundOrFinishTx(c *components.Components, tx *gorm.DB, session
 			continue
 		}
 
-		// Deduct/lock max liability from the new Host
-		if err := currency.DeductPointTx(tx, nextHost.UserID, session.GuildID, maxLiability); err != nil {
-			return nil, false, err
-		}
-
-		// Escrow session.Bet from each kid player based on the new host's UserID
+		// Check if all non-host players can afford the next round's bet
 		for i := range session.Players {
 			p := &session.Players[i]
-			if p.UserID != nextHost.UserID {
-				if err := currency.DeductPointTx(tx, p.UserID, session.GuildID, session.Bet); err != nil {
-					return nil, false, err
+			if p.UserID == nextHost.UserID {
+				continue
+			}
+			kidPoints, err := getPointTx(tx, p.UserID, session.GuildID)
+			if err != nil {
+				return nil, false, err
+			}
+			if kidPoints < session.Bet {
+				if collectMessages {
+					finishMsg := fmt.Sprintf("⚠️ <@%s> は%s不足のため、ゲームを終了します。（必要: %d %s, 現在: %d %s）", p.UserID.String(), cName, session.Bet, cName, kidPoints, cName)
+					messages = append(messages, finishMsg)
+				}
+				session.State = models.ChinchiroStateFinished
+				return messages, true, nil
+			}
+		}
+
+		// Isolate next-round escrow deductions in a savepoint so concurrent balance changes
+		// roll back only the next-round deductions without reverting the settled round.
+		escrowErr := tx.Transaction(func(spTx *gorm.DB) error {
+			// Deduct/lock max liability from the new Host
+			if err := currency.DeductPointTx(spTx, nextHost.UserID, session.GuildID, maxLiability); err != nil {
+				return err
+			}
+
+			// Escrow session.Bet from each kid player based on the new host's UserID
+			for i := range session.Players {
+				p := &session.Players[i]
+				if p.UserID != nextHost.UserID {
+					if err := currency.DeductPointTx(spTx, p.UserID, session.GuildID, session.Bet); err != nil {
+						return err
+					}
 				}
 			}
+			return nil
+		})
+		if escrowErr != nil {
+			if errors.Is(escrowErr, currency.ErrInsufficientPoints) {
+				if collectMessages {
+					finishMsg := fmt.Sprintf("⚠️ %s不足のプレイヤーがいるため、ゲームを終了します。", cName)
+					messages = append(messages, finishMsg)
+				}
+				session.State = models.ChinchiroStateFinished
+				return messages, true, nil
+			}
+			return nil, false, escrowErr
 		}
 
 		// Found a valid Host! Start the new round
