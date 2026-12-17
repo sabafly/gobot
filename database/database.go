@@ -9,6 +9,7 @@ import (
 	"github.com/disgoorg/snowflake/v2"
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/sabafly/gobot/database/models"
 	"github.com/sabafly/gobot/internal/bbs/gormstore"
@@ -80,6 +81,15 @@ func NewDB(dsn string) (*DB, error) {
 
 type DB struct {
 	DB *gorm.DB
+}
+
+// LockForUpdate applies a SELECT ... FOR UPDATE row lock clause on dialects
+// that support it (e.g., MySQL/MariaDB), while remaining a no-op on SQLite.
+func LockForUpdate(tx *gorm.DB) *gorm.DB {
+	if tx.Name() != "sqlite" {
+		return tx.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	return tx
 }
 
 // GetOrCreateUser retrieves an existing user from the database or creates a new one if it doesn't exist.
