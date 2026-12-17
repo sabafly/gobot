@@ -30,9 +30,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/disgoorg/disgo/bot"
+	"github.com/disgoorg/disgo/cache"
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/disgo/rest"
@@ -44,7 +47,59 @@ import (
 	"github.com/sabafly/gobot/internal/i18n"
 )
 
-func loadTestLocales(t *testing.T) {
+type interactionResponseCapture struct {
+	mu        sync.Mutex
+	calls     int
+	respType  discord.InteractionResponseType
+	respData  discord.InteractionResponseData
+	calledAt  time.Time
+	onRespond func(discord.InteractionResponseType, discord.InteractionResponseData)
+}
+
+func (c *interactionResponseCapture) respond(t discord.InteractionResponseType, data discord.InteractionResponseData, _ ...rest.RequestOpt) error {
+	c.mu.Lock()
+	c.calls++
+	c.respType = t
+	c.respData = data
+	c.calledAt = time.Now()
+	cb := c.onRespond
+	c.mu.Unlock()
+	if cb != nil {
+		cb(t, data)
+	}
+	return nil
+}
+
+func (c *interactionResponseCapture) snapshot() (int, discord.InteractionResponseType, discord.InteractionResponseData, time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.calls, c.respType, c.respData, c.calledAt
+}
+
+func newParallelRoleTestClient(botID snowflake.ID, rt http.RoundTripper) *bot.Client {
+	if rt == nil {
+		rt = roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return jsonResponse(http.StatusOK, `{}`), nil
+		})
+	}
+	client := &bot.Client{
+		ApplicationID: botID,
+		Caches:        cache.New(cache.WithCaches(cache.FlagsAll)),
+		Rest: rest.New(rest.NewClient(
+			"Bot test-token",
+			rest.WithHTTPClient(&http.Client{Transport: rt}),
+			rest.WithRateLimiter(rest.NewNoopRateLimiter()),
+		)),
+	}
+	client.Caches.SetSelfUser(discord.OAuth2User{ID: botID})
+	return client
+}
+
+type webhookUpdatePayload struct {
+	Embeds []discord.Embed `json:"embeds"`
+}
+
+func loadTestLocales(t testing.TB) {
 	t.Helper()
 	if err := i18n.LoadLocales(filepath.Join("..", "..", "..", "locales")); err != nil {
 		t.Fatalf("LoadLocales failed: %v", err)
@@ -52,14 +107,14 @@ func loadTestLocales(t *testing.T) {
 }
 
 func makeSelectMenuUseEvent(
-	t *testing.T,
+	t testing.TB,
 	client *bot.Client,
 	guildID snowflake.ID,
 	placeID uuid.UUID,
 	userID snowflake.ID,
 	memberRoleIDs []snowflake.ID,
 	selectedRoleIDs []snowflake.ID,
-) (*events.ComponentInteractionCreate, *discord.InteractionResponseData) {
+) (*events.ComponentInteractionCreate, *interactionResponseCapture) {
 	t.Helper()
 
 	roleStrings := make([]string, len(memberRoleIDs))
@@ -109,25 +164,22 @@ func makeSelectMenuUseEvent(
 		t.Fatalf("unmarshal component interaction: %v", err)
 	}
 
-	var respData discord.InteractionResponseData
+	capture := &interactionResponseCapture{}
 	ev := &events.ComponentInteractionCreate{
 		GenericEvent:         events.NewGenericEvent(client, 0, 0),
 		ComponentInteraction: ci,
-		Respond: func(_ discord.InteractionResponseType, data discord.InteractionResponseData, _ ...rest.RequestOpt) error {
-			respData = data
-			return nil
-		},
+		Respond:              capture.respond,
 	}
-	return ev, &respData
+	return ev, capture
 }
 
 func makeDeletePanelCommandEvent(
-	t *testing.T,
+	t testing.TB,
 	client *bot.Client,
 	guildID snowflake.ID,
 	callerID snowflake.ID,
 	panelID uuid.UUID,
-) (*events.ApplicationCommandInteractionCreate, *discord.InteractionResponseData) {
+) (*events.ApplicationCommandInteractionCreate, *interactionResponseCapture) {
 	t.Helper()
 
 	payload, err := json.Marshal(map[string]any{
@@ -184,16 +236,70 @@ func makeDeletePanelCommandEvent(
 		t.Fatalf("unmarshal command interaction: %v", err)
 	}
 
-	var respData discord.InteractionResponseData
+	capture := &interactionResponseCapture{}
 	ev := &events.ApplicationCommandInteractionCreate{
 		GenericEvent:                  events.NewGenericEvent(client, 0, 0),
 		ApplicationCommandInteraction: aci,
-		Respond: func(_ discord.InteractionResponseType, data discord.InteractionResponseData, _ ...rest.RequestOpt) error {
-			respData = data
-			return nil
-		},
+		Respond:                       capture.respond,
 	}
-	return ev, &respData
+	return ev, capture
+}
+
+func makePlaceCreateComponentEvent(
+	t testing.TB,
+	client *bot.Client,
+	guildID snowflake.ID,
+	channelID snowflake.ID,
+	callerID snowflake.ID,
+	placeID uuid.UUID,
+) (*events.ComponentInteractionCreate, *interactionResponseCapture) {
+	t.Helper()
+
+	payload, err := json.Marshal(map[string]any{
+		"id":             "7200001",
+		"application_id": client.ApplicationID.String(),
+		"type":           int(discord.InteractionTypeComponent),
+		"token":          "place-create-token",
+		"version":        1,
+		"locale":         "en-US",
+		"guild_id":       guildID.String(),
+		"channel": map[string]any{
+			"id":   channelID.String(),
+			"type": 0,
+		},
+		"message": map[string]any{
+			"id":         "7200003",
+			"channel_id": channelID.String(),
+		},
+		"member": map[string]any{
+			"user": map[string]any{
+				"id":       callerID.String(),
+				"username": "mod",
+			},
+			"roles":       []string{},
+			"permissions": strconv.FormatInt(int64(discord.PermissionManageRoles), 10),
+		},
+		"data": map[string]any{
+			"custom_id":      fmt.Sprintf("role:panel_place_component:create:%s", placeID.String()),
+			"component_type": int(discord.ComponentTypeButton),
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+
+	var ci discord.ComponentInteraction
+	if err := json.Unmarshal(payload, &ci); err != nil {
+		t.Fatalf("unmarshal component interaction: %v", err)
+	}
+
+	capture := &interactionResponseCapture{}
+	ev := &events.ComponentInteractionCreate{
+		GenericEvent:         events.NewGenericEvent(client, 0, 0),
+		ComponentInteraction: ci,
+		Respond:              capture.respond,
+	}
+	return ev, capture
 }
 
 func TestRolePanelSelectMenu_AddsAndRemovesOwnedRolesOnly(t *testing.T) {
@@ -240,10 +346,23 @@ func TestRolePanelSelectMenu_AddsAndRemovesOwnedRolesOnly(t *testing.T) {
 	}
 	var mu sync.Mutex
 	var calls []roleAPICall
+	var updateBody []byte
+	var restCalledBeforeDefer bool
+	var deferSeen atomic.Bool
 
-	client := newRoleTestClient(botID, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+	client := newParallelRoleTestClient(botID, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPatch && strings.Contains(req.URL.Path, "/webhooks/") {
+			body, _ := io.ReadAll(req.Body)
+			mu.Lock()
+			updateBody = body
+			mu.Unlock()
+			return jsonResponse(http.StatusOK, `{"id":"7000099"}`), nil
+		}
 		reason, _ := url.QueryUnescape(req.Header.Get("X-Audit-Log-Reason"))
 		mu.Lock()
+		if !deferSeen.Load() {
+			restCalledBeforeDefer = true
+		}
 		calls = append(calls, roleAPICall{
 			method: req.Method,
 			path:   req.URL.Path,
@@ -256,7 +375,7 @@ func TestRolePanelSelectMenu_AddsAndRemovesOwnedRolesOnly(t *testing.T) {
 		client.Caches.AddRole(discord.Role{ID: rID, GuildID: guildID, Name: rID.String()})
 	}
 
-	ev, respData := makeSelectMenuUseEvent(
+	ev, capture := makeSelectMenuUseEvent(
 		t,
 		client,
 		guildID,
@@ -265,10 +384,25 @@ func TestRolePanelSelectMenu_AddsAndRemovesOwnedRolesOnly(t *testing.T) {
 		[]snowflake.ID{roleUnchanged, roleRemove},
 		[]snowflake.ID{roleUnchanged, roleAdd},
 	)
+	capture.onRespond = func(_ discord.InteractionResponseType, _ discord.InteractionResponseData) {
+		deferSeen.Store(true)
+	}
 
 	roleCmd := Command(c)
 	if err := roleCmd.ComponentHandler()(ev); err != nil {
 		t.Fatalf("select_menu handler returned error: %v", err)
+	}
+
+	respCalls, respType, respData, _ := capture.snapshot()
+	if respCalls != 1 || respType != discord.InteractionResponseTypeDeferredCreateMessage {
+		t.Fatalf("expected 1 DeferredCreateMessage response, got calls=%d type=%v", respCalls, respType)
+	}
+	deferData, ok := respData.(discord.MessageCreate)
+	if !ok || !deferData.Flags.Has(discord.MessageFlagEphemeral) {
+		t.Fatalf("expected ephemeral deferred response, got %#v", respData)
+	}
+	if restCalledBeforeDefer {
+		t.Fatal("expected DeferCreateMessage to run before role REST calls")
 	}
 
 	expectedReason := fmt.Sprintf("Role Panel \"%s\" (%s)", place.Name, place.ID)
@@ -278,28 +412,37 @@ func TestRolePanelSelectMenu_AddsAndRemovesOwnedRolesOnly(t *testing.T) {
 	if len(calls) != 2 {
 		t.Fatalf("expected exactly 2 role API calls (1 add, 1 remove), got %d: %+v", len(calls), calls)
 	}
-	if calls[0].method != http.MethodPut || calls[0].path != expectedAddPath {
-		t.Fatalf("expected PUT %s, got %s %s", expectedAddPath, calls[0].method, calls[0].path)
+	callsByPath := make(map[string]roleAPICall, len(calls))
+	for _, call := range calls {
+		callsByPath[call.path] = call
 	}
-	if calls[0].reason != expectedReason {
-		t.Fatalf("expected audit log reason %q on add, got %q", expectedReason, calls[0].reason)
+	addCall, ok := callsByPath[expectedAddPath]
+	if !ok || addCall.method != http.MethodPut {
+		t.Fatalf("expected PUT %s, got %+v", expectedAddPath, calls)
 	}
-	if calls[1].method != http.MethodDelete || calls[1].path != expectedRemovePath {
-		t.Fatalf("expected DELETE %s, got %s %s", expectedRemovePath, calls[1].method, calls[1].path)
+	if addCall.reason != expectedReason {
+		t.Fatalf("expected audit log reason %q on add, got %q", expectedReason, addCall.reason)
 	}
-	if calls[1].reason != expectedReason {
-		t.Fatalf("expected audit log reason %q on remove, got %q", expectedReason, calls[1].reason)
+	removeCall, ok := callsByPath[expectedRemovePath]
+	if !ok || removeCall.method != http.MethodDelete {
+		t.Fatalf("expected DELETE %s, got %+v", expectedRemovePath, calls)
+	}
+	if removeCall.reason != expectedReason {
+		t.Fatalf("expected audit log reason %q on remove, got %q", expectedReason, removeCall.reason)
 	}
 
-	msgCreate, ok := (*respData).(discord.MessageCreate)
-	if !ok {
-		t.Fatalf("expected MessageCreate response, got %T", *respData)
+	if len(updateBody) == 0 {
+		t.Fatal("expected UpdateInteractionResponse request")
 	}
-	if len(msgCreate.Embeds) != 1 {
-		t.Fatalf("expected 1 embed, got %d", len(msgCreate.Embeds))
+	var updatePayload webhookUpdatePayload
+	if err := json.Unmarshal(updateBody, &updatePayload); err != nil {
+		t.Fatalf("unmarshal update payload: %v", err)
 	}
-	fields := make(map[string]string, len(msgCreate.Embeds[0].Fields))
-	for _, f := range msgCreate.Embeds[0].Fields {
+	if len(updatePayload.Embeds) != 1 {
+		t.Fatalf("expected 1 embed, got %d", len(updatePayload.Embeds))
+	}
+	fields := make(map[string]string, len(updatePayload.Embeds[0].Fields))
+	for _, f := range updatePayload.Embeds[0].Fields {
 		fields[f.Name] = f.Value
 	}
 	if !strings.Contains(fields["Added"], discord.RoleMention(roleAdd)) {
@@ -353,7 +496,24 @@ func TestRolePanelSelectMenu_ReportsFailedRoleUpdates(t *testing.T) {
 		t.Fatalf("create place: %v", err)
 	}
 
-	client := newRoleTestClient(botID, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+	var mu sync.Mutex
+	var updateBody []byte
+	var restCalledBeforeDefer bool
+	var deferSeen atomic.Bool
+
+	client := newParallelRoleTestClient(botID, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPatch && strings.Contains(req.URL.Path, "/webhooks/") {
+			body, _ := io.ReadAll(req.Body)
+			mu.Lock()
+			updateBody = body
+			mu.Unlock()
+			return jsonResponse(http.StatusOK, `{"id":"70309"}`), nil
+		}
+		if !deferSeen.Load() {
+			mu.Lock()
+			restCalledBeforeDefer = true
+			mu.Unlock()
+		}
 		if strings.HasSuffix(req.URL.Path, "/"+roleAddFail.String()) || strings.HasSuffix(req.URL.Path, "/"+roleRemoveFail.String()) {
 			return jsonResponse(http.StatusForbidden, `{"message":"Missing Permissions","code":50013}`), nil
 		}
@@ -363,7 +523,7 @@ func TestRolePanelSelectMenu_ReportsFailedRoleUpdates(t *testing.T) {
 		client.Caches.AddRole(discord.Role{ID: rID, GuildID: guildID, Name: rID.String()})
 	}
 
-	ev, respData := makeSelectMenuUseEvent(
+	ev, capture := makeSelectMenuUseEvent(
 		t,
 		client,
 		guildID,
@@ -372,18 +532,35 @@ func TestRolePanelSelectMenu_ReportsFailedRoleUpdates(t *testing.T) {
 		[]snowflake.ID{roleRemoveOK, roleRemoveFail},
 		[]snowflake.ID{roleAddOK, roleAddFail},
 	)
+	capture.onRespond = func(_ discord.InteractionResponseType, _ discord.InteractionResponseData) {
+		deferSeen.Store(true)
+	}
 
 	roleCmd := Command(c)
 	if err := roleCmd.ComponentHandler()(ev); err != nil {
 		t.Fatalf("select_menu handler returned error: %v", err)
 	}
 
-	msgCreate, ok := (*respData).(discord.MessageCreate)
-	if !ok {
-		t.Fatalf("expected MessageCreate response, got %T", *respData)
+	respCalls, respType, _, _ := capture.snapshot()
+	if respCalls != 1 || respType != discord.InteractionResponseTypeDeferredCreateMessage {
+		t.Fatalf("expected 1 DeferredCreateMessage response, got calls=%d type=%v", respCalls, respType)
 	}
-	fields := make(map[string]string, len(msgCreate.Embeds[0].Fields))
-	for _, f := range msgCreate.Embeds[0].Fields {
+	if restCalledBeforeDefer {
+		t.Fatal("expected DeferCreateMessage to run before role REST calls")
+	}
+
+	if len(updateBody) == 0 {
+		t.Fatal("expected UpdateInteractionResponse request")
+	}
+	var updatePayload webhookUpdatePayload
+	if err := json.Unmarshal(updateBody, &updatePayload); err != nil {
+		t.Fatalf("unmarshal update payload: %v", err)
+	}
+	if len(updatePayload.Embeds) != 1 {
+		t.Fatalf("expected 1 embed, got %d", len(updatePayload.Embeds))
+	}
+	fields := make(map[string]string, len(updatePayload.Embeds[0].Fields))
+	for _, f := range updatePayload.Embeds[0].Fields {
 		fields[f.Name] = f.Value
 	}
 	if !strings.Contains(fields["Added"], discord.RoleMention(roleAddOK)) || strings.Contains(fields["Added"], discord.RoleMention(roleAddFail)) {
@@ -392,8 +569,9 @@ func TestRolePanelSelectMenu_ReportsFailedRoleUpdates(t *testing.T) {
 	if !strings.Contains(fields["Removed"], discord.RoleMention(roleRemoveOK)) || strings.Contains(fields["Removed"], discord.RoleMention(roleRemoveFail)) {
 		t.Fatalf("unexpected Removed field: %q", fields["Removed"])
 	}
-	if !strings.Contains(fields["Failed"], discord.RoleMention(roleAddFail)) || !strings.Contains(fields["Failed"], discord.RoleMention(roleRemoveFail)) {
-		t.Fatalf("expected Failed field to contain both failed roles, got %q", fields["Failed"])
+	expectedFailed := fmt.Sprintf("%s\n%s\n", discord.RoleMention(roleAddFail), discord.RoleMention(roleRemoveFail))
+	if fields["Failed"] != expectedFailed {
+		t.Fatalf("expected Failed field %q preserving panel order, got %q", expectedFailed, fields["Failed"])
 	}
 }
 
@@ -656,14 +834,31 @@ func TestRolePanelDelete_DecouplesDiscordCleanupFromTransaction(t *testing.T) {
 				}
 			}
 
+			var mu sync.Mutex
 			var deletedPaths []string
 			var dbRowsRemainingOnFirstDelete int64 = -1
-			client := newRoleTestClient(botID, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			var updateBody []byte
+			var restCalledBeforeDefer bool
+			var deferSeen atomic.Bool
+
+			client := newParallelRoleTestClient(botID, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.Method == http.MethodPatch && strings.Contains(req.URL.Path, "/webhooks/") {
+					body, _ := io.ReadAll(req.Body)
+					mu.Lock()
+					updateBody = body
+					mu.Unlock()
+					return jsonResponse(http.StatusOK, `{"id":"70999"}`), nil
+				}
 				if req.Method == http.MethodDelete && strings.Contains(req.URL.Path, "/messages/") {
+					mu.Lock()
+					if !deferSeen.Load() {
+						restCalledBeforeDefer = true
+					}
 					if dbRowsRemainingOnFirstDelete == -1 {
 						gdb.Model(&models.RolePanel{}).Where("id = ?", panel.ID).Count(&dbRowsRemainingOnFirstDelete)
 					}
 					deletedPaths = append(deletedPaths, req.URL.Path)
+					mu.Unlock()
 					switch {
 					case strings.HasSuffix(req.URL.Path, "/"+msg1.String()):
 						return jsonResponse(tc.firstStatus, tc.firstBody), nil
@@ -676,10 +871,24 @@ func TestRolePanelDelete_DecouplesDiscordCleanupFromTransaction(t *testing.T) {
 				return jsonResponse(http.StatusOK, `{}`), nil
 			}))
 
-			ev, respData := makeDeletePanelCommandEvent(t, client, guildID, modID, panel.ID)
+			ev, capture := makeDeletePanelCommandEvent(t, client, guildID, modID, panel.ID)
+			capture.onRespond = func(_ discord.InteractionResponseType, _ discord.InteractionResponseData) {
+				deferSeen.Store(true)
+			}
 			roleCmd := Command(c)
 			if err := roleCmd.CommandHandler()(ev); err != nil {
 				t.Fatalf("delete command handler returned error: %v", err)
+			}
+
+			respCalls, respType, respData, _ := capture.snapshot()
+			if respCalls != 1 || respType != discord.InteractionResponseTypeDeferredCreateMessage {
+				t.Fatalf("expected 1 DeferredCreateMessage response, got calls=%d type=%v", respCalls, respType)
+			}
+			if deferData, ok := respData.(discord.MessageCreate); ok && deferData.Flags.Has(discord.MessageFlagEphemeral) {
+				t.Fatalf("expected non-ephemeral deferred response for /role/panel/delete, got flags=%v", deferData.Flags)
+			}
+			if restCalledBeforeDefer {
+				t.Fatal("expected DeferCreateMessage to run before DeleteMessage REST calls")
 			}
 
 			if dbRowsRemainingOnFirstDelete != 0 {
@@ -698,13 +907,514 @@ func TestRolePanelDelete_DecouplesDiscordCleanupFromTransaction(t *testing.T) {
 				t.Fatalf("expected best-effort deletion of all 3 placed messages, got %d: %v", len(deletedPaths), deletedPaths)
 			}
 
-			msgCreate, ok := (*respData).(discord.MessageCreate)
-			if !ok {
-				t.Fatalf("expected MessageCreate confirmation response, got %T", *respData)
+			if len(updateBody) == 0 {
+				t.Fatal("expected UpdateInteractionResponse confirmation request")
 			}
-			if len(msgCreate.Embeds) != 1 || !strings.Contains(msgCreate.Embeds[0].Description, panel.Name) {
-				t.Fatalf("expected deletion confirmation embed for %q, got %+v", panel.Name, msgCreate.Embeds)
+			var updatePayload webhookUpdatePayload
+			if err := json.Unmarshal(updateBody, &updatePayload); err != nil {
+				t.Fatalf("unmarshal update payload: %v", err)
+			}
+			if len(updatePayload.Embeds) != 1 || !strings.Contains(updatePayload.Embeds[0].Description, panel.Name) {
+				t.Fatalf("expected deletion confirmation embed for %q, got %+v", panel.Name, updatePayload.Embeds)
 			}
 		})
+	}
+}
+
+func TestRolePanelPlaceCreate_DefersBeforeCreateAndOrderedReactions(t *testing.T) {
+	loadTestLocales(t)
+
+	t.Run("defers update then creates message adds reactions in order and updates interaction response", func(t *testing.T) {
+		c, gdb := setupRoleTestDB(t)
+
+		guildID := snowflake.ID(71100)
+		botID := snowflake.ID(71101)
+		modID := snowflake.ID(71102)
+		channelID := snowflake.ID(71103)
+		createdMessageID := snowflake.ID(71104)
+
+		roles := []models.Role{
+			{ID: snowflake.ID(71201), Name: "Alpha", Emoji: &discord.ComponentEmoji{Name: "🔥"}},
+			{ID: snowflake.ID(71202), Name: "Beta"},
+			{ID: snowflake.ID(71203), Name: "Gamma", Emoji: &discord.ComponentEmoji{Name: "⭐"}},
+			{ID: snowflake.ID(71204), Name: "Delta"},
+		}
+		if err := gdb.Create(&models.Guild{ID: guildID, Name: "PlaceGuild"}).Error; err != nil {
+			t.Fatalf("create guild: %v", err)
+		}
+		panel := models.RolePanel{
+			ID:      uuid.New(),
+			Name:    "Reaction Panel",
+			GuildID: guildID,
+			Roles:   roles,
+		}
+		if err := gdb.Create(&panel).Error; err != nil {
+			t.Fatalf("create panel: %v", err)
+		}
+		place := models.RolePanelPlaced{
+			ID:          uuid.New(),
+			GuildID:     guildID,
+			ChannelID:   channelID,
+			RolePanelID: panel.ID,
+			Name:        panel.Name,
+			Type:        RolePanelPlacedTypeReaction,
+			Roles:       roles,
+		}
+		if err := gdb.Create(&place).Error; err != nil {
+			t.Fatalf("create place: %v", err)
+		}
+
+		var mu sync.Mutex
+		var timeline []string
+		var updateBody []byte
+
+		client := newParallelRoleTestClient(botID, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch {
+			case req.Method == http.MethodPost && req.URL.Path == fmt.Sprintf("/api/v10/channels/%s/messages", channelID):
+				mu.Lock()
+				timeline = append(timeline, "create_message")
+				mu.Unlock()
+				return jsonResponse(http.StatusOK, fmt.Sprintf(`{"id":"%s","channel_id":"%s"}`, createdMessageID, channelID)), nil
+			case req.Method == http.MethodPut && strings.Contains(req.URL.Path, "/reactions/"):
+				parts := strings.Split(req.URL.Path, "/reactions/")
+				emojiPart := strings.TrimSuffix(parts[1], "/@me")
+				decoded, _ := url.PathUnescape(emojiPart)
+				mu.Lock()
+				timeline = append(timeline, "add_reaction:"+decoded)
+				mu.Unlock()
+				return jsonResponse(http.StatusNoContent, ``), nil
+			case req.Method == http.MethodPatch && strings.Contains(req.URL.Path, "/webhooks/"):
+				body, _ := io.ReadAll(req.Body)
+				mu.Lock()
+				updateBody = body
+				timeline = append(timeline, "update_interaction_response")
+				mu.Unlock()
+				return jsonResponse(http.StatusOK, `{"id":"7200003"}`), nil
+			default:
+				return jsonResponse(http.StatusOK, `{}`), nil
+			}
+		}))
+
+		ev, capture := makePlaceCreateComponentEvent(t, client, guildID, channelID, modID, place.ID)
+		capture.onRespond = func(respType discord.InteractionResponseType, _ discord.InteractionResponseData) {
+			mu.Lock()
+			timeline = append(timeline, fmt.Sprintf("respond:%d", respType))
+			mu.Unlock()
+		}
+
+		roleCmd := Command(c)
+		if err := roleCmd.ComponentHandler()(ev); err != nil {
+			t.Fatalf("place create handler returned error: %v", err)
+		}
+
+		respCalls, respType, _, _ := capture.snapshot()
+		if respCalls != 1 || respType != discord.InteractionResponseTypeDeferredUpdateMessage {
+			t.Fatalf("expected 1 DeferredUpdateMessage response, got calls=%d type=%v", respCalls, respType)
+		}
+
+		expectedTimeline := []string{
+			fmt.Sprintf("respond:%d", discord.InteractionResponseTypeDeferredUpdateMessage),
+			"create_message",
+			"add_reaction:🔥",
+			"add_reaction:" + discordutil.Index2Emoji(1),
+			"add_reaction:⭐",
+			"add_reaction:" + discordutil.Index2Emoji(3),
+			"update_interaction_response",
+		}
+		if len(timeline) != len(expectedTimeline) {
+			t.Fatalf("unexpected timeline length %d: got %v, want %v", len(timeline), timeline, expectedTimeline)
+		}
+		for i := range expectedTimeline {
+			if timeline[i] != expectedTimeline[i] {
+				t.Fatalf("timeline[%d] = %q, want %q (full=%v)", i, timeline[i], expectedTimeline[i], timeline)
+			}
+		}
+
+		if len(updateBody) == 0 {
+			t.Fatal("expected UpdateInteractionResponse payload")
+		}
+		var updatePayload webhookUpdatePayload
+		if err := json.Unmarshal(updateBody, &updatePayload); err != nil {
+			t.Fatalf("unmarshal update payload: %v", err)
+		}
+		if len(updatePayload.Embeds) != 1 || updatePayload.Embeds[0].Title == "" {
+			t.Fatalf("expected panel created embed, got %+v", updatePayload.Embeds)
+		}
+	})
+
+	t.Run("empty panel roles returns error without deferring", func(t *testing.T) {
+		c, gdb := setupRoleTestDB(t)
+
+		guildID := snowflake.ID(71150)
+		botID := snowflake.ID(71151)
+		modID := snowflake.ID(71152)
+		channelID := snowflake.ID(71153)
+
+		if err := gdb.Create(&models.Guild{ID: guildID, Name: "EmptyPlaceGuild"}).Error; err != nil {
+			t.Fatalf("create guild: %v", err)
+		}
+		panel := models.RolePanel{
+			ID:      uuid.New(),
+			Name:    "Empty Panel",
+			GuildID: guildID,
+		}
+		if err := gdb.Create(&panel).Error; err != nil {
+			t.Fatalf("create panel: %v", err)
+		}
+		place := models.RolePanelPlaced{
+			ID:          uuid.New(),
+			GuildID:     guildID,
+			ChannelID:   channelID,
+			RolePanelID: panel.ID,
+			Name:        panel.Name,
+			Type:        RolePanelPlacedTypeReaction,
+		}
+		if err := gdb.Create(&place).Error; err != nil {
+			t.Fatalf("create place: %v", err)
+		}
+
+		var restCalls atomic.Int32
+		client := newParallelRoleTestClient(botID, roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			restCalls.Add(1)
+			return jsonResponse(http.StatusOK, `{}`), nil
+		}))
+
+		ev, capture := makePlaceCreateComponentEvent(t, client, guildID, channelID, modID, place.ID)
+		roleCmd := Command(c)
+		if err := roleCmd.ComponentHandler()(ev); err != nil {
+			t.Fatalf("expected generic error wrapper to return nil, got %v", err)
+		}
+
+		respCalls, respType, _, _ := capture.snapshot()
+		if respCalls != 1 || respType != discord.InteractionResponseTypeCreateMessage {
+			t.Fatalf("expected immediate error CreateMessage without deferring, got calls=%d type=%v", respCalls, respType)
+		}
+		if restCalls.Load() != 0 {
+			t.Fatalf("expected 0 REST calls for empty panel, got %d", restCalls.Load())
+		}
+	})
+}
+
+func TestRolePanelSelectMenu_DefersFastAndParallelizesBounded(t *testing.T) {
+	loadTestLocales(t)
+	c, gdb := setupRoleTestDB(t)
+
+	guildID := snowflake.ID(72100)
+	botID := snowflake.ID(72101)
+	userID := snowflake.ID(72102)
+	const roleCount = 10
+	const restLatency = 40 * time.Millisecond
+
+	if err := gdb.Create(&models.Guild{ID: guildID, Name: "PerfSelectGuild"}).Error; err != nil {
+		t.Fatalf("create guild: %v", err)
+	}
+	panel := models.RolePanel{ID: uuid.New(), Name: "Perf Panel", GuildID: guildID}
+	if err := gdb.Create(&panel).Error; err != nil {
+		t.Fatalf("create panel: %v", err)
+	}
+
+	roles := make([]models.Role, roleCount)
+	var memberRoles, selectedRoles []snowflake.ID
+	var expectedAddOrder, expectedRemoveOrder []snowflake.ID
+	for i := range roleCount {
+		rID := snowflake.ID(72200 + i)
+		roles[i] = models.Role{ID: rID, Name: fmt.Sprintf("Role%d", i)}
+		if i%2 == 0 {
+			selectedRoles = append(selectedRoles, rID)
+			expectedAddOrder = append(expectedAddOrder, rID)
+		} else {
+			memberRoles = append(memberRoles, rID)
+			expectedRemoveOrder = append(expectedRemoveOrder, rID)
+		}
+	}
+	place := models.RolePanelPlaced{
+		ID:          uuid.New(),
+		GuildID:     guildID,
+		ChannelID:   snowflake.ID(7000002),
+		RolePanelID: panel.ID,
+		Name:        panel.Name,
+		Type:        RolePanelPlacedTypeSelectMenu,
+		Roles:       roles,
+	}
+	if err := gdb.Create(&place).Error; err != nil {
+		t.Fatalf("create place: %v", err)
+	}
+
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	var mu sync.Mutex
+	var updateBody []byte
+
+	client := newParallelRoleTestClient(botID, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPatch && strings.Contains(req.URL.Path, "/webhooks/") {
+			body, _ := io.ReadAll(req.Body)
+			mu.Lock()
+			updateBody = body
+			mu.Unlock()
+			return jsonResponse(http.StatusOK, `{"id":"72199"}`), nil
+		}
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		time.Sleep(restLatency)
+		inFlight.Add(-1)
+		return jsonResponse(http.StatusNoContent, ``), nil
+	}))
+	for _, r := range roles {
+		client.Caches.AddRole(discord.Role{ID: r.ID, GuildID: guildID, Name: r.Name})
+	}
+
+	ev, capture := makeSelectMenuUseEvent(t, client, guildID, place.ID, userID, memberRoles, selectedRoles)
+	roleCmd := Command(c)
+
+	start := time.Now()
+	if err := roleCmd.ComponentHandler()(ev); err != nil {
+		t.Fatalf("select_menu handler returned error: %v", err)
+	}
+	totalElapsed := time.Since(start)
+
+	_, respType, _, ackedAt := capture.snapshot()
+	if respType != discord.InteractionResponseTypeDeferredCreateMessage {
+		t.Fatalf("expected DeferredCreateMessage, got %v", respType)
+	}
+	ackElapsed := ackedAt.Sub(start)
+	if ackElapsed >= 100*time.Millisecond {
+		t.Fatalf("expected time-to-ACK < 100ms, got %v", ackElapsed)
+	}
+	if peak := maxInFlight.Load(); peak < 2 || peak > rolePanelRestConcurrency {
+		t.Fatalf("expected bounded concurrency in [2, %d], got peak=%d", rolePanelRestConcurrency, peak)
+	}
+	// Sequential would take >= 10 * 40ms = 400ms; limit-4 parallel takes ~3 batches (~120ms).
+	if totalElapsed >= 300*time.Millisecond {
+		t.Fatalf("expected parallel wall-clock speedup (< 300ms for 10x40ms calls), got %v", totalElapsed)
+	}
+
+	var updatePayload webhookUpdatePayload
+	if err := json.Unmarshal(updateBody, &updatePayload); err != nil {
+		t.Fatalf("unmarshal update payload: %v", err)
+	}
+	fields := make(map[string]string, len(updatePayload.Embeds[0].Fields))
+	for _, f := range updatePayload.Embeds[0].Fields {
+		fields[f.Name] = f.Value
+	}
+	var wantAdd, wantRemove strings.Builder
+	for _, id := range expectedAddOrder {
+		fmt.Fprintf(&wantAdd, "%s\n", discord.RoleMention(id))
+	}
+	for _, id := range expectedRemoveOrder {
+		fmt.Fprintf(&wantRemove, "%s\n", discord.RoleMention(id))
+	}
+	if fields["Added"] != wantAdd.String() {
+		t.Fatalf("Added field order mismatch:\ngot:  %q\nwant: %q", fields["Added"], wantAdd.String())
+	}
+	if fields["Removed"] != wantRemove.String() {
+		t.Fatalf("Removed field order mismatch:\ngot:  %q\nwant: %q", fields["Removed"], wantRemove.String())
+	}
+}
+
+func TestRolePanelDelete_DefersFastAndParallelizesBounded(t *testing.T) {
+	loadTestLocales(t)
+	c, gdb := setupRoleTestDB(t)
+
+	guildID := snowflake.ID(72300)
+	botID := snowflake.ID(72301)
+	modID := snowflake.ID(72302)
+	const panelCount = 8
+	const restLatency = 40 * time.Millisecond
+
+	if err := gdb.Create(&models.Guild{ID: guildID, Name: "PerfDeleteGuild"}).Error; err != nil {
+		t.Fatalf("create guild: %v", err)
+	}
+	panel := models.RolePanel{ID: uuid.New(), Name: "Perf Delete Panel", GuildID: guildID}
+	if err := gdb.Create(&panel).Error; err != nil {
+		t.Fatalf("create panel: %v", err)
+	}
+	for i := range panelCount {
+		msgID := snowflake.ID(72400 + i)
+		p := models.RolePanelPlaced{
+			ID:          uuid.New(),
+			GuildID:     guildID,
+			RolePanelID: panel.ID,
+			ChannelID:   snowflake.ID(72500 + i),
+			MessageID:   &msgID,
+			Name:        panel.Name,
+		}
+		if err := gdb.Create(&p).Error; err != nil {
+			t.Fatalf("create placement: %v", err)
+		}
+	}
+
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	var deletedCount atomic.Int32
+
+	client := newParallelRoleTestClient(botID, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPatch && strings.Contains(req.URL.Path, "/webhooks/") {
+			return jsonResponse(http.StatusOK, `{"id":"72399"}`), nil
+		}
+		if req.Method == http.MethodDelete && strings.Contains(req.URL.Path, "/messages/") {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(restLatency)
+			inFlight.Add(-1)
+			deletedCount.Add(1)
+			return jsonResponse(http.StatusNoContent, ``), nil
+		}
+		return jsonResponse(http.StatusOK, `{}`), nil
+	}))
+
+	ev, capture := makeDeletePanelCommandEvent(t, client, guildID, modID, panel.ID)
+	roleCmd := Command(c)
+
+	start := time.Now()
+	if err := roleCmd.CommandHandler()(ev); err != nil {
+		t.Fatalf("delete command handler returned error: %v", err)
+	}
+	totalElapsed := time.Since(start)
+
+	_, respType, _, ackedAt := capture.snapshot()
+	if respType != discord.InteractionResponseTypeDeferredCreateMessage {
+		t.Fatalf("expected DeferredCreateMessage, got %v", respType)
+	}
+	ackElapsed := ackedAt.Sub(start)
+	if ackElapsed >= 100*time.Millisecond {
+		t.Fatalf("expected time-to-ACK < 100ms, got %v", ackElapsed)
+	}
+	if deletedCount.Load() != panelCount {
+		t.Fatalf("expected %d deleted messages, got %d", panelCount, deletedCount.Load())
+	}
+	if peak := maxInFlight.Load(); peak < 2 || peak > rolePanelRestConcurrency {
+		t.Fatalf("expected bounded concurrency in [2, %d], got peak=%d", rolePanelRestConcurrency, peak)
+	}
+	// Sequential would take >= 8 * 40ms = 320ms; limit-4 parallel takes ~2 batches (~80ms).
+	if totalElapsed >= 250*time.Millisecond {
+		t.Fatalf("expected parallel wall-clock speedup (< 250ms for 8x40ms calls), got %v", totalElapsed)
+	}
+}
+
+func BenchmarkRolePanelSelectMenu_10Roles(b *testing.B) {
+	loadTestLocales(b)
+	c, gdb := setupRoleTestDB(b)
+
+	guildID := snowflake.ID(73100)
+	botID := snowflake.ID(73101)
+	userID := snowflake.ID(73102)
+	const restLatency = 5 * time.Millisecond
+
+	if err := gdb.Create(&models.Guild{ID: guildID, Name: "BenchSelectGuild"}).Error; err != nil {
+		b.Fatalf("create guild: %v", err)
+	}
+	panel := models.RolePanel{ID: uuid.New(), Name: "Bench Panel", GuildID: guildID}
+	if err := gdb.Create(&panel).Error; err != nil {
+		b.Fatalf("create panel: %v", err)
+	}
+
+	roles := make([]models.Role, 10)
+	var memberRoles, selectedRoles []snowflake.ID
+	for i := range 10 {
+		rID := snowflake.ID(73200 + i)
+		roles[i] = models.Role{ID: rID, Name: fmt.Sprintf("Role%d", i)}
+		if i%2 == 0 {
+			selectedRoles = append(selectedRoles, rID)
+		} else {
+			memberRoles = append(memberRoles, rID)
+		}
+	}
+	place := models.RolePanelPlaced{
+		ID:          uuid.New(),
+		GuildID:     guildID,
+		ChannelID:   snowflake.ID(7000002),
+		RolePanelID: panel.ID,
+		Name:        panel.Name,
+		Type:        RolePanelPlacedTypeSelectMenu,
+		Roles:       roles,
+	}
+	if err := gdb.Create(&place).Error; err != nil {
+		b.Fatalf("create place: %v", err)
+	}
+
+	client := newParallelRoleTestClient(botID, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPatch && strings.Contains(req.URL.Path, "/webhooks/") {
+			return jsonResponse(http.StatusOK, `{"id":"73199"}`), nil
+		}
+		time.Sleep(restLatency)
+		return jsonResponse(http.StatusNoContent, ``), nil
+	}))
+	for _, r := range roles {
+		client.Caches.AddRole(discord.Role{ID: r.ID, GuildID: guildID, Name: r.Name})
+	}
+	roleCmd := Command(c)
+	handler := roleCmd.ComponentHandler()
+
+	b.ResetTimer()
+	for b.Loop() {
+		ev, _ := makeSelectMenuUseEvent(b, client, guildID, place.ID, userID, memberRoles, selectedRoles)
+		if err := handler(ev); err != nil {
+			b.Fatalf("select_menu handler error: %v", err)
+		}
+	}
+}
+
+func BenchmarkRolePanelDelete_8Panels(b *testing.B) {
+	loadTestLocales(b)
+	c, gdb := setupRoleTestDB(b)
+
+	guildID := snowflake.ID(73300)
+	botID := snowflake.ID(73301)
+	modID := snowflake.ID(73302)
+	const restLatency = 5 * time.Millisecond
+
+	if err := gdb.Create(&models.Guild{ID: guildID, Name: "BenchDeleteGuild"}).Error; err != nil {
+		b.Fatalf("create guild: %v", err)
+	}
+
+	client := newParallelRoleTestClient(botID, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPatch && strings.Contains(req.URL.Path, "/webhooks/") {
+			return jsonResponse(http.StatusOK, `{"id":"73399"}`), nil
+		}
+		if req.Method == http.MethodDelete && strings.Contains(req.URL.Path, "/messages/") {
+			time.Sleep(restLatency)
+			return jsonResponse(http.StatusNoContent, ``), nil
+		}
+		return jsonResponse(http.StatusOK, `{}`), nil
+	}))
+	roleCmd := Command(c)
+	handler := roleCmd.CommandHandler()
+
+	b.ResetTimer()
+	for b.Loop() {
+		b.StopTimer()
+		panel := models.RolePanel{ID: uuid.New(), Name: "Bench Delete Panel", GuildID: guildID}
+		if err := gdb.Create(&panel).Error; err != nil {
+			b.Fatalf("create panel: %v", err)
+		}
+		for i := range 8 {
+			msgID := snowflake.ID(73400 + i)
+			p := models.RolePanelPlaced{
+				ID:          uuid.New(),
+				GuildID:     guildID,
+				RolePanelID: panel.ID,
+				ChannelID:   snowflake.ID(73500 + i),
+				MessageID:   &msgID,
+				Name:        panel.Name,
+			}
+			if err := gdb.Create(&p).Error; err != nil {
+				b.Fatalf("create placement: %v", err)
+			}
+		}
+		ev, _ := makeDeletePanelCommandEvent(b, client, guildID, modID, panel.ID)
+		b.StartTimer()
+		if err := handler(ev); err != nil {
+			b.Fatalf("delete command handler error: %v", err)
+		}
 	}
 }

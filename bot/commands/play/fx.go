@@ -2448,16 +2448,24 @@ func FXTPSLModalHandler(c *components.Components, event *events.ModalSubmitInter
 		return errors.NewError(res.Error)
 	}
 	if res.RowsAffected == 0 {
-		builder := discordutil.NewMessageBuilder().
-			SetIsComponentsV2(true).
-			SetComponents(
-				discord.NewContainer(
-					discord.NewTextDisplay(i18n.TranslateText(event.Locale(), "components.play.fx.err_pos_not_found")),
-				).WithAccentColor(0xE74C3C),
-			).
-			AddFlags(discord.MessageFlagEphemeral)
-		_ = discordutil.RespondMessage(event, builder)
-		return nil
+		var count int64
+		if err := c.GormDB().Model(&models.FXPosition{}).
+			Where("id = ? AND user_id = ? AND guild_id = ?", pos.ID, event.User().ID, *event.GuildID()).
+			Count(&count).Error; err != nil {
+			return errors.NewError(err)
+		}
+		if count == 0 {
+			builder := discordutil.NewMessageBuilder().
+				SetIsComponentsV2(true).
+				SetComponents(
+					discord.NewContainer(
+						discord.NewTextDisplay(i18n.TranslateText(event.Locale(), "components.play.fx.err_pos_not_found")),
+					).WithAccentColor(0xE74C3C),
+				).
+				AddFlags(discord.MessageFlagEphemeral)
+			_ = discordutil.RespondMessage(event, builder)
+			return nil
+		}
 	}
 
 	points, _, err := currency.GetPoint(c, event.User().ID, *event.GuildID())

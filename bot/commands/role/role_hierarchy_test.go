@@ -96,7 +96,7 @@ func createSQLiteTable(db *gorm.DB, model any) error {
 	return db.Exec(query).Error
 }
 
-func setupRoleTestDB(t *testing.T) (*components.Components, *gorm.DB) {
+func setupRoleTestDB(t testing.TB) (*components.Components, *gorm.DB) {
 	t.Helper()
 	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	if err != nil {

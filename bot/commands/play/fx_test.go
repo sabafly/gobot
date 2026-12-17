@@ -1395,6 +1395,164 @@ func TestFX_AddMarginDoesNotResurrectLiquidatedPosition(t *testing.T) {
 	}
 }
 
+func TestFX_TPSLModalDoesNotResurrectClosedPosition(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "fx_tpsl_no_resurrect.db")
+	gdb, err := gorm.Open(sqlite.Open(dbPath+"?_journal_mode=WAL&_busy_timeout=5000&_txlock=immediate"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed to open sqlite DB: %v", err)
+	}
+
+	for _, model := range []any{&models.User{}, &models.Guild{}, &models.Currency{}, &models.CurrencyConfig{}, &models.FXPosition{}, &models.FXOrder{}, &models.CurrencySeason{}, &models.CurrencySeasonUser{}} {
+		if err := createSQLiteTable(gdb, model); err != nil {
+			t.Fatalf("failed to create table for %T: %v", model, err)
+		}
+	}
+
+	c := components.New(context.Background(), components.Config{}, &database.DB{DB: gdb})
+
+	userID := snowflake.ID(12345)
+	guildID := snowflake.ID(67890)
+	_ = gdb.Create(&models.User{ID: userID})
+	_ = gdb.Create(&models.Guild{ID: guildID})
+	_ = gdb.Create(&models.Currency{UserID: userID, GuildID: guildID, Points: 0})
+
+	posID := uuid.New()
+	if err := gdb.Create(&models.FXPosition{
+		ID:            posID,
+		UserID:        userID,
+		GuildID:       guildID,
+		Symbol:        "USD_JPY",
+		Direction:     models.FXPositionDirectionBuy,
+		EntryPrice:    150.0,
+		Margin:        1000,
+		InitialMargin: 1000,
+		Leverage:      10,
+	}).Error; err != nil {
+		t.Fatalf("failed to create position: %v", err)
+	}
+
+	if err := gdb.Create(&models.FXOrder{
+		ID:                uuid.New(),
+		UserID:            userID,
+		GuildID:           guildID,
+		Symbol:            "USD_JPY",
+		Direction:         models.FXPositionDirectionBuy,
+		OrderType:         "MARKET_CLOSE",
+		TargetPrice:       150.0,
+		ExpectedPrice:     150.0,
+		SlippageTolerance: 0.01,
+		Margin:            1000,
+		Leverage:          10,
+		PositionID:        &posID,
+	}).Error; err != nil {
+		t.Fatalf("failed to create MARKET_CLOSE order: %v", err)
+	}
+
+	var forexCalls atomic.Int64
+	var closeErr error
+	forexSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if forexCalls.Add(1) == 1 {
+			closeErr = CheckAllPositionsLiquidation(c, nil)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(TickerResponse{
+			Status: 0,
+			Data:   []TickerData{{Symbol: "USD_JPY", Ask: "150.05", Bid: "150.00", Status: "OPEN"}},
+		})
+	}))
+	defer forexSrv.Close()
+
+	cryptoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(TickerResponse{
+			Status: 0,
+			Data:   []TickerData{},
+		})
+	}))
+	defer cryptoSrv.Close()
+
+	origForexURL := fxForexTickerURL
+	origCryptoURL := fxCryptoTickerURL
+	origClient := fxTickerHTTPClient
+	fxForexTickerURL = forexSrv.URL
+	fxCryptoTickerURL = cryptoSrv.URL
+	fxTickerHTTPClient = &http.Client{Timeout: 5 * time.Second}
+	t.Cleanup(func() {
+		fxForexTickerURL = origForexURL
+		fxCryptoTickerURL = origCryptoURL
+		fxTickerHTTPClient = origClient
+	})
+
+	tickerCacheMu.Lock()
+	tickerCache = nil
+	lastFetchTime = time.Time{}
+	tickerCacheMu.Unlock()
+
+	sessionID := uuid.New()
+	fx_sessions.Set(sessionID, &FXSession{
+		ID:               sessionID,
+		UserID:           userID,
+		GuildID:          guildID,
+		SelectedSymbol:   "USD_JPY",
+		SelectedMargin:   1000,
+		SelectedLeverage: 10,
+		ActivePositionID: &posID,
+	})
+	defer fx_sessions.Delete(sessionID)
+
+	ev := makeFXModalEvent(t, guildID, userID, "play:fx_tpsl_modal:"+sessionID.String(), map[string]string{
+		"take_profit": "155.0",
+		"stop_loss":   "145.0",
+	})
+	if err := FXTPSLModalHandler(c, ev); err != nil {
+		t.Fatalf("FXTPSLModalHandler returned error: %v", err)
+	}
+	if closeErr != nil {
+		t.Fatalf("concurrent CheckAllPositionsLiquidation returned error: %v", closeErr)
+	}
+
+	var posCount int64
+	gdb.Model(&models.FXPosition{}).Where("id = ?", posID).Count(&posCount)
+	if posCount != 0 {
+		t.Errorf("expected closed position not to be resurrected by FXTPSLModalHandler, count=%d", posCount)
+	}
+
+	var cur models.Currency
+	if err := gdb.Where("user_id = ? AND guild_id = ?", userID, guildID).First(&cur).Error; err != nil {
+		t.Fatalf("failed to query currency: %v", err)
+	}
+	if cur.Points != 1000 {
+		t.Errorf("expected points to be 1000 after single close, got %d", cur.Points)
+	}
+
+	// Verify a second MARKET_CLOSE cannot trigger a duplicate refund.
+	if err := gdb.Create(&models.FXOrder{
+		ID:                uuid.New(),
+		UserID:            userID,
+		GuildID:           guildID,
+		Symbol:            "USD_JPY",
+		Direction:         models.FXPositionDirectionBuy,
+		OrderType:         "MARKET_CLOSE",
+		TargetPrice:       150.0,
+		ExpectedPrice:     150.0,
+		SlippageTolerance: 0.01,
+		Margin:            1000,
+		Leverage:          10,
+		PositionID:        &posID,
+	}).Error; err != nil {
+		t.Fatalf("failed to create second MARKET_CLOSE order: %v", err)
+	}
+	if err := CheckAllPositionsLiquidation(c, nil); err != nil {
+		t.Fatalf("second CheckAllPositionsLiquidation returned error: %v", err)
+	}
+	if err := gdb.Where("user_id = ? AND guild_id = ?", userID, guildID).First(&cur).Error; err != nil {
+		t.Fatalf("failed to query currency: %v", err)
+	}
+	if cur.Points != 1000 {
+		t.Errorf("expected points to remain 1000 (no duplicate refund), got %d", cur.Points)
+	}
+}
+
 func TestFX_ConcurrentOrderModalDebitNoOverdraft(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "fx_order_debit.db")
 	gdb, err := gorm.Open(sqlite.Open(dbPath+"?_journal_mode=WAL&_busy_timeout=5000"), &gorm.Config{})
@@ -2757,6 +2915,85 @@ func TestFX_TPSLModalConditionalUpdates(t *testing.T) {
 		gdb.Model(&models.FXPosition{}).Where("id = ? AND take_profit_price IS NULL AND stop_loss_price IS NULL", posID).Count(&bothNullCount)
 		if bothNullCount != 1 {
 			t.Errorf("expected both take_profit_price and stop_loss_price IS NULL in database, count=%d", bothNullCount)
+		}
+	})
+
+	t.Run("Unchanged TP/SL values with RowsAffected == 0 on existing position still updates message", func(t *testing.T) {
+		gdb, c, userID, guildID := setupDB(t)
+
+		tpVal := 160.0
+		slVal := 145.0
+		posID := uuid.New()
+		if err := gdb.Create(&models.FXPosition{
+			ID:              posID,
+			UserID:          userID,
+			GuildID:         guildID,
+			Symbol:          "USD_JPY",
+			Direction:       models.FXPositionDirectionBuy,
+			EntryPrice:      150.0,
+			Margin:          100,
+			InitialMargin:   100,
+			Leverage:        10,
+			TakeProfitPrice: &tpVal,
+			StopLossPrice:   &slVal,
+		}).Error; err != nil {
+			t.Fatalf("failed to create position: %v", err)
+		}
+
+		// Simulate MySQL's default behavior where UPDATE with unchanged values reports RowsAffected == 0.
+		if err := gdb.Callback().Update().After("gorm:update").Register("test_mysql_unchanged_rows_affected", func(tx *gorm.DB) {
+			tx.RowsAffected = 0
+		}); err != nil {
+			t.Fatalf("failed to register update callback: %v", err)
+		}
+
+		origFetch := fetchTickerData
+		defer func() { fetchTickerData = origFetch }()
+		fetchTickerData = func() (*TickerResponse, error) {
+			return &TickerResponse{
+				Status: 0,
+				Data:   []TickerData{{Symbol: "USD_JPY", Ask: "150.2", Bid: "150.0", Status: "OPEN"}},
+			}, nil
+		}
+
+		sessionID := uuid.New()
+		fx_sessions.Set(sessionID, &FXSession{
+			ID:               sessionID,
+			UserID:           userID,
+			GuildID:          guildID,
+			SelectedSymbol:   "USD_JPY",
+			SelectedMargin:   100,
+			SelectedLeverage: 0,
+			ActivePositionID: &posID,
+		})
+		defer fx_sessions.Delete(sessionID)
+
+		var gotType discord.InteractionResponseType
+		ev := makeFXModalEvent(t, guildID, userID, "play:fx_tpsl_modal:"+sessionID.String(), map[string]string{
+			"take_profit": "160.0",
+			"stop_loss":   "145.0",
+		})
+		ev.Respond = func(respType discord.InteractionResponseType, _ discord.InteractionResponseData, _ ...rest.RequestOpt) error {
+			gotType = respType
+			return nil
+		}
+
+		if err := FXTPSLModalHandler(c, ev); err != nil {
+			t.Fatalf("FXTPSLModalHandler returned unexpected error: %v", err)
+		}
+		if gotType != discord.InteractionResponseTypeUpdateMessage {
+			t.Errorf("expected update message response when position still exists, got %v", gotType)
+		}
+
+		var updated models.FXPosition
+		if err := gdb.Where("id = ?", posID).First(&updated).Error; err != nil {
+			t.Fatalf("failed to query position: %v", err)
+		}
+		if updated.TakeProfitPrice == nil || *updated.TakeProfitPrice != 160.0 {
+			t.Errorf("expected TakeProfitPrice=160.0, got %v", updated.TakeProfitPrice)
+		}
+		if updated.StopLossPrice == nil || *updated.StopLossPrice != 145.0 {
+			t.Errorf("expected StopLossPrice=145.0, got %v", updated.StopLossPrice)
 		}
 	})
 }
