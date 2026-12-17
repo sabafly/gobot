@@ -2424,11 +2424,34 @@ func FXTPSLModalHandler(c *components.Components, event *events.ModalSubmitInter
 		}
 	}
 
-	pos.TakeProfitPrice = tp
-	pos.StopLossPrice = sl
-
-	if err := c.GormDB().Save(pos).Error; err != nil {
-		return errors.NewError(err)
+	res := c.GormDB().Model(&models.FXPosition{}).
+		Where("id = ? AND user_id = ? AND guild_id = ?", pos.ID, event.User().ID, *event.GuildID()).
+		Updates(map[string]any{
+			"take_profit_price": tp,
+			"stop_loss_price":   sl,
+		})
+	if res.Error != nil {
+		return errors.NewError(res.Error)
+	}
+	if res.RowsAffected == 0 {
+		var count int64
+		if err := c.GormDB().Model(&models.FXPosition{}).
+			Where("id = ? AND user_id = ? AND guild_id = ?", pos.ID, event.User().ID, *event.GuildID()).
+			Count(&count).Error; err != nil {
+			return errors.NewError(err)
+		}
+		if count == 0 {
+			builder := discordutil.NewMessageBuilder().
+				SetIsComponentsV2(true).
+				SetComponents(
+					discord.NewContainer(
+						discord.NewTextDisplay(i18n.TranslateText(event.Locale(), "components.play.fx.err_pos_not_found")),
+					).WithAccentColor(0xE74C3C),
+				).
+				AddFlags(discord.MessageFlagEphemeral)
+			_ = discordutil.RespondMessage(event, builder)
+			return nil
+		}
 	}
 
 	points, _, err := currency.GetPoint(c, event.User().ID, *event.GuildID())
@@ -2893,28 +2916,31 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 				initMargin := posCopy.GetInitialMargin()
 				ratio := (float64(posCopy.Margin) + pnl) / float64(initMargin) * 100.0
 				if ratio < opt.MarginCallRatio && !posCopy.MarginCallNotified {
-					mcLine := opt.MarginCallRatio
-					posSymbol := posCopy.Symbol
-					enqueueFXDM(c, client, posCopy.UserID, posCopy.GuildID, "UNKNOWN GUILD", func(guildName string) discord.MessageCreate {
-						locale := discord.LocaleJapanese
-						descText := i18n.TranslateText(locale, "components.play.fx.dm_margin_call_desc", map[string]any{
-							"symbol":  strings.Replace(posSymbol, "_", "/", 1),
-							"ratio":   fmt.Sprintf("%.1f%%", ratio),
-							"mc_line": fmt.Sprintf("%.1f%%", mcLine),
-							"guild":   guildName,
+					res := c.GormDB().Model(&models.FXPosition{}).
+						Where("id = ? AND margin_call_notified = ?", posCopy.ID, false).
+						Update("margin_call_notified", true)
+					if res.Error != nil {
+						slog.Error("failed to save margin call notified state", "pos_id", posCopy.ID, "error", res.Error)
+					} else if res.RowsAffected > 0 {
+						mcLine := opt.MarginCallRatio
+						posSymbol := posCopy.Symbol
+						enqueueFXDM(c, client, posCopy.UserID, posCopy.GuildID, "UNKNOWN GUILD", func(guildName string) discord.MessageCreate {
+							locale := discord.LocaleJapanese
+							descText := i18n.TranslateText(locale, "components.play.fx.dm_margin_call_desc", map[string]any{
+								"symbol":  strings.Replace(posSymbol, "_", "/", 1),
+								"ratio":   fmt.Sprintf("%.1f%%", ratio),
+								"mc_line": fmt.Sprintf("%.1f%%", mcLine),
+								"guild":   guildName,
+							})
+							return discordutil.NewMessageBuilder().
+								SetIsComponentsV2(true).
+								SetComponents(
+									discord.NewContainer(
+										discord.NewTextDisplay(i18n.TranslateText(locale, "components.play.fx.dm_margin_call_title")),
+										discord.NewTextDisplay(descText),
+									).WithAccentColor(0xF1C40F),
+								).BuildCreate()
 						})
-						return discordutil.NewMessageBuilder().
-							SetIsComponentsV2(true).
-							SetComponents(
-								discord.NewContainer(
-									discord.NewTextDisplay(i18n.TranslateText(locale, "components.play.fx.dm_margin_call_title")),
-									discord.NewTextDisplay(descText),
-								).WithAccentColor(0xF1C40F),
-							).BuildCreate()
-					})
-					posCopy.MarginCallNotified = true
-					if err := c.GormDB().Save(&posCopy).Error; err != nil {
-						slog.Error("failed to save margin call notified state", "pos_id", posCopy.ID, "error", err)
 					}
 				}
 			}
