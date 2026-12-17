@@ -873,19 +873,7 @@ func buildCommand() *generic.Command {
 					}
 				}
 
-				{
-					webhookFlag := false
-					if w.Rule == WordSuffixRuleWebhook {
-						c.GetLock("message_pin").Mutex(e.ChannelID).Lock()
-						webhookFlag = true
-					}
-
-					err = messageSuffixMessageCreateHandler(&w, nil, e, c)
-
-					if webhookFlag {
-						c.GetLock("message_pin").Mutex(e.ChannelID).Unlock()
-					}
-				}
+				err = messageSuffixMessageCreateHandler(&w, nil, e, c)
 
 				if err != nil {
 					return errors.NewError(err)
@@ -895,23 +883,10 @@ func buildCommand() *generic.Command {
 			messagePin:
 
 				if err := func(event *events.GuildMessageCreate, c *components.Components) errors.Error {
-					var channel discord.Channel
-					channel, ok := event.Channel()
-					if !ok {
-						channel, err = event.Client().Rest.GetChannel(event.ChannelID)
-						if err != nil {
-							return errors.NewError(err)
-						}
-					}
-
 					g, err := c.GuildCreateID(c.Ctx(), event.GuildID)
 					if err != nil {
 						return errors.NewError(err)
 					}
-
-					mu := c.GetLock("message_pin").Mutex(event.ChannelID)
-					mu.Lock()
-					defer mu.Unlock()
 
 					var m models.MessagePin
 					if err := c.GormDB().Where("guild_id = ? AND channel_id = ?", g.ID, event.ChannelID).First(&m).Error; err != nil {
@@ -919,6 +894,15 @@ func buildCommand() *generic.Command {
 							return nil
 						}
 						return errors.NewError(err)
+					}
+
+					var channel discord.Channel
+					channel, ok := event.Channel()
+					if !ok {
+						channel, err = event.Client().Rest.GetChannel(event.ChannelID)
+						if err != nil {
+							return errors.NewError(err)
+						}
 					}
 
 					webhook, err := discordutil.GetWebhookMessenger(event.Client(), channel)
@@ -932,6 +916,17 @@ func buildCommand() *generic.Command {
 					}
 					if event.Message.WebhookID != nil && webhook.Webhook().ID() == *event.Message.WebhookID {
 						return nil
+					}
+
+					c.GetLock("message_pin").Mutex(event.ChannelID).Lock()
+					defer c.GetLock("message_pin").Mutex(event.ChannelID).Unlock()
+
+					m = models.MessagePin{}
+					if err := c.GormDB().Where("guild_id = ? AND channel_id = ?", g.ID, event.ChannelID).First(&m).Error; err != nil {
+						if errors.Is(err, gorm.ErrRecordNotFound) {
+							return nil
+						}
+						return errors.NewError(err)
 					}
 
 					if m.RateLimit.CheckLimit() {
@@ -1076,10 +1071,6 @@ func messageSuffixMessageCreateHandler(w *models.WordSuffix, u *models.User, e *
 		}
 		content = content[:len(content)-1] // 最後の改行を削除
 
-		// メッセージを削除
-		if err := e.Client().Rest.DeleteMessage(e.ChannelID, e.MessageID); err != nil {
-			return errors.NewError(err)
-		}
 		member, err := e.Client().Rest.GetMember(e.GuildID, e.Message.Author.ID)
 		if err != nil {
 			return errors.NewError(err)
@@ -1111,6 +1102,15 @@ func messageSuffixMessageCreateHandler(w *models.WordSuffix, u *models.User, e *
 		}
 
 		mentionRoles := filterAllowedMentionRoles(e.Client(), e.GuildID, channel, *member, e.Message.MentionRoles)
+
+		mu := c.GetLock("message_pin").Mutex(e.ChannelID)
+		mu.Lock()
+		defer mu.Unlock()
+
+		// メッセージを削除
+		if err := e.Client().Rest.DeleteMessage(e.ChannelID, e.MessageID); err != nil {
+			return errors.NewError(err)
+		}
 
 		if _, err := webhook.SendWebhook(
 			discordutil.NewMessageBuilder().
