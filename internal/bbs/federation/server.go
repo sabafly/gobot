@@ -505,6 +505,10 @@ func (s *Server) handleListPosts(w http.ResponseWriter, r *http.Request, peer Pe
 	limit := 200
 	var afterRes uint32
 	var hasAfterRes bool
+	var upToRes uint32
+	var hasUpToRes bool
+	var aboneFilter bool
+	var hasAbone bool
 	if arRaw := strings.TrimSpace(r.URL.Query().Get("after_res")); arRaw != "" {
 		v, ok := parsePositiveUint32(arRaw)
 		if !ok {
@@ -518,6 +522,26 @@ func (s *Server) handleListPosts(w http.ResponseWriter, r *http.Request, peer Pe
 		}
 		hasAfterRes = true
 		offset = int(afterRes)
+		limit = 1000
+	}
+	if utRaw := strings.TrimSpace(r.URL.Query().Get("up_to_res")); utRaw != "" {
+		v, ok := parsePositiveUint32(utRaw)
+		if !ok || v > math.MaxInt32 {
+			writeAPIError(w, http.StatusBadRequest, CodeInvalidInput, "invalid up_to_res")
+			return
+		}
+		upToRes = v
+		hasUpToRes = true
+		limit = 1000
+	}
+	if abRaw := strings.TrimSpace(r.URL.Query().Get("abone")); abRaw != "" {
+		v, pErr := strconv.ParseBool(abRaw)
+		if pErr != nil {
+			writeAPIError(w, http.StatusBadRequest, CodeInvalidInput, "invalid abone")
+			return
+		}
+		aboneFilter = v
+		hasAbone = true
 		limit = 1000
 	}
 	if offRaw := strings.TrimSpace(r.URL.Query().Get("offset")); offRaw != "" {
@@ -542,12 +566,19 @@ func (s *Server) handleListPosts(w http.ResponseWriter, r *http.Request, peer Pe
 		writeAPIError(w, st, code, err.Error())
 		return
 	}
-	if hasAfterRes {
+	if hasAfterRes || hasUpToRes || hasAbone {
 		filtered := make([]bbs.Post, 0, len(posts))
 		for _, p := range posts {
-			if p.ResNumber > afterRes {
-				filtered = append(filtered, p)
+			if hasAfterRes && p.ResNumber <= afterRes {
+				continue
 			}
+			if hasUpToRes && p.ResNumber > upToRes {
+				continue
+			}
+			if hasAbone && p.Abone != aboneFilter {
+				continue
+			}
+			filtered = append(filtered, p)
 		}
 		posts = filtered
 	}

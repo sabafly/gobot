@@ -234,6 +234,7 @@ type BBSPostMirror struct {
 	ThreadMirror     BBSThreadMirror `gorm:"foreignKey:ThreadMirrorID;constraint:OnDelete:CASCADE;"`
 	GuildID          snowflake.ID    `gorm:"not null;index;index:idx_bbs_post_mirror_thread_res_guild,priority:3"`
 	DiscordMessageID snowflake.ID    `gorm:"not null;uniqueIndex"`
+	AboneSynced      bool            `gorm:"not null;default:false"`
 	CreatedAt        time.Time       `gorm:"not null"`
 }
 

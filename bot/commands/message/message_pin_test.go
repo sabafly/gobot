@@ -30,6 +30,7 @@ import (
 	"github.com/sabafly/gobot/bot/components"
 	"github.com/sabafly/gobot/database"
 	"github.com/sabafly/gobot/database/models"
+	"github.com/sabafly/gobot/internal/discordutil"
 	"github.com/sabafly/gobot/internal/i18n"
 )
 
@@ -92,6 +93,10 @@ func newPinTestEnv(t *testing.T, guildID, channelID, webhookID snowflake.ID) (*c
 	}
 
 	botAppID := snowflake.ID(100)
+	discordutil.InvalidateWebhookCache(botAppID, channelID)
+	t.Cleanup(func() {
+		discordutil.InvalidateWebhookCache(botAppID, channelID)
+	})
 	m := &pinMockServer{
 		activeMessages:   make(map[snowflake.ID]bool),
 		webhookGetStatus: http.StatusOK,
@@ -426,6 +431,12 @@ func TestMessagePin_ConcurrentGuildMessageCreate_NoDuplicateSticky(t *testing.T)
 
 	beforeID := snowflake.ID(1000)
 	mock.activeMessages[beforeID] = true
+	if err := gdb.Create(&models.User{
+		ID:   userID,
+		Name: "tester",
+	}).Error; err != nil {
+		t.Fatalf("failed to seed user: %v", err)
+	}
 	if err := gdb.Create(&models.MessagePin{
 		GuildID:   guildID,
 		ChannelID: channelID,

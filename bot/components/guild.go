@@ -40,28 +40,33 @@ import (
 
 func (c *Components) OnGuildReady() func(event *events.GuildReady) {
 	return func(event *events.GuildReady) {
-		slog.Info("ギルド準備完了", "id", event.Guild.ID, "member_count", event.Guild.MemberCount, "name", event.Guild.Name)
-		member, err := event.Client().Rest.GetMember(event.GuildID, event.Guild.OwnerID)
-		if err != nil {
-			slog.Error("ギルド準備完了 オーナーの取得に失敗", "err", err)
-			return
-		}
-		u, err := c.UserCreate(c.Ctx(), member.User)
-		if err != nil {
-			slog.Error("ギルド準備完了 オーナーの初期化に失敗", "err", err)
-			return
-		}
+		c.handleGuildReadyOrJoin("ギルド準備完了", event.Client(), event.GuildID, event.Guild)
+	}
+}
 
-		if _, err := c.GuildCreate(c.Ctx(), u.ID, &event.Guild.Guild); err != nil {
-			slog.Error("ギルドの作成に失敗", "err", err)
-			return
-		}
+func (c *Components) OnGuildJoin() func(event *events.GuildJoin) {
+	return func(event *events.GuildJoin) {
+		c.handleGuildReadyOrJoin("ギルド参加", event.Client(), event.GuildID, event.Guild)
+	}
+}
 
-		if err := c.InitializeGuild(c.Ctx(), event.Guild.Guild); err != nil {
-			slog.Error("ギルドの初期化に失敗", "err", err, "guild_id", event.Guild.ID)
-			return
-		}
+func (c *Components) handleGuildReadyOrJoin(eventName string, client *bot.Client, guildID snowflake.ID, guild discord.CacheGuild) {
+	slog.Info(eventName, "id", guild.ID, "member_count", guild.MemberCount, "name", guild.Name)
+	if guildID == 0 {
+		guildID = guild.ID
+	}
 
+	u, ok := c.resolveGuildOwner(eventName, client, guildID, guild.OwnerID)
+	if !ok {
+		return
+	}
+
+	if _, err := c.GuildCreate(c.Ctx(), u.ID, &guild.Guild); err != nil {
+		slog.Error("ギルドの作成に失敗", "err", err)
+		return
+	}
+
+	if slog.Default().Enabled(c.Ctx(), slog.LevelDebug) {
 		var ownedGuilds []models.Guild
 		c.GormDB().Where("owner_id = ?", u.ID).Find(&ownedGuilds)
 
@@ -77,42 +82,56 @@ func (c *Components) OnGuildReady() func(event *events.GuildReady) {
 	}
 }
 
-func (c *Components) OnGuildJoin() func(event *events.GuildJoin) {
-	return func(event *events.GuildJoin) {
-		slog.Info("ギルド参加", "id", event.Guild.ID, "member_count", event.Guild.MemberCount, "name", event.Guild.Name)
-		member, err := event.Client().Rest.GetMember(event.GuildID, event.Guild.OwnerID)
-		if err != nil {
-			slog.Error("ギルド参加 オーナーの取得に失敗", "err", err)
-			return
+func (c *Components) resolveGuildOwner(eventName string, client *bot.Client, guildID, ownerID snowflake.ID) (*models.User, bool) {
+	if client != nil && client.Caches != nil {
+		if member, ok := client.Caches.Member(guildID, ownerID); ok {
+			u, err := c.UserCreate(c.Ctx(), member.User)
+			if err != nil {
+				slog.Error(eventName+" オーナーの初期化に失敗", "err", err)
+				return nil, false
+			}
+			return u, true
 		}
-		u, err := c.UserCreate(c.Ctx(), member.User)
-		if err != nil {
-			slog.Error("ギルド参加 オーナーの初期化に失敗", "err", err)
-			return
-		}
-
-		if _, err := c.GuildCreate(c.Ctx(), u.ID, &event.Guild.Guild); err != nil {
-			slog.Error("ギルドの作成に失敗", "err", err)
-			return
-		}
-
-		if err := c.InitializeGuild(c.Ctx(), event.Guild.Guild); err != nil {
-			slog.Error("ギルドの初期化に失敗", "err", err, "guild_id", event.Guild.ID)
-			return
-		}
-
-		var ownedGuilds []models.Guild
-		c.GormDB().Where("owner_id = ?", u.ID).Find(&ownedGuilds)
-
-		var joinedMembers []models.Member
-		c.GormDB().Preload("Guild").Where("user_id = ?", u.ID).Find(&joinedMembers)
-		var joinedGuilds []models.Guild
-		for _, m := range joinedMembers {
-			joinedGuilds = append(joinedGuilds, m.Guild)
-		}
-
-		slog.Debug("ギルドオーナー情報", "id", u.ID, "name", u.Name, "own_guilds", ownedGuilds, "guilds", joinedGuilds)
 	}
+
+	var existing models.User
+	err := c.GormDB().Where("id = ?", ownerID).First(&existing).Error
+	if err == nil {
+		return &existing, true
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		slog.Error(eventName+" オーナーの取得に失敗", "err", err)
+		return nil, false
+	}
+
+	if client == nil || client.Rest == nil {
+		slog.Error(eventName+" オーナーの取得に失敗", "err", errors.New("discord rest client is not initialized"))
+		return nil, false
+	}
+
+	member, err := client.Rest.GetMember(guildID, ownerID)
+	if err != nil {
+		slog.Error(eventName+" オーナーの取得に失敗", "err", err)
+		return nil, false
+	}
+	if member == nil {
+		slog.Error(eventName+" オーナーの取得に失敗", "err", errors.New("guild owner member response is nil"))
+		return nil, false
+	}
+
+	if client.Caches != nil {
+		if member.GuildID == 0 {
+			member.GuildID = guildID
+		}
+		client.Caches.AddMember(*member)
+	}
+
+	u, err := c.UserCreate(c.Ctx(), member.User)
+	if err != nil {
+		slog.Error(eventName+" オーナーの初期化に失敗", "err", err)
+		return nil, false
+	}
+	return u, true
 }
 
 func (c *Components) OnGuildLeave() func(event *events.GuildLeave) {

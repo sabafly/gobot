@@ -62,6 +62,9 @@ type RemoteProvider struct {
 
 var _ bbs.Provider = (*RemoteProvider)(nil)
 var _ bbs.FederatedProvider = (*RemoteProvider)(nil)
+var _ bbs.BatchBoardProvider = (*RemoteProvider)(nil)
+
+const maxConcurrentRemoteBoardFetches = 4
 
 // RemoteProviderDeps configures a RemoteProvider bound to one Origin server.
 type RemoteProviderDeps struct {
@@ -350,6 +353,117 @@ func (p *RemoteProvider) GetBoard(ctx context.Context, id uuid.UUID) (*bbs.Board
 	p.boardByID[rb.ID] = rb
 	p.metaMu.Unlock()
 	return &rb, nil
+}
+
+func (p *RemoteProvider) GetBoards(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]bbs.Board, error) {
+	out := make(map[uuid.UUID]bbs.Board)
+	if len(ids) == 0 {
+		return out, nil
+	}
+
+	unique := make([]uuid.UUID, 0, len(ids))
+	seen := make(map[uuid.UUID]struct{}, len(ids))
+	for _, id := range ids {
+		if id == uuid.Nil {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return out, nil
+	}
+
+	var missing []uuid.UUID
+	p.metaMu.RLock()
+	fresh := time.Now().Before(p.metaExpires)
+	if fresh {
+		for _, id := range unique {
+			if b, ok := p.boardByID[id]; ok {
+				out[id] = b
+			} else {
+				missing = append(missing, id)
+			}
+		}
+	}
+	p.metaMu.RUnlock()
+
+	if !fresh {
+		boards, err := p.ListBoards(ctx, bbs.BoardFilter{})
+		if err != nil {
+			return nil, err
+		}
+		byID := make(map[uuid.UUID]bbs.Board, len(boards))
+		for _, b := range boards {
+			byID[b.ID] = b
+		}
+		for _, id := range unique {
+			if b, ok := byID[id]; ok {
+				out[id] = b
+			} else {
+				missing = append(missing, id)
+			}
+		}
+	}
+
+	if len(missing) == 0 {
+		return out, nil
+	}
+
+	var (
+		mu       sync.Mutex
+		wg       sync.WaitGroup
+		sem      = make(chan struct{}, maxConcurrentRemoteBoardFetches)
+		firstErr error
+	)
+missingLoop:
+	for _, id := range missing {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			mu.Lock()
+			if firstErr == nil {
+				firstErr = ctx.Err()
+			}
+			mu.Unlock()
+			break missingLoop
+		}
+		wg.Add(1)
+		go func(boardID uuid.UUID) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			b, err := p.GetBoard(ctx, boardID)
+			if err != nil {
+				if errors.Is(err, bbs.ErrNotFound) || errors.Is(err, bbs.ErrUnsupportedOperation) {
+					return
+				}
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				mu.Unlock()
+				return
+			}
+			if b != nil {
+				mu.Lock()
+				out[b.ID] = *b
+				mu.Unlock()
+			}
+		}(id)
+	}
+	wg.Wait()
+
+	if firstErr != nil {
+		if len(out) == 0 {
+			return nil, firstErr
+		}
+		slog.Warn("bbs remote GetBoards fallback partial error", "provider", p.key, "err", firstErr)
+	}
+	return out, nil
 }
 
 func (p *RemoteProvider) ListBoards(ctx context.Context, filter bbs.BoardFilter) ([]bbs.Board, error) {
