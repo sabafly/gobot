@@ -61,8 +61,51 @@ func NoPermissionMessage(event interface {
 	)
 }
 
-func PermissionCheck(ctx context.Context, c *components.Components, g *models.Guild, client *bot.Client, m discord.ResolvedMember, guildID snowflake.ID, perms []Permission) bool {
+func sortedMemberRoles(client *bot.Client, guildID snowflake.ID, roleIDs []snowflake.ID, includeEveryone bool) []discord.Role {
+	if client == nil || client.Caches == nil {
+		return nil
+	}
+	capHint := len(roleIDs)
+	if includeEveryone {
+		capHint++
+	}
+	memberRoles := make([]discord.Role, 0, capHint)
+	seen := make(map[snowflake.ID]struct{}, capHint)
+	for _, roleID := range roleIDs {
+		if _, ok := seen[roleID]; ok {
+			continue
+		}
+		seen[roleID] = struct{}{}
+		if role, ok := client.Caches.Role(guildID, roleID); ok {
+			memberRoles = append(memberRoles, role)
+		}
+	}
+	if includeEveryone {
+		if _, ok := seen[guildID]; !ok {
+			if role, ok := client.Caches.Role(guildID, guildID); ok {
+				memberRoles = append(memberRoles, role)
+			}
+		}
+	}
+	slices.SortStableFunc(memberRoles, discordutil.CompareRoles)
+	return memberRoles
+}
 
+func roleAllowsPerm(g *models.Guild, memberRoles []discord.Role, p Permission) bool {
+	permStr := p.PermString()
+	for _, role := range slices.Backward(memberRoles) {
+		l := g.Permissions[role.ID]
+		if l.Enabled(permStr) {
+			return true
+		}
+		if l.Disabled(permStr) {
+			return false
+		}
+	}
+	return p.Default()
+}
+
+func PermissionCheck(ctx context.Context, c *components.Components, g *models.Guild, client *bot.Client, m discord.ResolvedMember, guildID snowflake.ID, perms []Permission) bool {
 	if len(perms) == 0 {
 		return true
 	}
@@ -85,9 +128,13 @@ func PermissionCheck(ctx context.Context, c *components.Components, g *models.Gu
 		}
 	}
 
-	m.RoleIDs = append(m.RoleIDs, guildID)
-
-	return RolePermissionCheck(g, guildID, client, m.RoleIDs, remainingPerms)
+	memberRoles := sortedMemberRoles(client, guildID, m.RoleIDs, true)
+	for _, p := range remainingPerms {
+		if roleAllowsPerm(g, memberRoles, p) {
+			return true
+		}
+	}
+	return false
 }
 
 func RolePermissionCheck(g *models.Guild, guildID snowflake.ID, client *bot.Client, roleIds []snowflake.ID, perms []Permission) bool {
@@ -95,45 +142,9 @@ func RolePermissionCheck(g *models.Guild, guildID snowflake.ID, client *bot.Clie
 		return true
 	}
 
-	var roles []discord.Role
-	for role := range client.Caches.Roles(guildID) {
-		roles = append(roles, role)
-	}
-	slices.SortStableFunc(roles, func(a, b discord.Role) int {
-		return discordutil.CompareRoles(a, b)
-	})
-	var memberRoles []discord.Role
-	for _, role := range roles {
-		if !slices.Contains(roleIds, role.ID) {
-			continue
-		}
-		memberRoles = append(memberRoles, role)
-	}
-
+	memberRoles := sortedMemberRoles(client, guildID, roleIds, false)
 	for _, p := range perms {
-		var r bool
-		hasExplicit := false
-		for _, role := range slices.Backward(memberRoles) {
-
-			l := g.Permissions[role.ID]
-			if l.Enabled(p.PermString()) {
-				r = true
-				hasExplicit = true
-				break
-			} else if l.Disabled(p.PermString()) {
-				r = false
-				hasExplicit = true
-				break
-			}
-		}
-
-		if !hasExplicit {
-			if p.Default() {
-				r = true
-			}
-		}
-
-		if r {
+		if roleAllowsPerm(g, memberRoles, p) {
 			return true
 		}
 	}
@@ -148,49 +159,180 @@ type PermCheckEvent interface {
 	Client() *bot.Client
 }
 
-func CheckEventPermission(ctx context.Context, event PermCheckEvent, c *components.Components, perms []Permission, dPerm discord.Permissions) bool {
+// PermissionEvaluator caches guild, member override, and sorted member roles
+// strictly for the lifetime of a single interaction request.
+type PermissionEvaluator struct {
+	ctx   context.Context
+	event PermCheckEvent
+	c     *components.Components
+	dPerm discord.Permissions
+
+	isDebugUser bool
+	guildID     snowflake.ID
+	hasGuildID  bool
+	hasDPerm    bool
+
+	guildLoaded bool
+	guild       *models.Guild
+	guildErr    error
+
+	memberLoaded bool
+	hasMemberRow bool
+	member       models.Member
+
+	rolesLoaded bool
+	memberRoles []discord.Role
+}
+
+// NewPermissionEvaluator constructs a request-scoped evaluator for an interaction event.
+func NewPermissionEvaluator(ctx context.Context, event PermCheckEvent, c *components.Components, dPerm discord.Permissions) *PermissionEvaluator {
+	eval := &PermissionEvaluator{
+		ctx:   ctx,
+		event: event,
+		c:     c,
+		dPerm: dPerm,
+	}
+	if c != nil && slices.Contains(c.Config().Debug.DebugUsers, event.User().ID) {
+		eval.isDebugUser = true
+	}
+	if gid := event.GuildID(); gid != nil {
+		eval.guildID = *gid
+		eval.hasGuildID = true
+	}
+	if dPerm != 0 && event.Member() != nil && event.Member().Permissions.Has(dPerm) {
+		eval.hasDPerm = true
+	}
+	return eval
+}
+
+// Guild returns the guild record for the event, loading it from the database at most once.
+func (e *PermissionEvaluator) Guild() (*models.Guild, error) {
+	if !e.hasGuildID {
+		return nil, fmt.Errorf("guild only")
+	}
+	if e.guildLoaded {
+		return e.guild, e.guildErr
+	}
+	e.guildLoaded = true
+	if e.c == nil || e.c.GormDB() == nil {
+		e.guildErr = fmt.Errorf("database unavailable")
+		return nil, e.guildErr
+	}
+	e.guild, e.guildErr = e.c.GuildCreateID(e.ctx, e.guildID)
+	return e.guild, e.guildErr
+}
+
+func (e *PermissionEvaluator) loadGuildForCheck() (*models.Guild, error) {
+	wasLoaded := e.guildLoaded
+	g, err := e.Guild()
+	if err != nil && !wasLoaded && e.c != nil && e.c.GormDB() != nil {
+		slog.Warn("failed to GuildCreateID", "id", e.event.GuildID())
+	}
+	return g, err
+}
+
+func (e *PermissionEvaluator) loadMember() {
+	if e.memberLoaded {
+		return
+	}
+	e.memberLoaded = true
+	if !e.hasGuildID || e.c == nil || e.c.GormDB() == nil {
+		return
+	}
+	userID := e.event.User().ID
+	if m := e.event.Member(); m != nil && m.User.ID != 0 {
+		userID = m.User.ID
+	}
+	if err := e.c.GormDB().Where("guild_id = ? AND user_id = ?", e.guildID, userID).First(&e.member).Error; err == nil {
+		e.hasMemberRow = true
+	}
+}
+
+func (e *PermissionEvaluator) loadMemberRoles() []discord.Role {
+	if e.rolesLoaded {
+		return e.memberRoles
+	}
+	e.rolesLoaded = true
+	var roleIDs []snowflake.ID
+	if m := e.event.Member(); m != nil {
+		roleIDs = m.RoleIDs
+	}
+	e.memberRoles = sortedMemberRoles(e.event.Client(), e.guildID, roleIDs, true)
+	return e.memberRoles
+}
+
+// Allows reports whether the event user is permitted to exercise perm.
+func (e *PermissionEvaluator) Allows(perm Permission) bool {
+	if e.isDebugUser || !e.hasGuildID {
+		return true
+	}
+	if e.hasDPerm {
+		e.loadMember()
+		return !e.hasMemberRow || !e.member.Permission.Disabled(perm.PermString())
+	}
+	g, err := e.loadGuildForCheck()
+	if err != nil {
+		return false
+	}
+	e.loadMember()
+	permStr := perm.PermString()
+	if e.hasMemberRow {
+		if e.member.Permission.Enabled(permStr) {
+			return true
+		}
+		if e.member.Permission.Disabled(permStr) {
+			return false
+		}
+	}
+	return roleAllowsPerm(g, e.loadMemberRoles(), perm)
+}
+
+// AllowsAny reports whether the event user is permitted to exercise at least one
+// permission in perms (or returns true when perms is empty).
+func (e *PermissionEvaluator) AllowsAny(perms []Permission) bool {
 	if len(perms) == 0 {
 		return true
 	}
-
-	if slices.Contains(c.Config().Debug.DebugUsers, event.User().ID) {
+	if e.isDebugUser || !e.hasGuildID {
 		return true
 	}
-
-	if event.GuildID() == nil {
-		return true
-	}
-
-	if dPerm != 0 && event.Member() != nil && event.Member().Permissions.Has(dPerm) {
-		var member models.Member
-		if c.GormDB() != nil {
-			if err := c.GormDB().Where("guild_id = ? AND user_id = ?", *event.GuildID(), event.User().ID).First(&member).Error; err == nil {
-				for _, p := range perms {
-					if member.Permission.Disabled(p.PermString()) {
-						return false
-					}
-				}
+	if e.hasDPerm {
+		e.loadMember()
+		if !e.hasMemberRow {
+			return true
+		}
+		for _, p := range perms {
+			if !e.member.Permission.Disabled(p.PermString()) {
+				return true
 			}
 		}
-		return true
-	}
-
-	if c.GormDB() == nil {
 		return false
 	}
-
-	g, err := c.GuildCreateID(ctx, *event.GuildID())
+	g, err := e.loadGuildForCheck()
 	if err != nil {
-		slog.Warn("failed to GuildCreateID", "id", event.GuildID())
 		return false
 	}
-
-	var m discord.ResolvedMember
-	if event.Member() != nil {
-		m = *event.Member()
+	e.loadMember()
+	if e.hasMemberRow {
+		for _, p := range perms {
+			if e.member.Permission.Enabled(p.PermString()) {
+				return true
+			}
+		}
 	}
+	for _, p := range perms {
+		if e.hasMemberRow && e.member.Permission.Disabled(p.PermString()) {
+			continue
+		}
+		if roleAllowsPerm(g, e.loadMemberRoles(), p) {
+			return true
+		}
+	}
+	return false
+}
 
-	return PermissionCheck(ctx, c, g, event.Client(), m, *event.GuildID(), perms)
+func CheckEventPermission(ctx context.Context, event PermCheckEvent, c *components.Components, perms []Permission, dPerm discord.Permissions) bool {
+	return NewPermissionEvaluator(ctx, event, c, dPerm).AllowsAny(perms)
 }
 
 func RequirePermissions(c *components.Components, dPerm discord.Permissions, perms ...Permission) handler.Middleware {
