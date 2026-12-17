@@ -48,6 +48,11 @@ type BoardProvider interface {
 	DeleteBoard(ctx context.Context, id uuid.UUID) error
 }
 
+// BatchBoardProvider is optionally implemented by providers that support batched board lookups.
+type BatchBoardProvider interface {
+	GetBoards(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]Board, error)
+}
+
 // ThreadProvider abstracts persistence and retrieval of BBS threads.
 type ThreadProvider interface {
 	GetThread(ctx context.Context, id uuid.UUID) (*Thread, error)
