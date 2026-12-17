@@ -229,10 +229,21 @@ func transferHandler(c *components.Components, event *events.ApplicationCommandI
 		return errors.NewError(errors.ErrorMessage("errors.invalid.self.target", event))
 	}
 
-	if _, err := c.MemberCreate(c.Ctx(), from.User, *event.GuildID()); err != nil {
+	firstID, secondID := from.User.ID, to.User.ID
+	if secondID < firstID {
+		firstID, secondID = secondID, firstID
+	}
+	unlockFirst := lockMemberSync(g.ID, firstID)
+	unlockSecond := lockMemberSync(g.ID, secondID)
+
+	if _, err := c.MemberCreate(c.Ctx(), from.User, g.ID); err != nil {
+		unlockSecond()
+		unlockFirst()
 		return errors.NewError(err)
 	}
-	if _, err := c.MemberCreate(c.Ctx(), to.User, *event.GuildID()); err != nil {
+	if _, err := c.MemberCreate(c.Ctx(), to.User, g.ID); err != nil {
+		unlockSecond()
+		unlockFirst()
 		return errors.NewError(err)
 	}
 
@@ -243,35 +254,44 @@ func transferHandler(c *components.Components, event *events.ApplicationCommandI
 		dispatch *levelUpDispatch
 	)
 
-	unlock := lockMembersForSQLite(c.GormDB(), g.ID, from.User.ID, to.User.ID)
+	unlockWrite := lockMembersForSQLite(c.GormDB(), g.ID, from.User.ID, to.User.ID)
 	txErr := c.GormDB().Transaction(func(tx *gorm.DB) error {
-		var err error
-		if from.User.ID < to.User.ID {
-			fromUser, err = loadLockedMember(tx, g.ID, from.User.ID)
-			if err != nil {
-				return err
-			}
-			toUser, err = loadLockedMember(tx, g.ID, to.User.ID)
-			if err != nil {
-				return err
-			}
+		firstMember, err := loadLockedMember(tx, g.ID, firstID)
+		if err != nil {
+			return err
+		}
+		secondMember, err := loadLockedMember(tx, g.ID, secondID)
+		if err != nil {
+			return err
+		}
+
+		if firstID == from.User.ID {
+			fromUser = firstMember
+			toUser = secondMember
 		} else {
-			toUser, err = loadLockedMember(tx, g.ID, to.User.ID)
-			if err != nil {
-				return err
-			}
-			fromUser, err = loadLockedMember(tx, g.ID, from.User.ID)
-			if err != nil {
-				return err
-			}
+			fromUser = secondMember
+			toUser = firstMember
 		}
 
 		movedXp = uint64(fromUser.XP)
+		if movedXp == 0 {
+			return nil
+		}
+
+		res := tx.Model(&models.Member{}).
+			Where("id = ? AND xp = ?", fromUser.ID, fromUser.XP).
+			Updates(map[string]any{
+				"xp":                  xppoint.XP(0),
+				"last_notified_level": nil,
+			})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return fmt.Errorf("concurrent xp modification detected for member %d", fromUser.ID)
+		}
 		fromUser.XP = xppoint.XP(0)
 		fromUser.LastNotifiedLevel = nil
-		if err := updateMemberLevelFields(tx, fromUser, "xp", "last_notified_level"); err != nil {
-			return err
-		}
 
 		before, after := applyXpToMember(toUser, movedXp, true, time.Now())
 		if err := updateMemberLevelFields(tx, toUser, "xp", "last_xp", "message_count", "last_notified_level"); err != nil {
@@ -290,7 +310,9 @@ func transferHandler(c *components.Components, event *events.ApplicationCommandI
 		}
 		return nil
 	})
-	unlock()
+	unlockWrite()
+	unlockSecond()
+	unlockFirst()
 	if txErr != nil {
 		return errors.NewError(txErr)
 	}
