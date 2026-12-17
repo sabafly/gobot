@@ -845,7 +845,7 @@ func buildCommand() *generic.Command {
 
 				// 語尾の処理
 				var w models.WordSuffix
-				var u *models.User
+				var suffixes []models.WordSuffix
 
 				if e.Message.Type.System() || e.Message.Author.System || e.Message.Author.Bot {
 					goto messagePin
@@ -854,27 +854,23 @@ func buildCommand() *generic.Command {
 					goto messagePin
 				}
 
-				if u, err = c.UserCreate(c.Ctx(), e.Message.Author); err != nil {
-					slog.Error("メッセージ著者取得に失敗", "err", err, "uid", e.Message.Author.ID)
-					return errors.NewError(err)
-				}
-
-				// Guild
-				if err := c.GormDB().Where("owner_id = ? AND guild_id = ?", u.ID, e.GuildID).First(&w).Error; err == nil {
-					// Found
-				} else if errors.Is(err, gorm.ErrRecordNotFound) {
-					// Global
-					if err := c.GormDB().Where("owner_id = ? AND guild_id IS NULL", u.ID).First(&w).Error; err != nil {
-						if !errors.Is(err, gorm.ErrRecordNotFound) {
-							slog.Error("語尾取得エラー", "err", err)
-						}
-						// Not found
-						slog.Debug("語尾が存在しません")
-						goto messagePin
-					}
-				} else {
-					slog.Error("ギルド語尾取得エラー", "err", err)
+				if err := c.GormDB().
+					Where("owner_id = ? AND (guild_id = ? OR guild_id IS NULL)", e.Message.Author.ID, e.GuildID).
+					Limit(2).
+					Find(&suffixes).Error; err != nil {
+					slog.Error("語尾取得エラー", "err", err)
 					goto messagePin
+				}
+				if len(suffixes) == 0 {
+					slog.Debug("語尾が存在しません")
+					goto messagePin
+				}
+				w = suffixes[0]
+				for _, s := range suffixes {
+					if s.GuildID != nil {
+						w = s
+						break
+					}
 				}
 
 				{
@@ -884,7 +880,7 @@ func buildCommand() *generic.Command {
 						webhookFlag = true
 					}
 
-					err = messageSuffixMessageCreateHandler(&w, u, e, c)
+					err = messageSuffixMessageCreateHandler(&w, nil, e, c)
 
 					if webhookFlag {
 						c.GetLock("message_pin").Mutex(e.ChannelID).Unlock()
@@ -1028,6 +1024,13 @@ func messageSuffixMessageCreateHandler(w *models.WordSuffix, u *models.User, e *
 	case WordSuffixRuleWarn:
 		if strings.HasSuffix(e.Message.Content, w.Suffix) {
 			return nil
+		}
+		if u == nil {
+			var err error
+			if u, err = c.UserCreate(c.Ctx(), e.Message.Author); err != nil {
+				slog.Error("メッセージ著者取得に失敗", "err", err, "uid", e.Message.Author.ID)
+				return errors.NewError(err)
+			}
 		}
 		if _, err := e.Client().Rest.CreateMessage(e.ChannelID,
 			discordutil.NewMessageBuilder().
