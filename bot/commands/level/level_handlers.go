@@ -228,30 +228,80 @@ func transferHandler(c *components.Components, event *events.ApplicationCommandI
 		return errors.NewError(errors.ErrorMessage("errors.invalid.self.target", event))
 	}
 
-	fromUser, err := c.MemberCreate(c.Ctx(), from.User, *event.GuildID())
-	if err != nil {
+	if _, err := c.MemberCreate(c.Ctx(), from.User, *event.GuildID()); err != nil {
 		return errors.NewError(err)
 	}
-	toUser, err := c.MemberCreate(c.Ctx(), to.User, *event.GuildID())
-	if err != nil {
+	if _, err := c.MemberCreate(c.Ctx(), to.User, *event.GuildID()); err != nil {
 		return errors.NewError(err)
 	}
-	movedXp := uint64(fromUser.XP)
-	fromUser.XP = xppoint.XP(0)
-	fromUser.LastNotifiedLevel = nil
 
-	if err := c.GormDB().Transaction(func(tx *gorm.DB) error {
-		if err := tx.Save(fromUser).Error; err != nil {
+	var (
+		fromUser *models.Member
+		toUser   *models.Member
+		movedXp  uint64
+		dispatch *levelUpDispatch
+	)
+
+	unlock := lockMembersForSQLite(c.GormDB(), g.ID, from.User.ID, to.User.ID)
+	txErr := c.GormDB().Transaction(func(tx *gorm.DB) error {
+		var err error
+		if from.User.ID < to.User.ID {
+			fromUser, err = loadLockedMember(tx, g.ID, from.User.ID)
+			if err != nil {
+				return err
+			}
+			toUser, err = loadLockedMember(tx, g.ID, to.User.ID)
+			if err != nil {
+				return err
+			}
+		} else {
+			toUser, err = loadLockedMember(tx, g.ID, to.User.ID)
+			if err != nil {
+				return err
+			}
+			fromUser, err = loadLockedMember(tx, g.ID, from.User.ID)
+			if err != nil {
+				return err
+			}
+		}
+
+		movedXp = uint64(fromUser.XP)
+		fromUser.XP = xppoint.XP(0)
+		fromUser.LastNotifiedLevel = nil
+		if err := updateMemberLevelFields(tx, fromUser, "xp", "last_notified_level"); err != nil {
 			return err
 		}
 
-		var err error
-		if toUser, err = addXp(c.Ctx(), movedXp, event.Client(), toUser, g, event.Channel().ID(), to.EffectiveName(), true, tx); err != nil {
+		before, after := applyXpToMember(toUser, movedXp, true, time.Now())
+		if err := updateMemberLevelFields(tx, toUser, "xp", "last_xp", "message_count", "last_notified_level"); err != nil {
 			return err
+		}
+		if before < after {
+			dispatch = &levelUpDispatch{
+				guildID:   g.ID,
+				userID:    toUser.UserID,
+				channelID: event.Channel().ID(),
+				username:  to.EffectiveName(),
+				before:    before,
+				after:     after,
+				xp:        toUser.XP,
+			}
 		}
 		return nil
-	}); err != nil {
-		return errors.NewError(err)
+	})
+	unlock()
+	if txErr != nil {
+		return errors.NewError(txErr)
+	}
+
+	if dispatch != nil {
+		newNotified, err := dispatchLevelUp(c.GormDB(), event.Client(), g, dispatch)
+		if newNotified != nil {
+			toUser.LastNotifiedLevel = newNotified
+		}
+		if err != nil {
+			slog.Error("XP移動後のレベルアップ処理に失敗", slog.Any("err", err), slog.Any("guild_id", g.ID), slog.Any("user_id", toUser.UserID))
+		}
 	}
 
 	fromIndex, err := memberRankIndex(c.GormDB(), g.ID, fromUser)
@@ -530,12 +580,10 @@ func importMee6Handler(c *components.Components, event *events.ApplicationComman
 			if dm == nil || dm.User.Bot || dm.User.System {
 				continue
 			}
-			m, err := c.MemberCreate(c.Ctx(), dm.User, *event.GuildID())
-			if err != nil {
+			if _, err := c.MemberCreate(c.Ctx(), dm.User, *event.GuildID()); err != nil {
 				return errors.NewError(err)
 			}
-			m.XP = xppoint.XP(player.Xp)
-			if err := c.GormDB().Save(m).Error; err != nil {
+			if err := setMemberXP(c.GormDB(), *event.GuildID(), dm.User.ID, xppoint.XP(player.Xp)); err != nil {
 				return errors.NewError(err)
 			}
 			importedCount++
@@ -555,18 +603,27 @@ func importMee6Handler(c *components.Components, event *events.ApplicationComman
 
 func resetHandler(c *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
 	target := event.SlashCommandInteractionData().Member("target")
-	unlock := lockMemberSync(*event.GuildID(), target.User.ID)
-	defer unlock()
-	m, err := c.MemberCreate(c.Ctx(), target.User, *event.GuildID())
-	if err != nil {
+	unlockSync := lockMemberSync(*event.GuildID(), target.User.ID)
+	if _, err := c.MemberCreate(c.Ctx(), target.User, *event.GuildID()); err != nil {
+		unlockSync()
 		return errors.NewError(err)
 	}
-	now := time.Now()
-	m.XP = xppoint.XP(0)
-	m.LastNotifiedLevel = nil
-	m.SearchSyncedAt = &now
-	if err := c.GormDB().Save(m).Error; err != nil {
-		return errors.NewError(err)
+	unlockWrite := lockMembersForSQLite(c.GormDB(), *event.GuildID(), target.User.ID)
+	txErr := c.GormDB().Transaction(func(tx *gorm.DB) error {
+		locked, err := loadLockedMember(tx, *event.GuildID(), target.User.ID)
+		if err != nil {
+			return err
+		}
+		now := time.Now()
+		locked.XP = xppoint.XP(0)
+		locked.LastNotifiedLevel = nil
+		locked.SearchSyncedAt = &now
+		return updateMemberLevelFields(tx, locked, "xp", "last_notified_level", "search_synced_at")
+	})
+	unlockWrite()
+	unlockSync()
+	if txErr != nil {
+		return errors.NewError(txErr)
 	}
 
 	content := i18n.TranslateText(event.Locale(), "components.level.reset.message",
