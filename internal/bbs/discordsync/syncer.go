@@ -318,11 +318,27 @@ func (s *Syncer) RefreshGuildBoardGuides(ctx context.Context, client *bot.Client
 		slog.Warn("bbs failed to list guild mounts for locale refresh", "guild_id", guildID, "err", err)
 		return
 	}
+	activeMounts := make([]bbs.BoardMount, 0, len(mounts))
 	for _, m := range mounts {
-		if !m.Active {
+		if m.Active {
+			activeMounts = append(activeMounts, m)
+		}
+	}
+	if len(activeMounts) == 0 {
+		return
+	}
+	boardsByID, err := s.Service.GetBoardsByMounts(ctx, activeMounts)
+	if err != nil {
+		slog.Warn("bbs failed to resolve boards for locale refresh", "guild_id", guildID, "err", err)
+		return
+	}
+	for _, m := range activeMounts {
+		b, ok := boardsByID[m.BoardID]
+		if !ok {
 			continue
 		}
-		s.RefreshBoardGuide(ctx, client, guildID, m.BoardID, fallbackLocale)
+		cp := b
+		s.refreshBoardGuide(ctx, client, guildID, m.BoardID, fallbackLocale, &cp)
 	}
 }
 
@@ -1528,6 +1544,10 @@ func (s *Syncer) HandleThreadDelete(ctx context.Context, threadID snowflake.ID) 
 // RefreshBoardGuide serializes board guide edits against repositionBoardTextGuide under the channel mutex
 // and reloads the latest board rules and guide message/post IDs before updating Discord.
 func (s *Syncer) RefreshBoardGuide(ctx context.Context, client *bot.Client, guildID snowflake.ID, boardID uuid.UUID, fallbackLocale discord.Locale) {
+	s.refreshBoardGuide(ctx, client, guildID, boardID, fallbackLocale, nil)
+}
+
+func (s *Syncer) refreshBoardGuide(ctx context.Context, client *bot.Client, guildID snowflake.ID, boardID uuid.UUID, fallbackLocale discord.Locale, preloaded *bbs.Board) {
 	if client == nil {
 		return
 	}
@@ -1542,9 +1562,14 @@ func (s *Syncer) RefreshBoardGuide(ctx context.Context, client *bot.Client, guil
 	if err != nil || !latestMount.Active {
 		return
 	}
-	latestBoard, err := s.Service.GetBoard(ctx, boardID)
-	if err != nil {
-		return
+	var latestBoard *bbs.Board
+	if preloaded != nil && (latestMount.ProviderKey == "" || preloaded.ProviderKey == latestMount.ProviderKey) {
+		latestBoard = preloaded
+	} else {
+		latestBoard, err = s.Service.GetBoardByProvider(ctx, latestMount.ProviderKey, boardID)
+		if err != nil {
+			return
+		}
 	}
 	mLoc := s.resolveMountLocaleWithFallback(ctx, client, *latestMount, fallbackLocale)
 	if latestMount.Locale != string(mLoc) {
