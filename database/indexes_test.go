@@ -449,7 +449,7 @@ func TestHotQueries_ExplainQueryPlan(t *testing.T) {
 			table:          "role_panel_edits",
 			sql:            "SELECT * FROM role_panel_edits WHERE channel_id = ?",
 			args:           []any{channelID},
-			allowedIndexes: []string{"idx_role_panel_edits_channel_id"},
+			allowedIndexes: []string{"idx_role_panel_edits_channel_id", "idx_role_panel_edits_channel_emoji_author"},
 		},
 		{
 			name:           "2_role_panel_placeds_by_channel_message",
@@ -894,7 +894,7 @@ func TestHotQueries_MySQLExplain(t *testing.T) {
 			table:          "role_panel_edits",
 			sql:            "SELECT * FROM role_panel_edits WHERE channel_id = ?",
 			args:           []any{channelID},
-			allowedIndexes: []string{"idx_role_panel_edits_channel_id"},
+			allowedIndexes: []string{"idx_role_panel_edits_channel_id", "idx_role_panel_edits_channel_emoji_author"},
 		},
 		{
 			name:           "2_role_panel_placeds_by_channel_message",

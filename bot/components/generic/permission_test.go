@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/disgoorg/disgo/bot"
@@ -532,5 +533,321 @@ func TestCheckEventPermission_MultiPermissionORSemantics(t *testing.T) {
 		generic.PermissionDefaultString("level.rank"),
 	}, 0) {
 		t.Errorf("expected OR check to deny when all permissions are explicitly denied on member")
+	}
+}
+
+func (env *permissionTestEnv) newEventWithPerms(guildID, userID snowflake.ID, roleIDs []snowflake.ID, dPerm discord.Permissions) generic.PermCheckEvent {
+	user := discord.User{
+		ID:       userID,
+		Username: "tester",
+	}
+	member := &discord.ResolvedMember{
+		Member: discord.Member{
+			GuildID: guildID,
+			User:    user,
+			RoleIDs: roleIDs,
+		},
+		Permissions: dPerm,
+	}
+	gid := guildID
+	return testPermCheckEvent{
+		member:  member,
+		guildID: &gid,
+		user:    user,
+		client:  env.client,
+	}
+}
+
+func registerPermissionQueryCounter(t *testing.T, gdb *gorm.DB) (*atomic.Int64, *atomic.Int64, *atomic.Int64) {
+	t.Helper()
+	var total, guilds, members atomic.Int64
+	if err := gdb.Callback().Query().Before("gorm:query").Register("test:perm_query_counter", func(db *gorm.DB) {
+		total.Add(1)
+		if db.Statement != nil {
+			switch db.Statement.Table {
+			case "guilds":
+				guilds.Add(1)
+			case "members":
+				members.Add(1)
+			}
+		}
+	}); err != nil {
+		t.Fatalf("failed to register query counter: %v", err)
+	}
+	return &total, &guilds, &members
+}
+
+func TestPermissionEvaluator_DebugUserAndNilGuildZeroQueries(t *testing.T) {
+	env := newPermissionTestEnv(t)
+	total, _, _ := registerPermissionQueryCounter(t, env.db)
+
+	debugUserID := snowflake.ID(9999)
+	debugComp := components.New(env.ctx, components.Config{
+		Debug: components.ConfigDebug{
+			DebugUsers: []snowflake.ID{debugUserID},
+		},
+	}, &database.DB{DB: env.db})
+
+	guildID := snowflake.ID(1100)
+	permA := generic.PermissionString("setting.view")
+	permB := generic.PermissionString("setting.locale")
+
+	// Debug user short-circuits with 0 DB queries.
+	debugEvent := env.newEvent(guildID, debugUserID, nil)
+	debugEval := generic.NewPermissionEvaluator(env.ctx, debugEvent, debugComp, discord.PermissionManageGuild)
+	if !debugEval.Allows(permA) || !debugEval.AllowsAny([]generic.Permission{permA, permB}) {
+		t.Fatalf("expected debug user to be allowed")
+	}
+	if !generic.CheckEventPermission(env.ctx, debugEvent, debugComp, []generic.Permission{permA, permB}, discord.PermissionManageGuild) {
+		t.Fatalf("expected CheckEventPermission to allow debug user")
+	}
+	if got := total.Load(); got != 0 {
+		t.Fatalf("expected 0 DB queries for debug user, got %d", got)
+	}
+
+	// Nil guild ID (DM event) short-circuits with 0 DB queries.
+	dmEvent := testPermCheckEvent{
+		user:   discord.User{ID: snowflake.ID(8888), Username: "dmuser"},
+		client: env.client,
+	}
+	dmEval := generic.NewPermissionEvaluator(env.ctx, dmEvent, env.c, discord.PermissionManageGuild)
+	if !dmEval.Allows(permA) || !dmEval.AllowsAny([]generic.Permission{permA, permB}) {
+		t.Fatalf("expected nil GuildID event to be allowed")
+	}
+	if !generic.CheckEventPermission(env.ctx, dmEvent, env.c, []generic.Permission{permA, permB}, discord.PermissionManageGuild) {
+		t.Fatalf("expected CheckEventPermission to allow nil GuildID event")
+	}
+	if got := total.Load(); got != 0 {
+		t.Fatalf("expected 0 DB queries for nil GuildID event, got %d", got)
+	}
+}
+
+func TestPermissionEvaluator_ParityWithCheckEventPermission(t *testing.T) {
+	env := newPermissionTestEnv(t)
+
+	guildID := snowflake.ID(1200)
+	lowRoleID := snowflake.ID(2201)
+	highRoleID := snowflake.ID(2202)
+	delegatedUserID := snowflake.ID(3201)
+	overrideUserID := snowflake.ID(3202)
+	adminPartialDenyID := snowflake.ID(3203)
+	adminFullDenyID := snowflake.ID(3204)
+	adminNoRowID := snowflake.ID(3205)
+
+	var everyonePerm permissions.Permission
+	everyonePerm.Set("currency.give", false)
+
+	var lowRolePerm permissions.Permission
+	lowRolePerm.Set("play.fx", true)
+	lowRolePerm.Set("setting.up.message", true)
+
+	var highRolePerm permissions.Permission
+	highRolePerm.Set("play.fx", false)
+
+	env.seedGuild(t, guildID, map[snowflake.ID]permissions.Permission{
+		guildID:    everyonePerm,
+		lowRoleID:  lowRolePerm,
+		highRoleID: highRolePerm,
+	},
+		discord.Role{ID: lowRoleID, GuildID: guildID, Name: "low", Position: 1},
+		discord.Role{ID: highRoleID, GuildID: guildID, Name: "high", Position: 5},
+	)
+
+	// Delegated user with empty member row.
+	env.seedMember(t, guildID, delegatedUserID, permissions.Permission{})
+
+	// User with explicit member allow (overrides high role deny) and explicit member deny (overrides role allow & default).
+	var overridePerm permissions.Permission
+	overridePerm.Set("play.fx", true)
+	overridePerm.Set("setting.up.message", false)
+	overridePerm.Set("level.rank", false)
+	env.seedMember(t, guildID, overrideUserID, overridePerm)
+
+	// Guild manager with partial explicit member denial (setting.view disabled, others unset).
+	var partialDeny permissions.Permission
+	partialDeny.Set("setting.view", false)
+	env.seedMember(t, guildID, adminPartialDenyID, partialDeny)
+
+	// Guild manager with full explicit denial of all checked permissions.
+	var fullDeny permissions.Permission
+	fullDeny.Set("setting.view", false)
+	fullDeny.Set("setting.locale", false)
+	env.seedMember(t, guildID, adminFullDenyID, fullDeny)
+
+	cases := []struct {
+		name  string
+		event generic.PermCheckEvent
+		dPerm discord.Permissions
+		perms []generic.Permission
+		want  bool
+	}{
+		{
+			name:  "role precedence deny overrides lower allow",
+			event: env.newEvent(guildID, delegatedUserID, []snowflake.ID{lowRoleID, highRoleID}),
+			perms: []generic.Permission{generic.PermissionDefaultString("play.fx")},
+			want:  false,
+		},
+		{
+			name:  "role allow grants late-listed permission",
+			event: env.newEvent(guildID, delegatedUserID, []snowflake.ID{lowRoleID, highRoleID}),
+			perms: []generic.Permission{generic.PermissionString("setting.view"), generic.PermissionString("setting.up.message")},
+			want:  true,
+		},
+		{
+			name:  "default fallback enabled when unset",
+			event: env.newEvent(guildID, delegatedUserID, nil),
+			perms: []generic.Permission{generic.PermissionDefaultString("level.rank")},
+			want:  true,
+		},
+		{
+			name:  "default fallback disabled when unset",
+			event: env.newEvent(guildID, delegatedUserID, nil),
+			perms: []generic.Permission{generic.PermissionString("bet.admin")},
+			want:  false,
+		},
+		{
+			name:  "everyone denial blocks default enabled",
+			event: env.newEvent(guildID, delegatedUserID, nil),
+			perms: []generic.Permission{generic.PermissionDefaultString("currency.give")},
+			want:  false,
+		},
+		{
+			name:  "PR277 explicit member allow overrides role deny",
+			event: env.newEvent(guildID, overrideUserID, []snowflake.ID{lowRoleID, highRoleID}),
+			perms: []generic.Permission{generic.PermissionDefaultString("play.fx")},
+			want:  true,
+		},
+		{
+			name:  "PR277 explicit member deny overrides role allow without falling through",
+			event: env.newEvent(guildID, overrideUserID, []snowflake.ID{lowRoleID}),
+			perms: []generic.Permission{generic.PermissionString("setting.up.message")},
+			want:  false,
+		},
+		{
+			name:  "PR277 explicit member deny overrides default enabled",
+			event: env.newEvent(guildID, overrideUserID, []snowflake.ID{lowRoleID}),
+			perms: []generic.Permission{generic.PermissionDefaultString("level.rank")},
+			want:  false,
+		},
+		{
+			name:  "PR277 multi-perm OR allows when one denied and another explicitly allowed",
+			event: env.newEvent(guildID, overrideUserID, []snowflake.ID{lowRoleID, highRoleID}),
+			perms: []generic.Permission{generic.PermissionString("setting.up.message"), generic.PermissionDefaultString("play.fx")},
+			want:  true,
+		},
+		{
+			name:  "dPerm admin with partial denial is denied for the single disabled perm",
+			event: env.newEventWithPerms(guildID, adminPartialDenyID, nil, discord.PermissionManageGuild),
+			dPerm: discord.PermissionManageGuild,
+			perms: []generic.Permission{generic.PermissionString("setting.view")},
+			want:  false,
+		},
+		{
+			name:  "dPerm admin with partial denial is allowed when another perm in slice is not disabled",
+			event: env.newEventWithPerms(guildID, adminPartialDenyID, nil, discord.PermissionManageGuild),
+			dPerm: discord.PermissionManageGuild,
+			perms: []generic.Permission{generic.PermissionString("setting.view"), generic.PermissionString("setting.locale")},
+			want:  true,
+		},
+		{
+			name:  "dPerm admin with full denial is denied when all perms in slice are disabled",
+			event: env.newEventWithPerms(guildID, adminFullDenyID, nil, discord.PermissionManageGuild),
+			dPerm: discord.PermissionManageGuild,
+			perms: []generic.Permission{generic.PermissionString("setting.view"), generic.PermissionString("setting.locale")},
+			want:  false,
+		},
+		{
+			name:  "dPerm admin without member row is allowed",
+			event: env.newEventWithPerms(guildID, adminNoRowID, nil, discord.PermissionManageGuild),
+			dPerm: discord.PermissionManageGuild,
+			perms: []generic.Permission{generic.PermissionString("setting.view")},
+			want:  true,
+		},
+		{
+			name:  "empty permission slice is allowed",
+			event: env.newEvent(guildID, delegatedUserID, nil),
+			perms: nil,
+			want:  true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			eval := generic.NewPermissionEvaluator(env.ctx, tc.event, env.c, tc.dPerm)
+			gotEval := eval.AllowsAny(tc.perms)
+			gotCheck := generic.CheckEventPermission(env.ctx, tc.event, env.c, tc.perms, tc.dPerm)
+
+			if gotEval != tc.want {
+				t.Errorf("AllowsAny() = %v, want %v", gotEval, tc.want)
+			}
+			if gotCheck != tc.want {
+				t.Errorf("CheckEventPermission() = %v, want %v", gotCheck, tc.want)
+			}
+			if gotEval != gotCheck {
+				t.Errorf("evaluator (%v) diverged from CheckEventPermission (%v)", gotEval, gotCheck)
+			}
+			if len(tc.perms) == 1 {
+				if gotSingle := eval.Allows(tc.perms[0]); gotSingle != tc.want {
+					t.Errorf("Allows() = %v, want %v", gotSingle, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestPermissionEvaluator_SingleLoadPerRequest(t *testing.T) {
+	env := newPermissionTestEnv(t)
+
+	guildID := snowflake.ID(1300)
+	roleID := snowflake.ID(2301)
+	userID := snowflake.ID(3301)
+
+	var rolePerm permissions.Permission
+	rolePerm.Set("setting.up.message", true)
+
+	env.seedGuild(t, guildID, map[snowflake.ID]permissions.Permission{
+		roleID: rolePerm,
+	}, discord.Role{
+		ID:       roleID,
+		GuildID:  guildID,
+		Name:     "up-editor",
+		Position: 2,
+	})
+	env.seedMember(t, guildID, userID, permissions.Permission{})
+
+	total, guilds, members := registerPermissionQueryCounter(t, env.db)
+	event := env.newEvent(guildID, userID, []snowflake.ID{roleID})
+	eval := generic.NewPermissionEvaluator(env.ctx, event, env.c, discord.PermissionManageGuild)
+
+	perms := []generic.Permission{
+		generic.PermissionString("setting.view"),
+		generic.PermissionString("setting.locale"),
+		generic.PermissionString("setting.leveling.toggle"),
+		generic.PermissionString("setting.bump.toggle"),
+		generic.PermissionString("setting.up.message"),
+	}
+
+	if !eval.AllowsAny(perms) {
+		t.Fatalf("expected AllowsAny to return true")
+	}
+	if eval.Allows(generic.PermissionString("setting.view")) {
+		t.Fatalf("expected setting.view to be false")
+	}
+	if !eval.Allows(generic.PermissionString("setting.up.message")) {
+		t.Fatalf("expected setting.up.message to be true")
+	}
+
+	g1, err := eval.Guild()
+	if err != nil || g1 == nil || g1.ID != guildID {
+		t.Fatalf("expected Guild() to return guild %d, got g=%v err=%v", guildID, g1, err)
+	}
+	g2, err := eval.Guild()
+	if err != nil || g2 != g1 {
+		t.Fatalf("expected repeated Guild() call to return cached pointer")
+	}
+
+	if total.Load() != 2 || guilds.Load() != 1 || members.Load() != 1 {
+		t.Fatalf("expected exactly 2 queries (1 guilds, 1 members), got total=%d guilds=%d members=%d",
+			total.Load(), guilds.Load(), members.Load())
 	}
 }

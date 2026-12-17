@@ -15,10 +15,10 @@ type WordSuffix struct {
 	Suffix  string    `gorm:"not null"`
 	Expired *time.Time
 
-	GuildID *snowflake.ID `gorm:"type:bigint(20);index"`
+	GuildID *snowflake.ID `gorm:"type:bigint(20);index;index:idx_word_suffixes_owner_guild,priority:2"`
 	Guild   *Guild        `gorm:"foreignKey:GuildID"`
 
-	OwnerID snowflake.ID `gorm:"type:bigint(20);not null;index"`
+	OwnerID snowflake.ID `gorm:"type:bigint(20);not null;index:idx_word_suffixes_owner_guild,priority:1"`
 	Owner   User         `gorm:"foreignKey:OwnerID"`
 
 	Rule string `gorm:"default:'webhook'"` // webhook, warn, delete
