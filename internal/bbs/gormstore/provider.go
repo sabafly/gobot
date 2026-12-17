@@ -171,12 +171,45 @@ func (p *Provider) DeleteCategory(ctx context.Context, id uuid.UUID) error {
 
 // --- BoardProvider ---
 
+var _ bbs.BatchBoardProvider = (*Provider)(nil)
+
 func (p *Provider) GetBoard(ctx context.Context, id uuid.UUID) (*bbs.Board, error) {
 	var row BBSBoard
 	if err := p.session(ctx).Where("id = ?", id).First(&row).Error; err != nil {
 		return nil, mapErr(err)
 	}
 	return toDomainBoard(&row), nil
+}
+
+func (p *Provider) GetBoards(ctx context.Context, ids []uuid.UUID) (map[uuid.UUID]bbs.Board, error) {
+	out := make(map[uuid.UUID]bbs.Board)
+	if len(ids) == 0 {
+		return out, nil
+	}
+	unique := make([]uuid.UUID, 0, len(ids))
+	seen := make(map[uuid.UUID]struct{}, len(ids))
+	for _, id := range ids {
+		if id == uuid.Nil {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return out, nil
+	}
+	var rows []BBSBoard
+	if err := p.session(ctx).Where("id IN ?", unique).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	for i := range rows {
+		b := *toDomainBoard(&rows[i])
+		out[b.ID] = b
+	}
+	return out, nil
 }
 
 func (p *Provider) ListBoards(ctx context.Context, filter bbs.BoardFilter) ([]bbs.Board, error) {
@@ -840,6 +873,7 @@ func (p *Provider) CreateThreadAndPostMirror(ctx context.Context, threadMirror *
 		ThreadMirrorID:   postMirror.ThreadMirrorID,
 		GuildID:          postMirror.GuildID,
 		DiscordMessageID: postMirror.DiscordMessageID,
+		AboneSynced:      postMirror.AboneSynced,
 		CreatedAt:        postMirror.CreatedAt,
 	}
 	return p.session(ctx).Transaction(func(tx *gorm.DB) error {
@@ -1017,6 +1051,7 @@ func (p *Provider) CreatePostMirror(ctx context.Context, mirror *bbs.PostMirror)
 		ThreadMirrorID:   mirror.ThreadMirrorID,
 		GuildID:          mirror.GuildID,
 		DiscordMessageID: mirror.DiscordMessageID,
+		AboneSynced:      mirror.AboneSynced,
 		CreatedAt:        mirror.CreatedAt,
 	}
 	return p.session(ctx).Create(&row).Error
@@ -1147,6 +1182,12 @@ func (p *Provider) ListPostMirrorsByPost(ctx context.Context, postID uuid.UUID) 
 		out[i] = *toDomainPostMirror(&rows[i])
 	}
 	return out, nil
+}
+
+func (p *Provider) MarkPostMirrorAboneSynced(ctx context.Context, id uuid.UUID) error {
+	return p.session(ctx).Model(&BBSPostMirror{}).
+		Where("id = ? AND abone_synced = ?", id, false).
+		Update("abone_synced", true).Error
 }
 
 // --- Store: PostReference ---
@@ -1568,6 +1609,7 @@ func toDomainPostMirror(r *BBSPostMirror) *bbs.PostMirror {
 		ThreadMirrorID:   r.ThreadMirrorID,
 		GuildID:          r.GuildID,
 		DiscordMessageID: r.DiscordMessageID,
+		AboneSynced:      r.AboneSynced,
 		CreatedAt:        r.CreatedAt,
 	}
 }

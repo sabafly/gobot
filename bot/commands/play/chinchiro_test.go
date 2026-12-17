@@ -335,6 +335,365 @@ func TestChinchiro_HostRotation(t *testing.T) {
 	}
 }
 
+func TestChinchiro_NextRoundEscrowInsufficientKidPoints(t *testing.T) {
+	t.Run("2-player pinzoro wipeout commits payout and finishes cleanly", func(t *testing.T) {
+		gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+		if err != nil {
+			t.Fatalf("failed to open sqlite DB: %v", err)
+		}
+
+		for _, model := range []any{&models.User{}, &models.Guild{}, &models.Currency{}, &models.CurrencyConfig{}, &models.ChinchiroSession{}, &models.ChinchiroPlayer{}, &models.CurrencySeason{}, &models.CurrencySeasonUser{}} {
+			if err := createSQLiteTable(gdb, model); err != nil {
+				t.Fatalf("failed to create table for %T: %v", model, err)
+			}
+		}
+
+		dbWrapper := &database.DB{DB: gdb}
+		c := components.New(context.Background(), components.Config{}, dbWrapper)
+
+		guildID := snowflake.ID(9999)
+		hostID := snowflake.ID(1111)
+		kidID := snowflake.ID(2222)
+		bet := int64(100)
+		maxLiability := bet * 5 * 1 // 500
+
+		_ = gdb.Create(&models.Guild{ID: guildID})
+		_ = gdb.Create(&models.User{ID: hostID})
+		_ = gdb.Create(&models.User{ID: kidID})
+		_ = gdb.Create(&models.Currency{UserID: hostID, GuildID: guildID, Points: 500})
+		_ = gdb.Create(&models.Currency{UserID: kidID, GuildID: guildID, Points: 600})
+
+		session := &models.ChinchiroSession{
+			ID:               uuid.New(),
+			GuildID:          guildID,
+			HostUserID:       hostID,
+			Bet:              bet,
+			State:            models.ChinchiroStateKidsRolling,
+			HostDices:        "2,2,4",
+			HostPoint:        4,
+			CurrentHostIndex: 0,
+		}
+
+		err = gdb.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Create(session).Error; err != nil {
+				return err
+			}
+			if err := tx.Create(&models.ChinchiroPlayer{SessionID: session.ID, UserID: hostID, IsHost: true}).Error; err != nil {
+				return err
+			}
+			// Kid rolled Pinzoro (1-1-1, score 30)
+			if err := tx.Create(&models.ChinchiroPlayer{SessionID: session.ID, UserID: kidID, IsHost: false, Dices: "1,1,1", Point: 30}).Error; err != nil {
+				return err
+			}
+			// Deduct round 1 escrow: host 500 -> 0, kid 600 -> 500
+			if err := currency.DeductPointTx(tx, hostID, guildID, maxLiability); err != nil {
+				return err
+			}
+			return currency.DeductPointTx(tx, kidID, guildID, bet)
+		})
+		if err != nil {
+			t.Fatalf("failed to setup session: %v", err)
+		}
+
+		// Settle round 1 and advance to next round in a single transaction
+		var messages []string
+		var finished bool
+		err = gdb.Transaction(func(tx *gorm.DB) error {
+			var dbSession models.ChinchiroSession
+			if err := tx.Preload("Players").Where("id = ?", session.ID).First(&dbSession).Error; err != nil {
+				return err
+			}
+			if err := resolveChinchiroNormalResults(tx, &dbSession); err != nil {
+				return err
+			}
+			msgs, fin, err := advanceToNextRoundOrFinishTx(c, tx, &dbSession, true)
+			if err != nil {
+				return err
+			}
+			messages = msgs
+			finished = fin
+			return tx.Save(&dbSession).Error
+		})
+		if err != nil {
+			t.Fatalf("expected clean finish without rollback, got error: %v", err)
+		}
+		if !finished {
+			t.Errorf("expected session to be finished, got finished=false")
+		}
+		if len(messages) < 2 {
+			t.Errorf("expected round summary and insufficient-points finish notice, got %d messages", len(messages))
+		}
+
+		var dbSession models.ChinchiroSession
+		if err := gdb.Where("id = ?", session.ID).First(&dbSession).Error; err != nil {
+			t.Fatalf("failed to fetch session: %v", err)
+		}
+		if dbSession.State != models.ChinchiroStateFinished {
+			t.Errorf("expected session state FINISHED, got %s", dbSession.State)
+		}
+
+		// Verify settled round 1 payouts stayed committed:
+		// Host lost 500 (500 -> 0), Kid won 500 (600 -> 1100)
+		var hostCur, kidCur models.Currency
+		_ = gdb.Where("user_id = ? AND guild_id = ?", hostID, guildID).First(&hostCur)
+		_ = gdb.Where("user_id = ? AND guild_id = ?", kidID, guildID).First(&kidCur)
+		if hostCur.Points != 0 {
+			t.Errorf("Host points = %d, want 0", hostCur.Points)
+		}
+		if kidCur.Points != 1100 {
+			t.Errorf("Kid points = %d, want 1100", kidCur.Points)
+		}
+	})
+
+	t.Run("3-player underfunded kid commits payout and finishes cleanly", func(t *testing.T) {
+		gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+		if err != nil {
+			t.Fatalf("failed to open sqlite DB: %v", err)
+		}
+
+		for _, model := range []any{&models.User{}, &models.Guild{}, &models.Currency{}, &models.CurrencyConfig{}, &models.ChinchiroSession{}, &models.ChinchiroPlayer{}, &models.CurrencySeason{}, &models.CurrencySeasonUser{}} {
+			if err := createSQLiteTable(gdb, model); err != nil {
+				t.Fatalf("failed to create table for %T: %v", model, err)
+			}
+		}
+
+		dbWrapper := &database.DB{DB: gdb}
+		c := components.New(context.Background(), components.Config{}, dbWrapper)
+
+		guildID := snowflake.ID(9999)
+		hostID := snowflake.ID(1111)
+		kid1ID := snowflake.ID(2222)
+		kid2ID := snowflake.ID(3333)
+		bet := int64(100)
+		maxLiability := bet * 5 * 2 // 1000
+
+		_ = gdb.Create(&models.Guild{ID: guildID})
+		_ = gdb.Create(&models.User{ID: hostID})
+		_ = gdb.Create(&models.User{ID: kid1ID})
+		_ = gdb.Create(&models.User{ID: kid2ID})
+		_ = gdb.Create(&models.Currency{UserID: hostID, GuildID: guildID, Points: 2000})
+		_ = gdb.Create(&models.Currency{UserID: kid1ID, GuildID: guildID, Points: 100})
+		_ = gdb.Create(&models.Currency{UserID: kid2ID, GuildID: guildID, Points: 2000})
+
+		session := &models.ChinchiroSession{
+			ID:               uuid.New(),
+			GuildID:          guildID,
+			HostUserID:       hostID,
+			Bet:              bet,
+			State:            models.ChinchiroStateKidsRolling,
+			HostDices:        "2,2,5",
+			HostPoint:        5,
+			CurrentHostIndex: 0,
+		}
+
+		err = gdb.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Create(session).Error; err != nil {
+				return err
+			}
+			if err := tx.Create(&models.ChinchiroPlayer{SessionID: session.ID, UserID: hostID, IsHost: true}).Error; err != nil {
+				return err
+			}
+			// Kid 1 loses (point 2 < 5), ending at 0pt
+			if err := tx.Create(&models.ChinchiroPlayer{SessionID: session.ID, UserID: kid1ID, IsHost: false, Dices: "3,3,2", Point: 2}).Error; err != nil {
+				return err
+			}
+			// Kid 2 wins (point 6 > 5), ending at 2100pt
+			if err := tx.Create(&models.ChinchiroPlayer{SessionID: session.ID, UserID: kid2ID, IsHost: false, Dices: "3,3,6", Point: 6}).Error; err != nil {
+				return err
+			}
+			// Deduct round 1 escrow: host 2000 -> 1000, kid1 100 -> 0, kid2 2000 -> 1900
+			if err := currency.DeductPointTx(tx, hostID, guildID, maxLiability); err != nil {
+				return err
+			}
+			if err := currency.DeductPointTx(tx, kid1ID, guildID, bet); err != nil {
+				return err
+			}
+			return currency.DeductPointTx(tx, kid2ID, guildID, bet)
+		})
+		if err != nil {
+			t.Fatalf("failed to setup session: %v", err)
+		}
+
+		var messages []string
+		var finished bool
+		err = gdb.Transaction(func(tx *gorm.DB) error {
+			var dbSession models.ChinchiroSession
+			if err := tx.Preload("Players").Where("id = ?", session.ID).First(&dbSession).Error; err != nil {
+				return err
+			}
+			if err := resolveChinchiroNormalResults(tx, &dbSession); err != nil {
+				return err
+			}
+			msgs, fin, err := advanceToNextRoundOrFinishTx(c, tx, &dbSession, true)
+			if err != nil {
+				return err
+			}
+			messages = msgs
+			finished = fin
+			return tx.Save(&dbSession).Error
+		})
+		if err != nil {
+			t.Fatalf("expected clean finish without rollback, got error: %v", err)
+		}
+		if !finished {
+			t.Errorf("expected session to be finished, got finished=false")
+		}
+		// Expect round summary + kid1 host skip + insufficient kid points finish notice
+		if len(messages) < 3 {
+			t.Errorf("expected at least 3 messages (summary, host skip, finish notice), got %d", len(messages))
+		}
+
+		var dbSession models.ChinchiroSession
+		if err := gdb.Where("id = ?", session.ID).First(&dbSession).Error; err != nil {
+			t.Fatalf("failed to fetch session: %v", err)
+		}
+		if dbSession.State != models.ChinchiroStateFinished {
+			t.Errorf("expected session state FINISHED, got %s", dbSession.State)
+		}
+
+		// Verify settled round 1 payouts stayed committed:
+		// Host net 0 (2000), Kid1 lost 100 (0), Kid2 won 100 (2100)
+		var hostCur, kid1Cur, kid2Cur models.Currency
+		_ = gdb.Where("user_id = ? AND guild_id = ?", hostID, guildID).First(&hostCur)
+		_ = gdb.Where("user_id = ? AND guild_id = ?", kid1ID, guildID).First(&kid1Cur)
+		_ = gdb.Where("user_id = ? AND guild_id = ?", kid2ID, guildID).First(&kid2Cur)
+		if hostCur.Points != 2000 {
+			t.Errorf("Host points = %d, want 2000", hostCur.Points)
+		}
+		if kid1Cur.Points != 0 {
+			t.Errorf("Kid1 points = %d, want 0", kid1Cur.Points)
+		}
+		if kid2Cur.Points != 2100 {
+			t.Errorf("Kid2 points = %d, want 2100", kid2Cur.Points)
+		}
+	})
+
+	t.Run("savepoint rolls back partial next-round escrow without reverting settled round", func(t *testing.T) {
+		gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+		if err != nil {
+			t.Fatalf("failed to open sqlite DB: %v", err)
+		}
+
+		for _, model := range []any{&models.User{}, &models.Guild{}, &models.Currency{}, &models.CurrencyConfig{}, &models.ChinchiroSession{}, &models.ChinchiroPlayer{}, &models.CurrencySeason{}, &models.CurrencySeasonUser{}} {
+			if err := createSQLiteTable(gdb, model); err != nil {
+				t.Fatalf("failed to create table for %T: %v", model, err)
+			}
+		}
+
+		dbWrapper := &database.DB{DB: gdb}
+		c := components.New(context.Background(), components.Config{}, dbWrapper)
+
+		guildID := snowflake.ID(9999)
+		hostID := snowflake.ID(1111)
+		kidID := snowflake.ID(2222)
+		bet := int64(100)
+		maxLiability := bet * 5 * 1 // 500
+
+		_ = gdb.Create(&models.Guild{ID: guildID})
+		_ = gdb.Create(&models.User{ID: hostID})
+		_ = gdb.Create(&models.User{ID: kidID})
+		_ = gdb.Create(&models.Currency{UserID: hostID, GuildID: guildID, Points: 1000})
+		_ = gdb.Create(&models.Currency{UserID: kidID, GuildID: guildID, Points: 1000})
+
+		session := &models.ChinchiroSession{
+			ID:               uuid.New(),
+			GuildID:          guildID,
+			HostUserID:       hostID,
+			Bet:              bet,
+			State:            models.ChinchiroStateKidsRolling,
+			HostDices:        "2,2,4",
+			HostPoint:        4,
+			CurrentHostIndex: 0,
+		}
+
+		err = gdb.Transaction(func(tx *gorm.DB) error {
+			if err := tx.Create(session).Error; err != nil {
+				return err
+			}
+			if err := tx.Create(&models.ChinchiroPlayer{SessionID: session.ID, UserID: hostID, IsHost: true}).Error; err != nil {
+				return err
+			}
+			// Kid wins 1x (point 5 > 4): after round 1, host = 900, kid = 1100
+			if err := tx.Create(&models.ChinchiroPlayer{SessionID: session.ID, UserID: kidID, IsHost: false, Dices: "2,2,5", Point: 5}).Error; err != nil {
+				return err
+			}
+			if err := currency.DeductPointTx(tx, hostID, guildID, maxLiability); err != nil {
+				return err
+			}
+			return currency.DeductPointTx(tx, kidID, guildID, bet)
+		})
+		if err != nil {
+			t.Fatalf("failed to setup session: %v", err)
+		}
+
+		// Simulate a concurrent balance drop for hostID (the round-2 kid) right after
+		// nextHost (kidID) is deducted inside the savepoint, bypassing the pre-check.
+		var inNextRoundEscrow bool
+		var simulatedDrop bool
+		if err := gdb.Callback().Update().After("gorm:update").Register("test:simulate_concurrent_spend", func(db *gorm.DB) {
+			if !inNextRoundEscrow || simulatedDrop || db.Statement.Table != "currencies" {
+				return
+			}
+			simulatedDrop = true
+			// Drain hostID's balance inside the savepoint so the subsequent kid deduction fails
+			// with currency.ErrInsufficientPoints.
+			_ = db.Session(&gorm.Session{NewDB: true}).Exec(
+				"UPDATE currencies SET points = 0 WHERE user_id = ? AND guild_id = ?", hostID, guildID,
+			).Error
+		}); err != nil {
+			t.Fatalf("failed to register callback: %v", err)
+		}
+
+		var finished bool
+		err = gdb.Transaction(func(tx *gorm.DB) error {
+			var dbSession models.ChinchiroSession
+			if err := tx.Preload("Players").Where("id = ?", session.ID).First(&dbSession).Error; err != nil {
+				return err
+			}
+			if err := resolveChinchiroNormalResults(tx, &dbSession); err != nil {
+				return err
+			}
+			inNextRoundEscrow = true
+			defer func() { inNextRoundEscrow = false }()
+			_, fin, err := advanceToNextRoundOrFinishTx(c, tx, &dbSession, true)
+			if err != nil {
+				return err
+			}
+			finished = fin
+			return tx.Save(&dbSession).Error
+		})
+		if err != nil {
+			t.Fatalf("expected savepoint rollback and clean finish, got error: %v", err)
+		}
+		if !simulatedDrop {
+			t.Fatalf("expected simulated concurrent drop callback to trigger")
+		}
+		if !finished {
+			t.Errorf("expected session to be finished, got finished=false")
+		}
+
+		var dbSession models.ChinchiroSession
+		if err := gdb.Where("id = ?", session.ID).First(&dbSession).Error; err != nil {
+			t.Fatalf("failed to fetch session: %v", err)
+		}
+		if dbSession.State != models.ChinchiroStateFinished {
+			t.Errorf("expected session state FINISHED, got %s", dbSession.State)
+		}
+
+		// Verify round 1 payouts stayed committed AND kidID's 500pt round-2 host deduction was rolled back:
+		// Host = 900 (1000 - 100), Kid = 1100 (1000 + 100)
+		var hostCur, kidCur models.Currency
+		_ = gdb.Where("user_id = ? AND guild_id = ?", hostID, guildID).First(&hostCur)
+		_ = gdb.Where("user_id = ? AND guild_id = ?", kidID, guildID).First(&kidCur)
+		if hostCur.Points != 900 {
+			t.Errorf("Host points = %d, want 900", hostCur.Points)
+		}
+		if kidCur.Points != 1100 {
+			t.Errorf("Kid points = %d, want 1100 (round-2 host deduction must be rolled back)", kidCur.Points)
+		}
+	})
+}
+
 func makeVerifyButtonEvent(t *testing.T, guildID snowflake.ID, userID snowflake.ID, customID string) *events.ComponentInteractionCreate {
 	t.Helper()
 	payload, err := json.Marshal(map[string]any{

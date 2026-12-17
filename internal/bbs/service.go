@@ -513,6 +513,243 @@ func (s *Service) GetBoard(ctx context.Context, boardID uuid.UUID) (*Board, erro
 	return nil, ErrNotFound
 }
 
+const (
+	maxConcurrentBoardProviders = 4
+	maxConcurrentBoardLookups   = 4
+)
+
+// GetBoardByProvider resolves a board directly from the specified provider key,
+// falling back to GetBoard only when providerKey is empty.
+func (s *Service) GetBoardByProvider(ctx context.Context, providerKey string, boardID uuid.UUID) (*Board, error) {
+	if s == nil || s.Registry == nil {
+		return nil, ErrProviderNotFound
+	}
+	if providerKey == "" {
+		return s.GetBoard(ctx, boardID)
+	}
+	p, err := s.Registry.Get(providerKey)
+	if err != nil {
+		return nil, err
+	}
+	b, err := p.GetBoard(ctx, boardID)
+	if err != nil {
+		if p.Key() != s.Registry.DefaultKey() && !errors.Is(err, ErrNotFound) && !errors.Is(err, ErrUnsupportedOperation) {
+			return nil, fmt.Errorf("%w: %w", ErrFederationUnavailable, err)
+		}
+		return nil, err
+	}
+	return b, nil
+}
+
+// GetBoardsByMounts resolves mounted boards grouped by BoardMount.ProviderKey.
+// Default provider lookups run as a single batch when supported, while distinct
+// remote providers execute in bounded parallel with fault isolation.
+func (s *Service) GetBoardsByMounts(ctx context.Context, mounts []BoardMount) (map[uuid.UUID]Board, error) {
+	out := make(map[uuid.UUID]Board)
+	if len(mounts) == 0 {
+		return out, nil
+	}
+	if s == nil || s.Registry == nil {
+		return nil, ErrProviderNotFound
+	}
+
+	defaultKey := s.Registry.DefaultKey()
+	byProvider := make(map[string][]uuid.UUID)
+	seenByProvider := make(map[string]map[uuid.UUID]struct{})
+	var unkeyed []uuid.UUID
+	seenUnkeyed := make(map[uuid.UUID]struct{})
+
+	for _, m := range mounts {
+		if m.BoardID == uuid.Nil {
+			continue
+		}
+		if m.ProviderKey == "" {
+			if _, ok := seenUnkeyed[m.BoardID]; ok {
+				continue
+			}
+			seenUnkeyed[m.BoardID] = struct{}{}
+			unkeyed = append(unkeyed, m.BoardID)
+			continue
+		}
+		seen := seenByProvider[m.ProviderKey]
+		if seen == nil {
+			seen = make(map[uuid.UUID]struct{})
+			seenByProvider[m.ProviderKey] = seen
+		}
+		if _, ok := seen[m.BoardID]; ok {
+			continue
+		}
+		seen[m.BoardID] = struct{}{}
+		byProvider[m.ProviderKey] = append(byProvider[m.ProviderKey], m.BoardID)
+	}
+
+	// Resolve default (native) provider first so local DB errors fail fast.
+	if defaultIDs := byProvider[defaultKey]; len(defaultIDs) > 0 {
+		p, err := s.Registry.Get(defaultKey)
+		if err != nil {
+			return nil, err
+		}
+		boards, err := fetchProviderBoards(ctx, p, defaultIDs, false)
+		if err != nil && !errors.Is(err, ErrUnsupportedOperation) {
+			return nil, err
+		}
+		for id, b := range boards {
+			out[id] = b
+		}
+	}
+
+	// Collect non-default remote provider keys in deterministic order.
+	remoteKeys := make([]string, 0, len(byProvider))
+	for k := range byProvider {
+		if k == defaultKey {
+			continue
+		}
+		remoteKeys = append(remoteKeys, k)
+	}
+	slices.Sort(remoteKeys)
+
+	if len(remoteKeys) > 0 {
+		var (
+			mu  sync.Mutex
+			wg  sync.WaitGroup
+			sem = make(chan struct{}, maxConcurrentBoardProviders)
+		)
+	remoteLoop:
+		for _, provKey := range remoteKeys {
+			ids := byProvider[provKey]
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				break remoteLoop
+			}
+			wg.Add(1)
+			go func(key string, boardIDs []uuid.UUID) {
+				defer wg.Done()
+				defer func() { <-sem }()
+
+				p, err := s.Registry.Get(key)
+				if err != nil {
+					slog.Warn("bbs remote GetBoards skipped: provider not found", "provider", key, "err", err)
+					return
+				}
+				boards, err := fetchProviderBoards(ctx, p, boardIDs, true)
+				if err != nil && !errors.Is(err, ErrUnsupportedOperation) {
+					slog.Warn("bbs remote GetBoards skipped due to error", "provider", p.Key(), "err", err)
+				}
+				if len(boards) == 0 {
+					return
+				}
+				mu.Lock()
+				for id, b := range boards {
+					out[id] = b
+				}
+				mu.Unlock()
+			}(provKey, ids)
+		}
+		wg.Wait()
+	}
+
+	// Fall back to GetBoard only for mounts with an empty ProviderKey.
+	for _, id := range unkeyed {
+		if _, ok := out[id]; ok {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			break
+		}
+		b, err := s.GetBoard(ctx, id)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) || errors.Is(err, ErrUnsupportedOperation) {
+				continue
+			}
+			if errors.Is(err, ErrFederationUnavailable) {
+				slog.Warn("bbs unkeyed GetBoard skipped due to remote error", "board_id", id, "err", err)
+				continue
+			}
+			return nil, err
+		}
+		if b != nil {
+			out[b.ID] = *b
+		}
+	}
+
+	return out, nil
+}
+
+func fetchProviderBoards(ctx context.Context, p Provider, ids []uuid.UUID, isRemote bool) (map[uuid.UUID]Board, error) {
+	if len(ids) == 0 {
+		return make(map[uuid.UUID]Board), nil
+	}
+	if bp, ok := p.(BatchBoardProvider); ok {
+		return bp.GetBoards(ctx, ids)
+	}
+
+	out := make(map[uuid.UUID]Board, len(ids))
+	if !isRemote || len(ids) == 1 {
+		for _, id := range ids {
+			if err := ctx.Err(); err != nil {
+				return out, err
+			}
+			b, err := p.GetBoard(ctx, id)
+			if err != nil {
+				if errors.Is(err, ErrNotFound) || errors.Is(err, ErrUnsupportedOperation) {
+					continue
+				}
+				return out, err
+			}
+			if b != nil {
+				out[b.ID] = *b
+			}
+		}
+		return out, nil
+	}
+
+	var (
+		mu       sync.Mutex
+		wg       sync.WaitGroup
+		sem      = make(chan struct{}, maxConcurrentBoardLookups)
+		firstErr error
+	)
+fetchLoop:
+	for _, id := range ids {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			mu.Lock()
+			if firstErr == nil {
+				firstErr = ctx.Err()
+			}
+			mu.Unlock()
+			break fetchLoop
+		}
+		wg.Add(1)
+		go func(boardID uuid.UUID) {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			b, err := p.GetBoard(ctx, boardID)
+			if err != nil {
+				if errors.Is(err, ErrNotFound) || errors.Is(err, ErrUnsupportedOperation) {
+					return
+				}
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				mu.Unlock()
+				return
+			}
+			if b != nil {
+				mu.Lock()
+				out[b.ID] = *b
+				mu.Unlock()
+			}
+		}(id)
+	}
+	wg.Wait()
+	return out, firstErr
+}
+
 // ListBoards returns boards matching filter across registered providers.
 // Non-default remote providers are fault-isolated so unreachable remotes do not break local listings.
 func (s *Service) ListBoards(ctx context.Context, filter BoardFilter) ([]Board, error) {

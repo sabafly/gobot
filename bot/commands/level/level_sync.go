@@ -30,6 +30,7 @@ import (
 	"github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/snowflake/v2"
+	"gorm.io/gorm"
 
 	"github.com/sabafly/gobot/bot/components"
 	"github.com/sabafly/gobot/database/models"
@@ -155,12 +156,12 @@ func syncMemberFromMessageSearch(
 	if msgCount > updated.MessageCount {
 		updated.MessageCount = msgCount
 	}
-	after := updated.XP.Level()
+	preTxAfter := updated.XP.Level()
 
-	if before < after && len(g.LevelRole) > 0 {
+	if before < preTxAfter && len(g.LevelRole) > 0 {
 		var eligibleLevels []int
 		for lvl := range g.LevelRole {
-			if lvl > 0 && uint64(lvl) > before && uint64(lvl) <= after {
+			if lvl > 0 && uint64(lvl) > before && uint64(lvl) <= preTxAfter {
 				eligibleLevels = append(eligibleLevels, lvl)
 			}
 		}
@@ -178,18 +179,45 @@ func syncMemberFromMessageSearch(
 		}
 	}
 
-	updated.LastNotifiedLevel = &after
-	now := time.Now()
-	updated.SearchSyncedAt = &now
-
-	if err := c.GormDB().Save(&updated).Error; err != nil {
+	var persisted *models.Member
+	unlockWrite := lockMembersForSQLite(c.GormDB(), g.ID, m.UserID)
+	txErr := c.GormDB().Transaction(func(tx *gorm.DB) error {
+		locked, err := loadLockedMember(tx, g.ID, m.UserID)
+		if err != nil {
+			return err
+		}
+		if locked.SearchSyncedAt != nil {
+			persisted = locked
+			return nil
+		}
+		if estimatedXP > locked.XP {
+			locked.XP = estimatedXP
+		}
+		if msgCount > locked.MessageCount {
+			locked.MessageCount = msgCount
+		}
+		notified := preTxAfter
+		if locked.LastNotifiedLevel != nil && *locked.LastNotifiedLevel > notified {
+			notified = *locked.LastNotifiedLevel
+		}
+		locked.LastNotifiedLevel = &notified
+		now := time.Now()
+		locked.SearchSyncedAt = &now
+		if err := updateMemberLevelFields(tx, locked, "xp", "message_count", "last_notified_level", "search_synced_at"); err != nil {
+			return err
+		}
+		persisted = locked
+		return nil
+	})
+	unlockWrite()
+	if txErr != nil {
 		slog.Warn("メッセージ検索による初期化結果の保存に失敗しました",
-			slog.Any("err", err),
+			slog.Any("err", txErr),
 			slog.Any("guild_id", g.ID),
-			slog.Any("user_id", updated.UserID),
+			slog.Any("user_id", m.UserID),
 		)
 		return m
 	}
 
-	return &updated
+	return persisted
 }

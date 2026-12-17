@@ -26,10 +26,12 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"slices"
+	"time"
 
 	"github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
+	"gorm.io/gorm"
 
 	"github.com/sabafly/gobot/bot/commands/currency"
 	"github.com/sabafly/gobot/bot/components"
@@ -104,13 +106,57 @@ func eventHandler(c *components.Components, event bot.Event) errors.Error {
 			}
 		}
 
-		if len(m.LastMessageHashes) >= 10 {
-			m.LastMessageHashes = slices.Delete(m.LastMessageHashes, 0, 1)
-		}
-		m.LastMessageHashes = append(m.LastMessageHashes, hashStr)
+		xpGain := rand.N[uint64](16) + 15
+		var (
+			duplicate bool
+			dispatch  *levelUpDispatch
+		)
+		unlock := lockMembersForSQLite(c.GormDB(), g.ID, m.UserID)
+		txErr := c.GormDB().Transaction(func(tx *gorm.DB) error {
+			locked, err := loadLockedMember(tx, g.ID, m.UserID)
+			if err != nil {
+				return err
+			}
+			if slices.Contains(locked.LastMessageHashes, hashStr) {
+				duplicate = true
+				return nil
+			}
+			if len(locked.LastMessageHashes) >= 10 {
+				locked.LastMessageHashes = slices.Delete(locked.LastMessageHashes, 0, 1)
+			}
+			locked.LastMessageHashes = append(locked.LastMessageHashes, hashStr)
 
-		if _, err = addXp(c.Ctx(), rand.N[uint64](16)+15, event.Client(), m, g, event.ChannelID, event.Message.Author.EffectiveName(), false, c.GormDB()); err != nil {
-			return errors.NewError(err)
+			before, after := applyXpToMember(locked, xpGain, false, time.Now())
+			if err := updateMemberLevelFields(tx, locked,
+				"xp", "last_xp", "message_count", "last_notified_level", "last_message_hashes",
+			); err != nil {
+				return err
+			}
+			if before < after {
+				dispatch = &levelUpDispatch{
+					guildID:   g.ID,
+					userID:    locked.UserID,
+					channelID: event.ChannelID,
+					username:  event.Message.Author.EffectiveName(),
+					before:    before,
+					after:     after,
+					xp:        locked.XP,
+				}
+			}
+			return nil
+		})
+		unlock()
+		if txErr != nil {
+			return errors.NewError(txErr)
+		}
+		if duplicate {
+			return nil
+		}
+
+		if dispatch != nil {
+			if _, err := dispatchLevelUp(c.GormDB(), event.Client(), g, dispatch); err != nil {
+				return errors.NewError(err)
+			}
 		}
 
 		if err := currency.AddCurrency(c, m.UserID, g.ID, rand.Int64N(2)*50); err != nil {

@@ -414,6 +414,7 @@ type PostMirror struct {
 	ThreadMirrorID   uuid.UUID
 	GuildID          snowflake.ID
 	DiscordMessageID snowflake.ID
+	AboneSynced      bool
 	CreatedAt        time.Time
 }
 

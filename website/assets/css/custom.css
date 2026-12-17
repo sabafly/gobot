@@ -69,15 +69,80 @@ html {
   }
 }
 
-/* Reveal fenced code block copy button on keyboard focus with a visible focus ring. */
+/* Reveal fenced code block copy button on keyboard focus. */
 .hextra-code-copy-btn-container:focus-within {
   opacity: 1;
 }
 
 .hextra-code-copy-btn:focus-visible {
   opacity: 1;
-  outline: 2px solid var(--hx-color-primary-500);
+}
+
+/* High-contrast native keyboard focus indicators (WCAG 2.2 SC 1.4.11, 2.4.7, 2.4.13) */
+:root {
+  --gobot-focus-color: var(--hx-color-primary-700, #005dc7);
+  --gobot-focus-halo: #ffffff;
+}
+
+.dark {
+  --gobot-focus-color: var(--hx-color-primary-400, #52baff);
+  --gobot-focus-halo: #111111;
+}
+
+:where(
+  a,
+  button,
+  [role="tab"],
+  [role="menuitem"],
+  [role="menuitemradio"],
+  input,
+  select,
+  textarea,
+  [tabindex="0"]
+):not([class*="hextra-focus-visible"]):focus-visible,
+.hx\:hextra-focus-visible:focus-visible,
+.hextra-search-trigger:focus-visible,
+.hextra-search-input-kbd:focus-visible,
+.hextra-code-copy-btn:focus-visible {
+  outline: 2px solid var(--gobot-focus-color);
   outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--gobot-focus-halo);
+}
+
+.hx\:hextra-focus-visible-inset:focus-visible,
+.hextra-alert-toggle:focus-visible {
+  outline: 2px solid var(--gobot-focus-color);
+  outline-offset: -2px;
+  box-shadow: inset 0 0 0 4px var(--gobot-focus-halo);
+}
+
+@media (forced-colors: active) {
+  :where(
+    a,
+    button,
+    [role="tab"],
+    [role="menuitem"],
+    [role="menuitemradio"],
+    input,
+    select,
+    textarea,
+    [tabindex="0"]
+  ):not([class*="hextra-focus-visible"]):focus-visible,
+  .hx\:hextra-focus-visible:focus-visible,
+  .hextra-search-trigger:focus-visible,
+  .hextra-search-input-kbd:focus-visible,
+  .hextra-code-copy-btn:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+    box-shadow: none;
+  }
+
+  .hx\:hextra-focus-visible-inset:focus-visible,
+  .hextra-alert-toggle:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+    box-shadow: none;
+  }
 }
 
 /* Constrain docs heading width and scale font size on narrow viewports for WCAG 2.2 reflow */
@@ -92,6 +157,29 @@ html {
     font-size: 1.875rem;
     line-height: 2.25rem;
   }
+}
+
+/* Ensure sidebar collapsible buttons meet WCAG 2.2 SC 2.5.8 (24x24px minimum target size). */
+.hextra-sidebar-collapsible-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  min-height: 24px;
+  inset-inline-end: 0.25rem;
+  border-radius: 0.25rem;
+}
+
+.hextra-sidebar-collapsible-button:hover {
+  background-color: color-mix(in oklab, var(--hx-color-gray-800) 5%, transparent);
+}
+
+.dark .hextra-sidebar-collapsible-button:hover {
+  background-color: color-mix(in oklab, var(--hx-color-gray-100) 5%, transparent);
+}
+
+.hextra-sidebar-collapsible-button:hover > svg {
+  background-color: transparent;
 }
 
 /* Keep closed mobile sidebar out of tab order before JS hydration or when scripts fail,
