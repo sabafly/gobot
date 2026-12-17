@@ -875,6 +875,14 @@ func (p *Provider) GetThreadMirrorByMountAndThread(ctx context.Context, mountID,
 	return toDomainThreadMirror(&row), nil
 }
 
+func (p *Provider) GetThreadMirrorByThreadAndGuild(ctx context.Context, threadID uuid.UUID, guildID snowflake.ID) (*bbs.ThreadMirror, error) {
+	var row BBSThreadMirror
+	if err := p.session(ctx).Where("thread_id = ? AND guild_id = ?", threadID, guildID).First(&row).Error; err != nil {
+		return nil, mapErr(err)
+	}
+	return toDomainThreadMirror(&row), nil
+}
+
 func (p *Provider) ListThreadMirrorsByThread(ctx context.Context, threadID uuid.UUID) ([]bbs.ThreadMirror, error) {
 	var rows []BBSThreadMirror
 	if err := p.session(ctx).Where("thread_id = ?", threadID).Find(&rows).Error; err != nil {
@@ -1045,6 +1053,90 @@ func (p *Provider) GetPostMirrorByResAndGuild(ctx context.Context, threadID uuid
 		return nil, mapErr(err)
 	}
 	return p.GetPostMirrorByPostAndGuild(ctx, post.ID, guildID)
+}
+
+func (p *Provider) ListPostMirrorsByResNumbersAndGuild(ctx context.Context, threadID uuid.UUID, resNumbers []uint32, guildID snowflake.ID) (map[uint32]bbs.PostMirror, error) {
+	out := make(map[uint32]bbs.PostMirror)
+	if len(resNumbers) == 0 {
+		return out, nil
+	}
+	unique := make([]uint32, 0, len(resNumbers))
+	seen := make(map[uint32]struct{}, len(resNumbers))
+	for _, n := range resNumbers {
+		if n == 0 {
+			continue
+		}
+		if _, ok := seen[n]; ok {
+			continue
+		}
+		seen[n] = struct{}{}
+		unique = append(unique, n)
+	}
+	if len(unique) == 0 {
+		return out, nil
+	}
+
+	var rows []BBSPostMirror
+	if err := p.session(ctx).
+		Where("thread_id = ? AND guild_id = ? AND res_number IN ?", threadID, guildID, unique).
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	for i := range rows {
+		pm := *toDomainPostMirror(&rows[i])
+		out[pm.ResNumber] = pm
+	}
+	if len(out) == len(unique) {
+		return out, nil
+	}
+
+	// Batched fallback for legacy native rows created prior to thread_id/res_number backfill.
+	missing := make([]uint32, 0, len(unique)-len(out))
+	for _, n := range unique {
+		if _, ok := out[n]; !ok {
+			missing = append(missing, n)
+		}
+	}
+
+	var posts []BBSPost
+	if err := p.session(ctx).
+		Select("id", "res_number").
+		Where("thread_id = ? AND res_number IN ?", threadID, missing).
+		Find(&posts).Error; err != nil {
+		return nil, err
+	}
+	if len(posts) == 0 {
+		return out, nil
+	}
+
+	postIDs := make([]uuid.UUID, len(posts))
+	resByPostID := make(map[uuid.UUID]uint32, len(posts))
+	for i, post := range posts {
+		postIDs[i] = post.ID
+		resByPostID[post.ID] = post.ResNumber
+	}
+
+	var legacyRows []BBSPostMirror
+	if err := p.session(ctx).
+		Where("post_id IN ? AND guild_id = ?", postIDs, guildID).
+		Find(&legacyRows).Error; err != nil {
+		return nil, err
+	}
+	for i := range legacyRows {
+		pm := *toDomainPostMirror(&legacyRows[i])
+		resNum := resByPostID[pm.PostID]
+		if resNum == 0 {
+			continue
+		}
+		if pm.ThreadID == uuid.Nil {
+			pm.ThreadID = threadID
+		}
+		if pm.ResNumber == 0 {
+			pm.ResNumber = resNum
+		}
+		out[resNum] = pm
+	}
+	return out, nil
 }
 
 func (p *Provider) ListPostMirrorsByPost(ctx context.Context, postID uuid.UUID) ([]bbs.PostMirror, error) {

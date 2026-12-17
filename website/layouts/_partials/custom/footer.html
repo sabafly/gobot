@@ -4,10 +4,10 @@
 {{- $bbsPrefix := cond $isEn "/en/bbs/" "/bbs/" -}}
 
 <div class="gobot-footer-grid">
-  <div>
-    <h3 class="gobot-footer-heading">
+  <nav aria-labelledby="gobot-footer-docs-heading">
+    <h2 id="gobot-footer-docs-heading" class="gobot-footer-heading">
       {{- if $isEn -}}Documentation{{- else -}}ドキュメント{{- end -}}
-    </h3>
+    </h2>
     <ul class="gobot-footer-list">
       <li>
         <a href="{{ (printf "%s" $docsPrefix) | relURL }}">
@@ -25,12 +25,12 @@
         </a>
       </li>
     </ul>
-  </div>
+  </nav>
 
-  <div>
-    <h3 class="gobot-footer-heading">
+  <nav aria-labelledby="gobot-footer-legal-heading">
+    <h2 id="gobot-footer-legal-heading" class="gobot-footer-heading">
       {{- if $isEn -}}Legal &amp; Policies{{- else -}}利用規約・ポリシー{{- end -}}
-    </h3>
+    </h2>
     <ul class="gobot-footer-list">
       <li>
         <a href="{{ "/terms-of-service/" | relURL }}">
@@ -58,12 +58,12 @@
         </a>
       </li>
     </ul>
-  </div>
+  </nav>
 
-  <div>
-    <h3 class="gobot-footer-heading">
+  <nav aria-labelledby="gobot-footer-community-heading">
+    <h2 id="gobot-footer-community-heading" class="gobot-footer-heading">
       {{- if $isEn -}}Community{{- else -}}コミュニティ{{- end -}}
-    </h3>
+    </h2>
     <ul class="gobot-footer-list">
       <li>
         <a href="https://discord.gg/hnNBD8QNmB" target="_blank" rel="noopener noreferrer">
@@ -81,5 +81,5 @@
         </a>
       </li>
     </ul>
-  </div>
+  </nav>
 </div>

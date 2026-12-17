@@ -845,7 +845,7 @@ func buildCommand() *generic.Command {
 
 				// 語尾の処理
 				var w models.WordSuffix
-				var u *models.User
+				var suffixes []models.WordSuffix
 
 				if e.Message.Type.System() || e.Message.Author.System || e.Message.Author.Bot {
 					goto messagePin
@@ -854,27 +854,23 @@ func buildCommand() *generic.Command {
 					goto messagePin
 				}
 
-				if u, err = c.UserCreate(c.Ctx(), e.Message.Author); err != nil {
-					slog.Error("メッセージ著者取得に失敗", "err", err, "uid", e.Message.Author.ID)
-					return errors.NewError(err)
-				}
-
-				// Guild
-				if err := c.GormDB().Where("owner_id = ? AND guild_id = ?", u.ID, e.GuildID).First(&w).Error; err == nil {
-					// Found
-				} else if errors.Is(err, gorm.ErrRecordNotFound) {
-					// Global
-					if err := c.GormDB().Where("owner_id = ? AND guild_id IS NULL", u.ID).First(&w).Error; err != nil {
-						if !errors.Is(err, gorm.ErrRecordNotFound) {
-							slog.Error("語尾取得エラー", "err", err)
-						}
-						// Not found
-						slog.Debug("語尾が存在しません")
-						goto messagePin
-					}
-				} else {
-					slog.Error("ギルド語尾取得エラー", "err", err)
+				if err := c.GormDB().
+					Where("owner_id = ? AND (guild_id = ? OR guild_id IS NULL)", e.Message.Author.ID, e.GuildID).
+					Limit(2).
+					Find(&suffixes).Error; err != nil {
+					slog.Error("語尾取得エラー", "err", err)
 					goto messagePin
+				}
+				if len(suffixes) == 0 {
+					slog.Debug("語尾が存在しません")
+					goto messagePin
+				}
+				w = suffixes[0]
+				for _, s := range suffixes {
+					if s.GuildID != nil {
+						w = s
+						break
+					}
 				}
 
 				{
@@ -884,7 +880,7 @@ func buildCommand() *generic.Command {
 						webhookFlag = true
 					}
 
-					err = messageSuffixMessageCreateHandler(&w, u, e, c)
+					err = messageSuffixMessageCreateHandler(&w, nil, e, c)
 
 					if webhookFlag {
 						c.GetLock("message_pin").Mutex(e.ChannelID).Unlock()
@@ -1029,6 +1025,13 @@ func messageSuffixMessageCreateHandler(w *models.WordSuffix, u *models.User, e *
 		if strings.HasSuffix(e.Message.Content, w.Suffix) {
 			return nil
 		}
+		if u == nil {
+			var err error
+			if u, err = c.UserCreate(c.Ctx(), e.Message.Author); err != nil {
+				slog.Error("メッセージ著者取得に失敗", "err", err, "uid", e.Message.Author.ID)
+				return errors.NewError(err)
+			}
+		}
 		if _, err := e.Client().Rest.CreateMessage(e.ChannelID,
 			discordutil.NewMessageBuilder().
 				SetContentf("%s\n%s",
@@ -1107,13 +1110,15 @@ func messageSuffixMessageCreateHandler(w *models.WordSuffix, u *models.User, e *
 			return errors.NewError(err)
 		}
 
+		mentionRoles := filterAllowedMentionRoles(e.Client(), e.GuildID, channel, *member, e.Message.MentionRoles)
+
 		if _, err := webhook.SendWebhook(
 			discordutil.NewMessageBuilder().
 				SetContent(content).
 				SetAllowedMentions(
 					&discord.AllowedMentions{
 						Users:       mentionUsers,
-						Roles:       e.Message.MentionRoles,
+						Roles:       mentionRoles,
 						RepliedUser: repliedUser,
 					},
 				),
@@ -1125,6 +1130,106 @@ func messageSuffixMessageCreateHandler(w *models.WordSuffix, u *models.User, e *
 		}
 	}
 	return nil
+}
+
+func memberCanMentionAllRoles(client *bot.Client, guildID snowflake.ID, channel discord.Channel, member discord.Member) bool {
+	if client == nil || client.Caches == nil {
+		return false
+	}
+	if member.GuildID == 0 {
+		member.GuildID = guildID
+	}
+
+	resolveThreadParent := func(parentID *snowflake.ID) discord.GuildChannel {
+		if parentID == nil {
+			return nil
+		}
+		if parent, ok := client.Caches.Channel(*parentID); ok {
+			return parent
+		}
+		if client.Rest != nil {
+			if parent, err := client.Rest.GetChannel(*parentID); err == nil {
+				if guildCh, ok := parent.(discord.GuildChannel); ok {
+					return guildCh
+				}
+			}
+		}
+		return nil
+	}
+
+	var permChannel discord.GuildChannel
+	switch ch := channel.(type) {
+	case discord.GuildThread:
+		if parent := resolveThreadParent(ch.ParentID()); parent != nil {
+			permChannel = parent
+		} else {
+			permChannel = ch
+		}
+	case discord.MessageThread:
+		if parent := resolveThreadParent(ch.ParentID()); parent != nil {
+			permChannel = parent
+		} else {
+			permChannel = ch.GuildThread
+		}
+	case discord.GuildChannel:
+		permChannel = ch
+	}
+
+	var perms discord.Permissions
+	if permChannel != nil {
+		perms = client.Caches.MemberPermissionsInChannel(permChannel, member)
+	} else {
+		perms = client.Caches.MemberPermissions(member)
+	}
+
+	return perms.Has(discord.PermissionAdministrator) || perms.Has(discord.PermissionMentionEveryone)
+}
+
+func filterAllowedMentionRoles(client *bot.Client, guildID snowflake.ID, channel discord.Channel, member discord.Member, mentionRoles []snowflake.ID) []snowflake.ID {
+	if len(mentionRoles) == 0 {
+		return []snowflake.ID{}
+	}
+	if memberCanMentionAllRoles(client, guildID, channel, member) {
+		return mentionRoles
+	}
+
+	allowed := make([]snowflake.ID, 0, len(mentionRoles))
+	var (
+		restFetched bool
+		restRoles   map[snowflake.ID]discord.Role
+	)
+
+	for _, roleID := range mentionRoles {
+		if client != nil && client.Caches != nil {
+			if role, ok := client.Caches.Role(guildID, roleID); ok {
+				if role.Mentionable {
+					allowed = append(allowed, roleID)
+				}
+				continue
+			}
+		}
+
+		if !restFetched {
+			restFetched = true
+			if client != nil && client.Rest != nil {
+				roles, err := client.Rest.GetRoles(guildID)
+				if err != nil {
+					slog.Warn("ロール一覧取得失敗のためロールメンションを制限", "guild_id", guildID, "err", err)
+				} else {
+					restRoles = make(map[snowflake.ID]discord.Role, len(roles))
+					for _, role := range roles {
+						restRoles[role.ID] = role
+					}
+				}
+			}
+		}
+
+		if role, ok := restRoles[roleID]; ok && role.Mentionable {
+			allowed = append(allowed, roleID)
+		}
+	}
+
+	return allowed
 }
 
 func escapeLike(s string) string {

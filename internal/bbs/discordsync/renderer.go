@@ -621,6 +621,10 @@ func ParseReaderJumpInput(input string, totalRes uint32) (uint32, error) {
 	return uint32(n), nil
 }
 
+// MaxReaderPostsPerPage is the maximum number of posts that can fit in a single reader page
+// given SafeReaderMaxComponents (32): 3 base + 4 first post + 5*5 additional posts = 32.
+const MaxReaderPostsPerPage = 6
+
 type readerPostRendered struct {
 	header    string
 	body      string
@@ -651,29 +655,73 @@ func buildReaderPostRendered(
 	}
 }
 
-func forwardPackEnd(rendered []*readerPostRendered, titleRunes int, startIdx int) int {
-	usedRunes := titleRunes
-	usedComponents := 3 // outer container + titleLine + top separator
-	endIdx := startIdx
-	for i := startIdx; i < len(rendered); i++ {
-		rp := rendered[i]
-		shown := i - startIdx
-		baseComps := 4 // section + header + body + menu accessory button
-		if shown > 0 {
-			baseComps = 5 // + small separator
-		}
-		totalComps := baseComps
-		if len(rp.mediaURLs) > 0 {
-			totalComps++
-		}
-		if shown > 0 && (usedRunes+rp.runes > SafeReaderTextDisplayRunes || usedComponents+totalComps > SafeReaderMaxComponents) {
-			break
-		}
-		usedRunes += rp.runes
-		usedComponents += totalComps
-		endIdx = i
+func readerTitleLine(thread bbs.Thread, locale discord.Locale) string {
+	return i18n.TranslateText(locale, "components.bbs.reader.title", map[string]any{
+		"title": TruncateRunes(bbs.ClearFormat(thread.Title), 80),
+		"count": thread.ResCount,
+	})
+}
+
+func renderEmptyReaderPage(titleLine string, locale discord.Locale) ([]discord.LayoutComponent, uint32, uint32) {
+	c := discord.NewContainer(
+		discord.NewTextDisplay(titleLine),
+		discord.NewTextDisplay(i18n.TranslateText(locale, "components.bbs.reader.empty")),
+	)
+	return []discord.LayoutComponent{c}, 1, 1
+}
+
+func appendRenderedReaderPost(subComps []discord.ContainerSubComponent, postID uuid.UUID, rp readerPostRendered, shownCount int) []discord.ContainerSubComponent {
+	if shownCount > 0 {
+		subComps = append(subComps, discord.NewSmallSeparator())
 	}
-	return endIdx
+	subComps = append(subComps, buildPostSection(postID, rp.header, rp.body))
+	if len(rp.mediaURLs) > 0 {
+		items := make([]discord.MediaGalleryItem, 0, len(rp.mediaURLs))
+		for _, u := range rp.mediaURLs {
+			items = append(items, discord.MediaGalleryItem{Media: discord.UnfurledMediaItem{URL: u}})
+		}
+		subComps = append(subComps, discord.NewMediaGallery(items...))
+	}
+	return subComps
+}
+
+func buildReaderPageLayout(
+	thread bbs.Thread,
+	posts []bbs.Post,
+	startIndex int,
+	startRes uint32,
+	endRes uint32,
+	subComps []discord.ContainerSubComponent,
+	resolveURL func(resNum uint32) (string, bool),
+	locale discord.Locale,
+) []discord.LayoutComponent {
+	atStart := startRes <= 1
+	atEnd := endRes >= thread.ResCount
+
+	prevCustomID := fmt.Sprintf("/bbs/reader/%s/prev-0", thread.ID)
+	if startIndex > 0 {
+		prevIdx := computeBackwardStartIndex(thread, posts, startIndex-1, resolveURL, locale)
+		prevCustomID = fmt.Sprintf("/bbs/reader/%s/%d-%d", thread.ID, posts[prevIdx].ResNumber, posts[startIndex-1].ResNumber)
+	}
+	nextRes := min(endRes+1, thread.ResCount)
+	nextCustomID := fmt.Sprintf("/bbs/reader/%s/next-end", thread.ID)
+	if !atEnd {
+		nextCustomID = fmt.Sprintf("/bbs/reader/%s/%d", thread.ID, nextRes)
+	}
+
+	firstBtn := discord.NewSecondaryButton(TruncateRunes(i18n.TranslateText(locale, "components.bbs.reader.btn.first"), MaxButtonLabelRunes), fmt.Sprintf("/bbs/reader/%s/first", thread.ID))
+	firstBtn.Disabled = atStart
+	prevBtn := discord.NewSecondaryButton(TruncateRunes(i18n.TranslateText(locale, "components.bbs.reader.btn.prev"), MaxButtonLabelRunes), prevCustomID)
+	prevBtn.Disabled = atStart
+	nextBtn := discord.NewSecondaryButton(TruncateRunes(i18n.TranslateText(locale, "components.bbs.reader.btn.next"), MaxButtonLabelRunes), nextCustomID)
+	nextBtn.Disabled = atEnd
+	latestBtn := discord.NewSecondaryButton(TruncateRunes(i18n.TranslateText(locale, "components.bbs.reader.btn.latest"), MaxButtonLabelRunes), fmt.Sprintf("/bbs/reader/%s/latest", thread.ID))
+	latestBtn.Disabled = atEnd
+	jumpBtn := discord.NewPrimaryButton(TruncateRunes(i18n.TranslateText(locale, "components.bbs.reader.btn.jump"), MaxButtonLabelRunes), fmt.Sprintf("/bbs/reader/jump/%s", thread.ID))
+
+	navRow := discord.NewActionRow(firstBtn, prevBtn, nextBtn, latestBtn, jumpBtn)
+	container := discord.NewContainer(subComps...).WithAccentColor(ColorNotice)
+	return []discord.LayoutComponent{container, navRow}
 }
 
 // RenderReaderPage packs posts dynamically into a single ephemeral read.cgi view
@@ -697,16 +745,9 @@ func RenderReaderPageBounded(
 	resolveURL func(resNum uint32) (string, bool),
 	locale discord.Locale,
 ) (components []discord.LayoutComponent, startRes uint32, endRes uint32) {
-	titleLine := i18n.TranslateText(locale, "components.bbs.reader.title", map[string]any{
-		"title": TruncateRunes(bbs.ClearFormat(thread.Title), 80),
-		"count": thread.ResCount,
-	})
+	titleLine := readerTitleLine(thread, locale)
 	if len(posts) == 0 {
-		c := discord.NewContainer(
-			discord.NewTextDisplay(titleLine),
-			discord.NewTextDisplay(i18n.TranslateText(locale, "components.bbs.reader.empty")),
-		)
-		return []discord.LayoutComponent{c}, 1, 1
+		return renderEmptyReaderPage(titleLine, locale)
 	}
 	if startIndex < 0 {
 		startIndex = 0
@@ -748,54 +789,79 @@ func RenderReaderPageBounded(
 			break
 		}
 
-		if shownCount > 0 {
-			subComps = append(subComps, discord.NewSmallSeparator())
-			usedComponents++
-		}
-		subComps = append(subComps, buildPostSection(p.ID, rp.header, rp.body))
+		subComps = appendRenderedReaderPost(subComps, p.ID, rp, shownCount)
 		usedRunes += rp.runes
-		usedComponents += 4
-
-		if len(rp.mediaURLs) > 0 {
-			items := make([]discord.MediaGalleryItem, 0, len(rp.mediaURLs))
-			for _, u := range rp.mediaURLs {
-				items = append(items, discord.MediaGalleryItem{Media: discord.UnfurledMediaItem{URL: u}})
-			}
-			subComps = append(subComps, discord.NewMediaGallery(items...))
-			usedComponents++
-		}
+		usedComponents += totalComps
 
 		endRes = p.ResNumber
 		shownCount++
 	}
 
-	atStart := startRes <= 1
-	atEnd := endRes >= thread.ResCount
+	return buildReaderPageLayout(thread, posts, startIndex, startRes, endRes, subComps, resolveURL, locale), startRes, endRes
+}
 
-	prevCustomID := fmt.Sprintf("/bbs/reader/%s/prev-0", thread.ID)
-	if startIndex > 0 {
-		prevIdx := computeBackwardStartIndex(thread, posts, startIndex-1, resolveURL, locale)
-		prevCustomID = fmt.Sprintf("/bbs/reader/%s/%d-%d", thread.ID, posts[prevIdx].ResNumber, posts[startIndex-1].ResNumber)
+// RenderLatestReaderPage packs and renders the latest page of a thread in a single pass,
+// reusing the rendered post values computed during backward packing.
+func RenderLatestReaderPage(
+	thread bbs.Thread,
+	posts []bbs.Post,
+	resolveURL func(resNum uint32) (string, bool),
+	locale discord.Locale,
+) (components []discord.LayoutComponent, startRes uint32, endRes uint32) {
+	titleLine := readerTitleLine(thread, locale)
+	if len(posts) == 0 {
+		return renderEmptyReaderPage(titleLine, locale)
 	}
-	nextRes := min(endRes+1, thread.ResCount)
-	nextCustomID := fmt.Sprintf("/bbs/reader/%s/next-end", thread.ID)
-	if !atEnd {
-		nextCustomID = fmt.Sprintf("/bbs/reader/%s/%d", thread.ID, nextRes)
+
+	titleRunes := utf8.RuneCountInString(titleLine)
+	aboneBody := i18n.TranslateText(locale, "components.bbs.post.abone_body")
+	maxRes := thread.Rules.Normalize().MaxRes
+
+	targetEndIdx := len(posts) - 1
+	minCand := max(0, targetEndIdx-MaxReaderPostsPerPage+1)
+
+	var revBuf [MaxReaderPostsPerPage]readerPostRendered
+	lastRP := buildReaderPostRendered(posts[targetEndIdx], thread, aboneBody, maxRes, resolveURL, locale)
+	revBuf[0] = lastRP
+	count := 1
+
+	usedRunes := titleRunes + lastRP.runes
+	usedComponents := 3 + 4 // outer container + titleLine + top separator + single post section
+	if len(lastRP.mediaURLs) > 0 {
+		usedComponents++
 	}
 
-	firstBtn := discord.NewSecondaryButton(TruncateRunes(i18n.TranslateText(locale, "components.bbs.reader.btn.first"), MaxButtonLabelRunes), fmt.Sprintf("/bbs/reader/%s/first", thread.ID))
-	firstBtn.Disabled = atStart
-	prevBtn := discord.NewSecondaryButton(TruncateRunes(i18n.TranslateText(locale, "components.bbs.reader.btn.prev"), MaxButtonLabelRunes), prevCustomID)
-	prevBtn.Disabled = atStart
-	nextBtn := discord.NewSecondaryButton(TruncateRunes(i18n.TranslateText(locale, "components.bbs.reader.btn.next"), MaxButtonLabelRunes), nextCustomID)
-	nextBtn.Disabled = atEnd
-	latestBtn := discord.NewSecondaryButton(TruncateRunes(i18n.TranslateText(locale, "components.bbs.reader.btn.latest"), MaxButtonLabelRunes), fmt.Sprintf("/bbs/reader/%s/latest", thread.ID))
-	latestBtn.Disabled = atEnd
-	jumpBtn := discord.NewPrimaryButton(TruncateRunes(i18n.TranslateText(locale, "components.bbs.reader.btn.jump"), MaxButtonLabelRunes), fmt.Sprintf("/bbs/reader/jump/%s", thread.ID))
+	best := targetEndIdx
+	for cand := targetEndIdx - 1; cand >= minCand; cand-- {
+		rp := buildReaderPostRendered(posts[cand], thread, aboneBody, maxRes, resolveURL, locale)
+		addedComps := 5 // small separator + section + header + body + menu accessory button
+		if len(rp.mediaURLs) > 0 {
+			addedComps++
+		}
+		if usedRunes+rp.runes > SafeReaderTextDisplayRunes || usedComponents+addedComps > SafeReaderMaxComponents {
+			break
+		}
+		usedRunes += rp.runes
+		usedComponents += addedComps
+		revBuf[count] = rp
+		count++
+		best = cand
+	}
 
-	navRow := discord.NewActionRow(firstBtn, prevBtn, nextBtn, latestBtn, jumpBtn)
-	container := discord.NewContainer(subComps...).WithAccentColor(ColorNotice)
-	return []discord.LayoutComponent{container, navRow}, startRes, endRes
+	subComps := make([]discord.ContainerSubComponent, 0, 2+count*3)
+	subComps = append(subComps,
+		discord.NewTextDisplay(titleLine),
+		discord.NewSmallSeparator(),
+	)
+	for i := range count {
+		postIdx := best + i
+		rp := revBuf[count-1-i]
+		subComps = appendRenderedReaderPost(subComps, posts[postIdx].ID, rp, i)
+	}
+
+	startRes = posts[best].ResNumber
+	endRes = posts[targetEndIdx].ResNumber
+	return buildReaderPageLayout(thread, posts, best, startRes, endRes, subComps, resolveURL, locale), startRes, endRes
 }
 
 // ComputeLatestReaderStartIndex determines the starting post index whose packed page reaches the end of posts.
@@ -824,24 +890,30 @@ func computeBackwardStartIndex(
 	if targetEndIdx >= len(posts) {
 		targetEndIdx = len(posts) - 1
 	}
-	titleLine := i18n.TranslateText(locale, "components.bbs.reader.title", map[string]any{
-		"title": TruncateRunes(bbs.ClearFormat(thread.Title), 80),
-		"count": thread.ResCount,
-	})
-	titleRunes := utf8.RuneCountInString(titleLine)
+	titleRunes := utf8.RuneCountInString(readerTitleLine(thread, locale))
 	aboneBody := i18n.TranslateText(locale, "components.bbs.post.abone_body")
 	maxRes := thread.Rules.Normalize().MaxRes
 
-	rendered := make([]*readerPostRendered, targetEndIdx+1)
+	lastRP := buildReaderPostRendered(posts[targetEndIdx], thread, aboneBody, maxRes, resolveURL, locale)
+	usedRunes := titleRunes + lastRP.runes
+	usedComponents := 3 + 4
+	if len(lastRP.mediaURLs) > 0 {
+		usedComponents++
+	}
+
+	minCand := max(0, targetEndIdx-MaxReaderPostsPerPage+1)
 	best := targetEndIdx
-	for cand := targetEndIdx; cand >= 0; cand-- {
-		if rendered[cand] == nil {
-			rp := buildReaderPostRendered(posts[cand], thread, aboneBody, maxRes, resolveURL, locale)
-			rendered[cand] = &rp
+	for cand := targetEndIdx - 1; cand >= minCand; cand-- {
+		rp := buildReaderPostRendered(posts[cand], thread, aboneBody, maxRes, resolveURL, locale)
+		addedComps := 5
+		if len(rp.mediaURLs) > 0 {
+			addedComps++
 		}
-		if forwardPackEnd(rendered, titleRunes, cand) < targetEndIdx {
+		if usedRunes+rp.runes > SafeReaderTextDisplayRunes || usedComponents+addedComps > SafeReaderMaxComponents {
 			break
 		}
+		usedRunes += rp.runes
+		usedComponents += addedComps
 		best = cand
 	}
 	return best
