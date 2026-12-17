@@ -36,6 +36,7 @@ import (
 	"github.com/disgoorg/disgo/rest"
 	"github.com/disgoorg/snowflake/v2"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"github.com/sabafly/gobot/bot/components"
 	"github.com/sabafly/gobot/database/models"
@@ -206,6 +207,13 @@ func leaderboardHandler(c *components.Components, event *events.ApplicationComma
 	return nil
 }
 
+func lockForUpdate(tx *gorm.DB) *gorm.DB {
+	if tx.Name() != "sqlite" {
+		return tx.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	return tx
+}
+
 func transferHandler(c *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
 	g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
 	if err != nil {
@@ -228,22 +236,61 @@ func transferHandler(c *components.Components, event *events.ApplicationCommandI
 		return errors.NewError(errors.ErrorMessage("errors.invalid.self.target", event))
 	}
 
-	fromUser, err := c.MemberCreate(c.Ctx(), from.User, *event.GuildID())
-	if err != nil {
+	firstID, secondID := from.User.ID, to.User.ID
+	if secondID < firstID {
+		firstID, secondID = secondID, firstID
+	}
+	unlockFirst := lockMemberSync(g.ID, firstID)
+	defer unlockFirst()
+	unlockSecond := lockMemberSync(g.ID, secondID)
+	defer unlockSecond()
+
+	if _, err := c.MemberCreate(c.Ctx(), from.User, g.ID); err != nil {
 		return errors.NewError(err)
 	}
-	toUser, err := c.MemberCreate(c.Ctx(), to.User, *event.GuildID())
-	if err != nil {
+	if _, err := c.MemberCreate(c.Ctx(), to.User, g.ID); err != nil {
 		return errors.NewError(err)
 	}
-	movedXp := uint64(fromUser.XP)
-	fromUser.XP = xppoint.XP(0)
-	fromUser.LastNotifiedLevel = nil
+
+	var fromUser, toUser *models.Member
+	var movedXp uint64
 
 	if err := c.GormDB().Transaction(func(tx *gorm.DB) error {
-		if err := tx.Save(fromUser).Error; err != nil {
+		var firstMember, secondMember models.Member
+		if err := lockForUpdate(tx).Where("guild_id = ? AND user_id = ?", g.ID, firstID).First(&firstMember).Error; err != nil {
 			return err
 		}
+		if err := lockForUpdate(tx).Where("guild_id = ? AND user_id = ?", g.ID, secondID).First(&secondMember).Error; err != nil {
+			return err
+		}
+
+		if firstID == from.User.ID {
+			fromUser = &firstMember
+			toUser = &secondMember
+		} else {
+			fromUser = &secondMember
+			toUser = &firstMember
+		}
+
+		movedXp = uint64(fromUser.XP)
+		if movedXp == 0 {
+			return nil
+		}
+
+		res := tx.Model(&models.Member{}).
+			Where("id = ? AND xp = ?", fromUser.ID, fromUser.XP).
+			Updates(map[string]any{
+				"xp":                  xppoint.XP(0),
+				"last_notified_level": nil,
+			})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return fmt.Errorf("concurrent xp modification detected for member %d", fromUser.ID)
+		}
+		fromUser.XP = xppoint.XP(0)
+		fromUser.LastNotifiedLevel = nil
 
 		var err error
 		if toUser, err = addXp(c.Ctx(), movedXp, event.Client(), toUser, g, event.Channel().ID(), to.EffectiveName(), true, tx); err != nil {
