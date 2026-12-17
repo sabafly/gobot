@@ -219,6 +219,7 @@ type Store interface {
 	GetPostMirrorByResAndGuild(ctx context.Context, threadID uuid.UUID, resNumber uint32, guildID snowflake.ID) (*PostMirror, error)
 	ListPostMirrorsByResNumbersAndGuild(ctx context.Context, threadID uuid.UUID, resNumbers []uint32, guildID snowflake.ID) (map[uint32]PostMirror, error)
 	ListPostMirrorsByPost(ctx context.Context, postID uuid.UUID) ([]PostMirror, error)
+	MarkPostMirrorAboneSynced(ctx context.Context, id uuid.UUID) error
 
 	// Anchor forward references
 	SavePostReferences(ctx context.Context, refs []PostReference) error

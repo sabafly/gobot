@@ -840,6 +840,7 @@ func (p *Provider) CreateThreadAndPostMirror(ctx context.Context, threadMirror *
 		ThreadMirrorID:   postMirror.ThreadMirrorID,
 		GuildID:          postMirror.GuildID,
 		DiscordMessageID: postMirror.DiscordMessageID,
+		AboneSynced:      postMirror.AboneSynced,
 		CreatedAt:        postMirror.CreatedAt,
 	}
 	return p.session(ctx).Transaction(func(tx *gorm.DB) error {
@@ -1017,6 +1018,7 @@ func (p *Provider) CreatePostMirror(ctx context.Context, mirror *bbs.PostMirror)
 		ThreadMirrorID:   mirror.ThreadMirrorID,
 		GuildID:          mirror.GuildID,
 		DiscordMessageID: mirror.DiscordMessageID,
+		AboneSynced:      mirror.AboneSynced,
 		CreatedAt:        mirror.CreatedAt,
 	}
 	return p.session(ctx).Create(&row).Error
@@ -1147,6 +1149,12 @@ func (p *Provider) ListPostMirrorsByPost(ctx context.Context, postID uuid.UUID) 
 		out[i] = *toDomainPostMirror(&rows[i])
 	}
 	return out, nil
+}
+
+func (p *Provider) MarkPostMirrorAboneSynced(ctx context.Context, id uuid.UUID) error {
+	return p.session(ctx).Model(&BBSPostMirror{}).
+		Where("id = ? AND abone_synced = ?", id, false).
+		Update("abone_synced", true).Error
 }
 
 // --- Store: PostReference ---
@@ -1568,6 +1576,7 @@ func toDomainPostMirror(r *BBSPostMirror) *bbs.PostMirror {
 		ThreadMirrorID:   r.ThreadMirrorID,
 		GuildID:          r.GuildID,
 		DiscordMessageID: r.DiscordMessageID,
+		AboneSynced:      r.AboneSynced,
 		CreatedAt:        r.CreatedAt,
 	}
 }
