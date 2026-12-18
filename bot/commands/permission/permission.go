@@ -25,10 +25,10 @@ import (
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/snowflake/v2"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 
 	"github.com/sabafly/gobot/bot/components"
 	"github.com/sabafly/gobot/bot/components/generic"
+	"github.com/sabafly/gobot/database"
 	"github.com/sabafly/gobot/database/models"
 	"github.com/sabafly/gobot/internal/builtin"
 	"github.com/sabafly/gobot/internal/discordutil"
@@ -327,20 +327,13 @@ func buildCommand() *generic.Command {
 	}
 }
 
-func lockForUpdate(tx *gorm.DB) *gorm.DB {
-	if tx.Name() != "sqlite" {
-		return tx.Clauses(clause.Locking{Strength: "UPDATE"})
-	}
-	return tx
-}
-
 func updateMemberPermission(c *components.Components, user discord.User, guildID snowflake.ID, mutate func(*permissions.Permission)) error {
 	if _, err := c.MemberCreate(c.Ctx(), user, guildID); err != nil {
 		return err
 	}
 	return c.GormDB().Transaction(func(tx *gorm.DB) error {
 		var member models.Member
-		if err := lockForUpdate(tx).Where("guild_id = ? AND user_id = ?", guildID, user.ID).First(&member).Error; err != nil {
+		if err := database.LockForUpdate(tx).Where("guild_id = ? AND user_id = ?", guildID, user.ID).First(&member).Error; err != nil {
 			return err
 		}
 		mutate(&member.Permission)
@@ -357,7 +350,7 @@ func updateRolePermission(c *components.Components, guildID, roleID snowflake.ID
 	}
 	return c.GormDB().Transaction(func(tx *gorm.DB) error {
 		var guild models.Guild
-		if err := lockForUpdate(tx).Where("id = ?", guildID).First(&guild).Error; err != nil {
+		if err := database.LockForUpdate(tx).Where("id = ?", guildID).First(&guild).Error; err != nil {
 			return err
 		}
 		guild.Permissions = builtin.NonNilMap(guild.Permissions)

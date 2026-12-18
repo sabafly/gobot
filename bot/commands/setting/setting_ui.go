@@ -533,7 +533,10 @@ func handleLevelingSet(enabled bool) func(c *components.Components, event *event
 			return errors.NewError(err)
 		}
 		g.LevelingDisabled = !enabled
-		if err := c.GormDB().Save(g).Error; err != nil {
+		if err := c.GormDB().Model(&models.Guild{}).
+			Where("id = ?", g.ID).
+			Select("leveling_disabled").
+			Updates(&models.Guild{LevelingDisabled: g.LevelingDisabled}).Error; err != nil {
 			return errors.NewError(err)
 		}
 		return updateSettingsComponentMessage(c, event, g, settingTabGeneral)
@@ -550,7 +553,10 @@ func handleBumpSet(enabled bool) func(c *components.Components, event *events.Co
 			return errors.NewError(err)
 		}
 		g.BumpEnabled = enabled
-		if err := c.GormDB().Save(g).Error; err != nil {
+		if err := c.GormDB().Model(&models.Guild{}).
+			Where("id = ?", g.ID).
+			Select("bump_enabled").
+			Updates(&models.Guild{BumpEnabled: g.BumpEnabled}).Error; err != nil {
 			return errors.NewError(err)
 		}
 		return updateSettingsComponentMessage(c, event, g, settingTabBump)
@@ -567,7 +573,10 @@ func handleUpSet(enabled bool) func(c *components.Components, event *events.Comp
 			return errors.NewError(err)
 		}
 		g.UpEnabled = enabled
-		if err := c.GormDB().Save(g).Error; err != nil {
+		if err := c.GormDB().Model(&models.Guild{}).
+			Where("id = ?", g.ID).
+			Select("up_enabled").
+			Updates(&models.Guild{UpEnabled: g.UpEnabled}).Error; err != nil {
 			return errors.NewError(err)
 		}
 		return updateSettingsComponentMessage(c, event, g, settingTabUp)
@@ -588,7 +597,10 @@ func handleBumpMentionSelect(c *components.Components, event *events.ComponentIn
 	} else {
 		g.BumpMention = nil
 	}
-	if err := c.GormDB().Save(g).Error; err != nil {
+	if err := c.GormDB().Model(&models.Guild{}).
+		Where("id = ?", g.ID).
+		Select("bump_mention").
+		Updates(&models.Guild{BumpMention: g.BumpMention}).Error; err != nil {
 		return errors.NewError(err)
 	}
 	return updateSettingsComponentMessage(c, event, g, settingTabBump)
@@ -603,7 +615,10 @@ func handleBumpMentionClear(c *components.Components, event *events.ComponentInt
 		return errors.NewError(err)
 	}
 	g.BumpMention = nil
-	if err := c.GormDB().Save(g).Error; err != nil {
+	if err := c.GormDB().Model(&models.Guild{}).
+		Where("id = ?", g.ID).
+		Select("bump_mention").
+		Updates(&models.Guild{BumpMention: nil}).Error; err != nil {
 		return errors.NewError(err)
 	}
 	return updateSettingsComponentMessage(c, event, g, settingTabBump)
@@ -623,7 +638,10 @@ func handleUpMentionSelect(c *components.Components, event *events.ComponentInte
 	} else {
 		g.UpMention = nil
 	}
-	if err := c.GormDB().Save(g).Error; err != nil {
+	if err := c.GormDB().Model(&models.Guild{}).
+		Where("id = ?", g.ID).
+		Select("up_mention").
+		Updates(&models.Guild{UpMention: g.UpMention}).Error; err != nil {
 		return errors.NewError(err)
 	}
 	return updateSettingsComponentMessage(c, event, g, settingTabUp)
@@ -638,7 +656,10 @@ func handleUpMentionClear(c *components.Components, event *events.ComponentInter
 		return errors.NewError(err)
 	}
 	g.UpMention = nil
-	if err := c.GormDB().Save(g).Error; err != nil {
+	if err := c.GormDB().Model(&models.Guild{}).
+		Where("id = ?", g.ID).
+		Select("up_mention").
+		Updates(&models.Guild{UpMention: nil}).Error; err != nil {
 		return errors.NewError(err)
 	}
 	return updateSettingsComponentMessage(c, event, g, settingTabUp)
@@ -731,14 +752,33 @@ func handleNoticeMessageModalSubmit(isUp bool) func(c *components.Components, ev
 			g.UpMessage = event.Data.Text("message")
 			g.UpRemindMessageTitle = event.Data.Text("remind.message_title")
 			g.UpRemindMessage = event.Data.Text("remind.message")
+			if err := c.GormDB().Model(&models.Guild{}).
+				Where("id = ?", g.ID).
+				Select("up_message_title", "up_message", "up_remind_message_title", "up_remind_message").
+				Updates(&models.Guild{
+					UpMessageTitle:       g.UpMessageTitle,
+					UpMessage:            g.UpMessage,
+					UpRemindMessageTitle: g.UpRemindMessageTitle,
+					UpRemindMessage:      g.UpRemindMessage,
+				}).Error; err != nil {
+				return errors.NewError(err)
+			}
 		} else {
 			g.BumpMessageTitle = event.Data.Text("message_title")
 			g.BumpMessage = event.Data.Text("message")
 			g.BumpRemindMessageTitle = event.Data.Text("remind.message_title")
 			g.BumpRemindMessage = event.Data.Text("remind.message")
-		}
-		if err := c.GormDB().Save(g).Error; err != nil {
-			return errors.NewError(err)
+			if err := c.GormDB().Model(&models.Guild{}).
+				Where("id = ?", g.ID).
+				Select("bump_message_title", "bump_message", "bump_remind_message_title", "bump_remind_message").
+				Updates(&models.Guild{
+					BumpMessageTitle:       g.BumpMessageTitle,
+					BumpMessage:            g.BumpMessage,
+					BumpRemindMessageTitle: g.BumpRemindMessageTitle,
+					BumpRemindMessage:      g.BumpRemindMessage,
+				}).Error; err != nil {
+				return errors.NewError(err)
+			}
 		}
 		screen := renderGuildSettingsScreen(c, event.Client(), event.Locale(), event.GuildLocale(), g, tab)
 		if err := event.UpdateMessage(
