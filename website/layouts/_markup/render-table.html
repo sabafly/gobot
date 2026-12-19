@@ -1,0 +1,37 @@
+{{- $isEn := eq .Page.Language.Lang "en" -}}
+{{- $label := cond $isEn "Scrollable table" "横スクロール可能な表" -}}
+<div class="gobot-table-scroll" role="region" tabindex="0" aria-label="{{ $label }}">
+  <table
+    {{- range $k, $v := .Attributes }}
+      {{- if $v }}
+        {{- printf " %s=%q" $k $v | safeHTMLAttr }}
+      {{- end }}
+    {{- end }}>
+    {{- if .THead }}
+    <thead>
+      {{- range .THead }}
+        <tr>
+          {{- range . }}
+            <th {{- with .Alignment }} style="text-align: {{ . | safeCSS }}"{{- end }}>
+              {{- .Text -}}
+            </th>
+          {{- end }}
+        </tr>
+      {{- end }}
+    </thead>
+    {{- end }}
+    {{- if .TBody }}
+    <tbody>
+      {{- range .TBody }}
+        <tr>
+          {{- range . }}
+            <td {{- with .Alignment }} style="text-align: {{ . | safeCSS }}"{{- end }}>
+              {{- .Text -}}
+            </td>
+          {{- end }}
+        </tr>
+      {{- end }}
+    </tbody>
+    {{- end }}
+  </table>
+</div>
