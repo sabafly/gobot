@@ -1038,7 +1038,7 @@ func FXPlayCommand(c *components.Components, event *events.ApplicationCommandInt
 		return errors.NewError(err)
 	}
 
-	points, _, err := currency.GetPoint(c, event.User().ID, *event.GuildID())
+	points, err := currency.GetBalance(c, event.User().ID, *event.GuildID())
 	if err != nil {
 		return errors.NewError(err)
 	}
@@ -1113,7 +1113,7 @@ func FXSymbolHandler(c *components.Components, event *events.ComponentInteractio
 
 	fx_sessions.Set(session.ID, session)
 
-	points, _, err := currency.GetPoint(c, event.User().ID, *event.GuildID())
+	points, err := currency.GetBalance(c, event.User().ID, *event.GuildID())
 	if err != nil {
 		return errors.NewError(err)
 	}
@@ -1221,7 +1221,7 @@ func FXMarginModalHandler(c *components.Components, event *events.ModalSubmitInt
 		return nil
 	}
 
-	points, _, err := currency.GetPoint(c, event.User().ID, *event.GuildID())
+	points, err := currency.GetBalance(c, event.User().ID, *event.GuildID())
 	if err != nil {
 		return errors.NewError(err)
 	}
@@ -1397,7 +1397,7 @@ func FXAddMarginModalHandler(c *components.Components, event *events.ModalSubmit
 			return nil
 		}
 		if errors.Is(txErr, currency.ErrInsufficientPoints) {
-			points, _, _ := currency.GetPoint(c, event.User().ID, *event.GuildID())
+			points, _ := currency.GetBalance(c, event.User().ID, *event.GuildID())
 			builder := discordutil.NewMessageBuilder().
 				SetIsComponentsV2(true).
 				SetComponents(
@@ -1420,7 +1420,7 @@ func FXAddMarginModalHandler(c *components.Components, event *events.ModalSubmit
 		return errors.NewError(err)
 	}
 
-	points, _, _ := currency.GetPoint(c, event.User().ID, *event.GuildID())
+	points, _ := currency.GetBalance(c, event.User().ID, *event.GuildID())
 	positions, err := getFXPositions(c, event.User().ID, *event.GuildID())
 	if err != nil {
 		return errors.NewError(err)
@@ -1458,7 +1458,7 @@ func FXLeverageHandler(c *components.Components, event *events.ComponentInteract
 
 	fx_sessions.Set(session.ID, session)
 
-	points, _, err := currency.GetPoint(c, event.User().ID, *event.GuildID())
+	points, err := currency.GetBalance(c, event.User().ID, *event.GuildID())
 	if err != nil {
 		return errors.NewError(err)
 	}
@@ -1636,7 +1636,7 @@ func FXBuyHandler(c *components.Components, event *events.ComponentInteractionCr
 	session.ActivePositionID = &order.ID
 	fx_sessions.Set(session.ID, session)
 
-	points, _, _ := currency.GetPoint(c, event.User().ID, *event.GuildID())
+	points, _ := currency.GetBalance(c, event.User().ID, *event.GuildID())
 	positions, _ = getFXPositions(c, event.User().ID, *event.GuildID())
 
 	if err := discordutil.UpdateMessage(event, discordutil.NewMessageBuilder().
@@ -1802,7 +1802,7 @@ func FXSellHandler(c *components.Components, event *events.ComponentInteractionC
 	session.ActivePositionID = &order.ID
 	fx_sessions.Set(session.ID, session)
 
-	points, _, _ := currency.GetPoint(c, event.User().ID, *event.GuildID())
+	points, _ := currency.GetBalance(c, event.User().ID, *event.GuildID())
 	positions, _ = getFXPositions(c, event.User().ID, *event.GuildID())
 
 	if err := discordutil.UpdateMessage(event, discordutil.NewMessageBuilder().
@@ -2089,7 +2089,7 @@ func FXOrderModalHandler(c *components.Components, event *events.ModalSubmitInte
 	session.ActivePositionID = &order.ID
 	fx_sessions.Set(session.ID, session)
 
-	points, _, _ := currency.GetPoint(c, event.User().ID, *event.GuildID())
+	points, _ := currency.GetBalance(c, event.User().ID, *event.GuildID())
 	positions, _ := getFXPositions(c, event.User().ID, *event.GuildID())
 
 	if err := discordutil.UpdateMessage(event, discordutil.NewMessageBuilder().
@@ -2159,7 +2159,7 @@ func FXCancelOrderHandler(c *components.Components, event *events.ComponentInter
 	}
 	fx_sessions.Set(session.ID, session)
 
-	points, _, err := currency.GetPoint(c, event.User().ID, *event.GuildID())
+	points, err := currency.GetBalance(c, event.User().ID, *event.GuildID())
 	if err != nil {
 		return errors.NewError(err)
 	}
@@ -2468,7 +2468,7 @@ func FXTPSLModalHandler(c *components.Components, event *events.ModalSubmitInter
 		}
 	}
 
-	points, _, err := currency.GetPoint(c, event.User().ID, *event.GuildID())
+	points, err := currency.GetBalance(c, event.User().ID, *event.GuildID())
 	if err != nil {
 		return errors.NewError(err)
 	}
@@ -2536,7 +2536,7 @@ func FXRefreshHandler(c *components.Components, event *events.ComponentInteracti
 		fx_sessions.Set(session.ID, session)
 	}
 
-	points, _, err := currency.GetPoint(c, event.User().ID, *event.GuildID())
+	points, err := currency.GetBalance(c, event.User().ID, *event.GuildID())
 	if err != nil {
 		return errors.NewError(err)
 	}
@@ -2669,7 +2669,7 @@ func FXCloseHandler(c *components.Components, event *events.ComponentInteraction
 	session.ActivePositionID = &order.ID
 	fx_sessions.Set(session.ID, session)
 
-	points, _, _ := currency.GetPoint(c, event.User().ID, *event.GuildID())
+	points, _ := currency.GetBalance(c, event.User().ID, *event.GuildID())
 	positions, _ := getFXPositions(c, event.User().ID, *event.GuildID())
 
 	if err := discordutil.UpdateMessage(event, discordutil.NewMessageBuilder().
@@ -2755,7 +2755,7 @@ func FXSwitchPositionHandler(c *components.Components, event *events.ComponentIn
 
 	fx_sessions.Set(session.ID, session)
 
-	points, _, err := currency.GetPoint(c, event.User().ID, *event.GuildID())
+	points, err := currency.GetBalance(c, event.User().ID, *event.GuildID())
 	if err != nil {
 		return errors.NewError(err)
 	}
@@ -3436,7 +3436,7 @@ func FXPortfolioCommandHandler(c *components.Components, event *events.Applicati
 		return errors.NewError(err)
 	}
 
-	points, _, err := currency.GetPoint(c, targetUser.ID, *event.GuildID())
+	points, err := currency.GetBalance(c, targetUser.ID, *event.GuildID())
 	if err != nil {
 		return errors.NewError(err)
 	}
