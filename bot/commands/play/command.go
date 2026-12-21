@@ -757,7 +757,7 @@ func buildCommand() *generic.Command {
 			{
 				Duration: 1 * time.Second,
 				Worker: func(c *components.Components, client *bot.Client) error {
-					return CheckAllPositionsLiquidation(c, client)
+					return runFXSchedulerTick(c, client, fxSchedulerGate)
 				},
 			},
 		},
