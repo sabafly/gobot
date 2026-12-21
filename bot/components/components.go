@@ -37,7 +37,7 @@ import (
 type GuildLocaleChangeHook func(ctx context.Context, client *bot.Client, guildID snowflake.ID, resolvedLocale discord.Locale)
 
 func New(ctx context.Context, conf Config, gormDb *database.DB) *Components {
-	return &Components{
+	c := &Components{
 		ctx:              ctx,
 		commandsRegistry: make(map[string]Command),
 		router:           handler.New(),
@@ -45,6 +45,8 @@ func New(ctx context.Context, conf Config, gormDb *database.DB) *Components {
 		gormDb:           gormDb,
 		guildLocaleCache: make(map[snowflake.ID]discord.Locale),
 	}
+	c.pinCache.initLocked()
+	return c
 }
 
 type Components struct {
@@ -63,6 +65,8 @@ type Components struct {
 
 	guildLocaleCacheMu sync.RWMutex
 	guildLocaleCache   map[snowflake.ID]discord.Locale
+
+	pinCache messagePinCache
 
 	schedulerWG sync.WaitGroup
 

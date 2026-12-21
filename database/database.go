@@ -164,3 +164,32 @@ func GetGuildLocaleOverride(ctx context.Context, db *gorm.DB, guildID snowflake.
 	}
 	return loc
 }
+
+// LookupGuildLocale returns the stored fallback locale column for guildID,
+// an empty locale when none is set or no guild row exists, or a database error if lookup fails.
+func LookupGuildLocale(ctx context.Context, db *gorm.DB, guildID snowflake.ID) (discord.Locale, error) {
+	if db == nil || guildID == 0 {
+		return "", nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var row struct {
+		Locale discord.Locale
+	}
+	err := db.WithContext(ctx).
+		Model(&models.Guild{}).
+		Select("locale").
+		Where("id = ?", guildID).
+		Take(&row).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return "", nil
+		}
+		return "", err
+	}
+	if row.Locale == "" || row.Locale == discord.LocaleUnknown {
+		return "", nil
+	}
+	return row.Locale, nil
+}

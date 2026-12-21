@@ -427,3 +427,101 @@ func TestAdminServer_GuildDeleteAndPrune_EvictLocaleCache(t *testing.T) {
 		t.Errorf("expected guildActive locale override preserved after PruneGuilds, got %q", got)
 	}
 }
+
+func TestAdminServer_GuildDeleteAndPrune_EvictPinPresenceCache(t *testing.T) {
+	ctx := context.Background()
+	db := newTestAdminDB(t)
+	createSQLiteModelTable(t, db.DB, &models.MessagePin{})
+	comp := components.New(ctx, components.Config{LocaleDir: "../../locales"}, db)
+
+	guildActive := snowflake.ID(889001)
+	guildToDelete := snowflake.ID(889002)
+	guildToPrune := snowflake.ID(889003)
+	chanActive := snowflake.ID(889101)
+	chanDelete := snowflake.ID(889102)
+	chanPrune := snowflake.ID(889103)
+
+	for _, g := range []models.Guild{
+		{ID: guildActive, Name: "Active Guild", BumpEnabled: true, UpEnabled: true},
+		{ID: guildToDelete, Name: "Delete Guild", BumpEnabled: true, UpEnabled: true},
+		{ID: guildToPrune, Name: "Prune Guild", BumpEnabled: true, UpEnabled: true},
+	} {
+		if err := db.DB.Create(&g).Error; err != nil {
+			t.Fatalf("seed guild %d: %v", g.ID, err)
+		}
+	}
+	// Populate pin presence cache directly (without DB rows) to prove DeleteGuild/PruneGuilds evict the cache.
+	for _, pair := range [][2]snowflake.ID{
+		{guildActive, chanActive},
+		{guildToDelete, chanDelete},
+		{guildToPrune, chanPrune},
+	} {
+		comp.SetMessagePinPresence(pair[0], pair[1], true)
+		hasPin, err := comp.HasMessagePin(ctx, pair[0], pair[1])
+		if err != nil || !hasPin {
+			t.Fatalf("warm HasMessagePin(%d,%d) = %v, %v; want true, nil", pair[0], pair[1], hasPin, err)
+		}
+	}
+
+	botClient := &bot.Client{
+		ApplicationID: snowflake.ID(999001),
+		Caches:        cache.New(cache.WithCaches(cache.FlagsAll)),
+	}
+	botClient.Caches.AddGuild(discord.CacheGuild{
+		ID: guildActive, Name: "Active Guild", PreferredLocale: "ja",
+	})
+
+	oauthSrv := newBBSRoleMockOAuth(t, "sec")
+	defer oauthSrv.Close()
+
+	srv, err := admin.NewServer(admin.ServerDeps{
+		AdminConfig: components.ConfigAdmin{
+			Enabled:   true,
+			PublicURL: "http://127.0.0.1:8080",
+			OAuth:     components.ConfigAdminOAuth{ClientID: "999001", ClientSecret: "sec"},
+			Users: []components.ConfigAdminUser{
+				{UserID: snowflake.ID(1001), Role: admin.RoleSuperAdmin},
+			},
+		},
+		DB:                 db,
+		Components:         comp,
+		Client:             botClient,
+		LogHub:             admin.NewLogHub(32),
+		OAuthAPIBase:       oauthSrv.URL,
+		OAuthAuthorizeBase: oauthSrv.URL + "/oauth2/authorize",
+		OAuthHTTPClient:    oauthSrv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	superCli := loginClient(t, ts.URL, "super")
+
+	// 1. DeleteGuild must evict guildToDelete from pin presence cache.
+	if _, err := superCli.DeleteGuild(ctx, guildToDelete.String()); err != nil {
+		t.Fatalf("DeleteGuild failed: %v", err)
+	}
+	if hasPin, err := comp.HasMessagePin(ctx, guildToDelete, chanDelete); err != nil || hasPin {
+		t.Errorf("expected guildToDelete pin evicted after DeleteGuild, got hasPin=%v err=%v", hasPin, err)
+	}
+	if hasPin, err := comp.HasMessagePin(ctx, guildActive, chanActive); err != nil || !hasPin {
+		t.Errorf("expected guildActive pin preserved after DeleteGuild, got hasPin=%v err=%v", hasPin, err)
+	}
+
+	// 2. PruneGuilds must evict guildToPrune from pin presence cache.
+	dryPrune, err := superCli.PruneGuilds(ctx, true)
+	if err != nil {
+		t.Fatalf("PruneGuilds dry-run failed: %v", err)
+	}
+	if _, err := superCli.PruneGuilds(ctx, false, dryPrune.CandidateIDs...); err != nil {
+		t.Fatalf("PruneGuilds execute failed: %v", err)
+	}
+	if hasPin, err := comp.HasMessagePin(ctx, guildToPrune, chanPrune); err != nil || hasPin {
+		t.Errorf("expected guildToPrune pin evicted after PruneGuilds, got hasPin=%v err=%v", hasPin, err)
+	}
+	if hasPin, err := comp.HasMessagePin(ctx, guildActive, chanActive); err != nil || !hasPin {
+		t.Errorf("expected guildActive pin preserved after PruneGuilds, got hasPin=%v err=%v", hasPin, err)
+	}
+}

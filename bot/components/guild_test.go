@@ -826,3 +826,133 @@ func TestOnGuildReadyAndJoin_CacheDBRestAndDebugQueryCounts(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveGuildLocaleLazy_PrecedenceAndQueryCount(t *testing.T) {
+	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed to open sqlite DB: %v", err)
+	}
+	for _, model := range []any{&models.Guild{}} {
+		if err := createSQLiteTable(gdb, model); err != nil {
+			t.Fatalf("failed to create table for %T: %v", model, err)
+		}
+	}
+
+	var selectCount int
+	if err := gdb.Callback().Query().Before("gorm:query").Register("test_count_lazy_locale", func(_ *gorm.DB) {
+		selectCount++
+	}); err != nil {
+		t.Fatalf("register callback: %v", err)
+	}
+	defer func() { _ = gdb.Callback().Query().Remove("test_count_lazy_locale") }()
+
+	ctx := context.Background()
+	c := components.New(ctx, components.Config{}, &database.DB{DB: gdb})
+	guildID := snowflake.ID(556001)
+	if err := gdb.Create(&models.Guild{ID: guildID, Name: "LazyGuild", Locale: discord.LocaleGerman}).Error; err != nil {
+		t.Fatalf("seed guild: %v", err)
+	}
+
+	client := &bot.Client{
+		Caches: cache.New(cache.WithCaches(cache.FlagsAll)),
+	}
+	client.Caches.AddGuild(discord.CacheGuild{
+		ID:              guildID,
+		Name:            "LazyGuild",
+		PreferredLocale: "en-US",
+	})
+
+	// 1. Warm guildLocaleCache with empty override, then PreferredLocale resolves with 0 DB queries.
+	_ = c.GuildLocaleOverride(ctx, guildID)
+	selectCount = 0
+	if got := c.ResolveGuildLocaleLazy(ctx, client, guildID); got != discord.LocaleEnglishUS {
+		t.Fatalf("expected PreferredLocale en-US, got %q", got)
+	}
+	if selectCount != 0 {
+		t.Fatalf("expected 0 DB queries when guildLocaleCache is warm and PreferredLocale is present, got %d", selectCount)
+	}
+
+	// 2. Explicit DB override beats PreferredLocale with 0 DB queries (write-through cache).
+	if err := c.SetGuildLocaleOverride(ctx, guildID, discord.LocaleJapanese); err != nil {
+		t.Fatalf("SetGuildLocaleOverride: %v", err)
+	}
+	selectCount = 0
+	if got := c.ResolveGuildLocaleLazy(ctx, client, guildID); got != discord.LocaleJapanese {
+		t.Fatalf("expected override ja, got %q", got)
+	}
+	if selectCount != 0 {
+		t.Fatalf("expected 0 DB queries when guildLocaleCache has override, got %d", selectCount)
+	}
+
+	// 3. Clearing override and removing Discord guild cache falls back to DB guilds.locale (1 query).
+	if err := c.SetGuildLocaleOverride(ctx, guildID, ""); err != nil {
+		t.Fatalf("clear override: %v", err)
+	}
+	selectCount = 0
+	if got := c.ResolveGuildLocaleLazy(ctx, nil, guildID); got != discord.LocaleGerman {
+		t.Fatalf("expected DB locale fallback de, got %q", got)
+	}
+	if selectCount != 1 {
+		t.Fatalf("expected 1 DB query for lazy locale fallback, got %d", selectCount)
+	}
+
+	// 4. Empty DB locale falls back to i18n.DefaultLocale().
+	emptyGuildID := snowflake.ID(556002)
+	if err := gdb.Create(&models.Guild{ID: emptyGuildID, Name: "EmptyLocaleGuild"}).Error; err != nil {
+		t.Fatalf("seed empty guild: %v", err)
+	}
+	if got := c.ResolveGuildLocaleLazy(ctx, nil, emptyGuildID); got != i18n.DefaultLocale() {
+		t.Fatalf("expected default locale %q, got %q", i18n.DefaultLocale(), got)
+	}
+}
+
+func TestOnGuildLeave_EvictsPinPresenceCache(t *testing.T) {
+	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed to open sqlite DB: %v", err)
+	}
+	for _, model := range []any{&models.Guild{}, &models.MessagePin{}, &models.WordSuffix{}} {
+		if err := createSQLiteTable(gdb, model); err != nil {
+			t.Fatalf("failed to create table for %T: %v", model, err)
+		}
+	}
+
+	ctx := context.Background()
+	c := components.New(ctx, components.Config{}, &database.DB{DB: gdb})
+	guildLeaveID := snowflake.ID(557001)
+	guildKeepID := snowflake.ID(557002)
+	chanLeaveID := snowflake.ID(557101)
+	chanKeepID := snowflake.ID(557102)
+
+	for _, g := range []models.Guild{
+		{ID: guildLeaveID, Name: "LeavingGuild"},
+		{ID: guildKeepID, Name: "KeepingGuild"},
+	} {
+		if err := gdb.Create(&g).Error; err != nil {
+			t.Fatalf("seed guild: %v", err)
+		}
+	}
+	// Seed cached pin presence directly (without DB rows) so we prove OnGuildLeave evicts the cache.
+	c.SetMessagePinPresence(guildLeaveID, chanLeaveID, true)
+	c.SetMessagePinPresence(guildKeepID, chanKeepID, true)
+
+	if hasPin, err := c.HasMessagePin(ctx, guildLeaveID, chanLeaveID); err != nil || !hasPin {
+		t.Fatalf("expected leaving guild pin cached=true, got hasPin=%v err=%v", hasPin, err)
+	}
+	if hasPin, err := c.HasMessagePin(ctx, guildKeepID, chanKeepID); err != nil || !hasPin {
+		t.Fatalf("expected keeping guild pin cached=true, got hasPin=%v err=%v", hasPin, err)
+	}
+
+	c.OnGuildLeave()(&events.GuildLeave{
+		Guild: discord.CacheGuild{ID: guildLeaveID, Name: "LeavingGuild"},
+	})
+
+	// Leaving guild's pin cache entry must be evicted and re-read from DB as false.
+	if hasPin, err := c.HasMessagePin(ctx, guildLeaveID, chanLeaveID); err != nil || hasPin {
+		t.Fatalf("expected leaving guild pin absent after OnGuildLeave, got hasPin=%v err=%v", hasPin, err)
+	}
+	// Unrelated guild's pin cache entry remains cached as true.
+	if hasPin, err := c.HasMessagePin(ctx, guildKeepID, chanKeepID); err != nil || !hasPin {
+		t.Fatalf("expected keeping guild pin still cached, got hasPin=%v err=%v", hasPin, err)
+	}
+}

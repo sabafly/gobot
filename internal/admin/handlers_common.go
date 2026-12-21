@@ -878,6 +878,7 @@ func (s *Server) handleDeleteGuild(w http.ResponseWriter, r *http.Request, auth 
 	}
 	if s.components != nil {
 		s.components.EvictGuildLocaleOverride(gid)
+		s.components.EvictMessagePinPresenceByGuild(gid)
 	}
 	s.audit.RecordAction(ctx, auth.Session.UserID, auth.Principal.DisplayName, auth.Principal.Role,
 		"guild.delete", "guild", gid.String(),
@@ -1024,6 +1025,7 @@ func (s *Server) handlePruneGuilds(w http.ResponseWriter, r *http.Request, auth 
 	}
 	if s.components != nil {
 		s.components.EvictGuildLocaleOverride(ids...)
+		s.components.EvictMessagePinPresenceByGuild(ids...)
 	}
 
 	resp.DeletedCount = int(deletedTotal)
