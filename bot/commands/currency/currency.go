@@ -1,9 +1,12 @@
 package currency
 
 import (
+	"cmp"
 	"fmt"
 	"log/slog"
+	"math"
 	"math/rand/v2"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -809,6 +812,125 @@ func AddCurrencyTx(tx *gorm.DB, userID snowflake.ID, guildID snowflake.ID, point
 // AddPointTx is an alias for AddCurrencyTx for backward compatibility
 func AddPointTx(tx *gorm.DB, userID snowflake.ID, guildID snowflake.ID, point int64) error {
 	return AddCurrencyTx(tx, userID, guildID, point)
+}
+
+// CurrencyCredit represents a non-negative currency credit for a single user.
+type CurrencyCredit struct {
+	UserID snowflake.ID
+	Amount int64
+}
+
+// AddCurrencyBatchTx atomically credits multiple users in one guild inside an existing transaction.
+// Every amount is validated upfront; any negative amount or int64 overflow aborts before any SQL write.
+// Zero-amount entries are skipped, duplicate user IDs are merged, and writes are ordered by UserID ascending.
+func AddCurrencyBatchTx(tx *gorm.DB, guildID snowflake.ID, credits []CurrencyCredit) error {
+	if len(credits) == 0 {
+		return nil
+	}
+
+	merged := make(map[snowflake.ID]int64, len(credits))
+	for _, c := range credits {
+		if c.Amount < 0 {
+			return errors.NewError(fmt.Errorf("cannot add negative amount: %d", c.Amount))
+		}
+		if c.Amount == 0 {
+			continue
+		}
+		if existing, ok := merged[c.UserID]; ok {
+			if c.Amount > math.MaxInt64-existing {
+				return errors.NewError(fmt.Errorf("currency credit overflow for user %d", c.UserID))
+			}
+			merged[c.UserID] = existing + c.Amount
+		} else {
+			merged[c.UserID] = c.Amount
+		}
+	}
+	if len(merged) == 0 {
+		return nil
+	}
+
+	ordered := make([]CurrencyCredit, 0, len(merged))
+	for uid, amt := range merged {
+		ordered = append(ordered, CurrencyCredit{UserID: uid, Amount: amt})
+	}
+	slices.SortFunc(ordered, func(a, b CurrencyCredit) int {
+		return cmp.Compare(a.UserID, b.UserID)
+	})
+
+	var activeSeason models.CurrencySeason
+	hasActiveSeason := false
+	err := tx.Where("guild_id = ? AND is_active = ?", guildID, true).First(&activeSeason).Error
+	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		slog.Error("failed to find active season", "error", err, "guild_id", guildID)
+		return errors.NewError(err)
+	}
+	if err == nil {
+		hasActiveSeason = true
+	}
+
+	isSQLite := tx.Name() == "sqlite"
+	pointsExpr := gorm.Expr("points + VALUES(points)")
+	seasonPointsExpr := gorm.Expr("points_earned + VALUES(points_earned)")
+	if isSQLite {
+		pointsExpr = gorm.Expr("currencies.points + excluded.points")
+		seasonPointsExpr = gorm.Expr("currency_season_users.points_earned + excluded.points_earned")
+	}
+
+	for start := 0; start < len(ordered); start += currencyBatchSize {
+		end := min(start+currencyBatchSize, len(ordered))
+		chunk := ordered[start:end]
+
+		users := make([]models.User, len(chunk))
+		currencies := make([]models.Currency, len(chunk))
+		for i, item := range chunk {
+			users[i] = models.User{
+				ID:        item.UserID,
+				DMEnabled: true,
+			}
+			currencies[i] = models.Currency{
+				UserID:  item.UserID,
+				GuildID: guildID,
+				Points:  item.Amount,
+			}
+		}
+
+		if err := tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "id"}},
+			DoNothing: true,
+		}).Create(&users).Error; err != nil {
+			slog.Error("failed to ensure users for batch credit", "error", err, "guild_id", guildID)
+			return errors.NewError(err)
+		}
+
+		if err := tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "user_id"}, {Name: "guild_id"}},
+			DoUpdates: clause.Assignments(map[string]any{"points": pointsExpr}),
+		}).Create(&currencies).Error; err != nil {
+			slog.Error("failed to upsert batch user points", "error", err, "guild_id", guildID)
+			return errors.NewError(err)
+		}
+
+		if hasActiveSeason {
+			seasonUsers := make([]models.CurrencySeasonUser, len(chunk))
+			for i, item := range chunk {
+				seasonUsers[i] = models.CurrencySeasonUser{
+					SeasonID:     activeSeason.ID,
+					UserID:       item.UserID,
+					GuildID:      guildID,
+					PointsEarned: item.Amount,
+				}
+			}
+			if err := tx.Clauses(clause.OnConflict{
+				Columns:   []clause.Column{{Name: "season_id"}, {Name: "user_id"}},
+				DoUpdates: clause.Assignments(map[string]any{"points_earned": seasonPointsExpr}),
+			}).Create(&seasonUsers).Error; err != nil {
+				slog.Error("failed to upsert batch season user points", "error", err, "guild_id", guildID, "season_id", activeSeason.ID)
+				return errors.NewError(err)
+			}
+		}
+	}
+
+	return nil
 }
 
 // DeductCurrencyTx atomically deducts amount from a user's balance within tx if points >= amount.

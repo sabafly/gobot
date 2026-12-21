@@ -5,6 +5,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -15,6 +16,7 @@ import (
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	"gorm.io/gorm/logger"
 
 	"github.com/sabafly/gobot/database/models"
 )
@@ -551,5 +553,393 @@ func TestService_ReusingComponentsGormDBDoesNotLeakTableAcrossQueries(t *testing
 	}
 	if len(closedView.Options) != 2 {
 		t.Fatalf("expected 2 options in closedView, got %d", len(closedView.Options))
+	}
+}
+
+type betSQLCounterLogger struct {
+	mu      sync.Mutex
+	queries []string
+}
+
+func (l *betSQLCounterLogger) LogMode(logger.LogLevel) logger.Interface { return l }
+func (l *betSQLCounterLogger) Info(context.Context, string, ...any)     {}
+func (l *betSQLCounterLogger) Warn(context.Context, string, ...any)     {}
+func (l *betSQLCounterLogger) Error(context.Context, string, ...any)    {}
+func (l *betSQLCounterLogger) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
+	sqlStr, _ := fc()
+	l.mu.Lock()
+	l.queries = append(l.queries, sqlStr)
+	l.mu.Unlock()
+}
+
+func (l *betSQLCounterLogger) reset() {
+	l.mu.Lock()
+	l.queries = nil
+	l.mu.Unlock()
+}
+
+func (l *betSQLCounterLogger) snapshot() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]string, len(l.queries))
+	copy(out, l.queries)
+	return out
+}
+
+func setupCountingTestDB(tb testing.TB) (*gorm.DB, *betSQLCounterLogger) {
+	tb.Helper()
+	counter := &betSQLCounterLogger{}
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{
+		Logger: counter,
+	})
+	if err != nil {
+		tb.Fatalf("failed to open sqlite db: %v", err)
+	}
+	for _, m := range []any{
+		&models.User{},
+		&models.Currency{},
+		&models.CurrencySeason{},
+		&models.CurrencySeasonUser{},
+	} {
+		if err := createSQLiteTable(db, m); err != nil {
+			tb.Fatalf("failed to create sqlite table for %T: %v", m, err)
+		}
+	}
+	if err := db.AutoMigrate(
+		&models.BetSession{},
+		&models.BetSessionOption{},
+		&models.BetWager{},
+	); err != nil {
+		tb.Fatalf("failed to migrate bet models: %v", err)
+	}
+	return db, counter
+}
+
+func TestService_BatchCreditsParity_UsersAndSeasons(t *testing.T) {
+	for _, activeSeason := range []bool{true, false} {
+		name := "InactiveSeason"
+		if activeSeason {
+			name = "ActiveSeason"
+		}
+		t.Run(name, func(t *testing.T) {
+			guildID := snowflake.ID(4100)
+			channelID := snowflake.ID(4200)
+
+			// 1. SettleSession with existing user + missing user (deleted user/currency rows prior to settle)
+			t.Run("SettleSession", func(t *testing.T) {
+				db := setupTestDB(t)
+				svc := NewService(db)
+				owner := snowflake.ID(10)
+				existingWinner := snowflake.ID(11)
+				missingWinner := snowflake.ID(12)
+				loser := snowflake.ID(13)
+
+				seedBalance(t, db, guildID, owner, 500)
+				seedBalance(t, db, guildID, existingWinner, 500)
+				seedBalance(t, db, guildID, missingWinner, 500)
+				seedBalance(t, db, guildID, loser, 500)
+
+				season := models.CurrencySeason{ID: uuid.New(), GuildID: guildID, Name: "S", IsActive: activeSeason}
+				if err := db.Create(&season).Error; err != nil {
+					t.Fatalf("create season: %v", err)
+				}
+
+				view, err := svc.CreatePoll(CreatePollInput{
+					GuildID:   guildID,
+					ChannelID: channelID,
+					OwnerID:   owner,
+					Title:     "Parity Settle",
+					Options:   []string{"Win", "Lose"},
+					PrizePool: 100,
+				})
+				if err != nil {
+					t.Fatalf("CreatePoll: %v", err)
+				}
+				winOpt := view.Options[0].Option.ID
+				loseOpt := view.Options[1].Option.ID
+
+				if _, err := svc.PlaceWager(view.Session.ID, existingWinner, winOpt, 100); err != nil {
+					t.Fatalf("wager existingWinner: %v", err)
+				}
+				if _, err := svc.PlaceWager(view.Session.ID, missingWinner, winOpt, 100); err != nil {
+					t.Fatalf("wager missingWinner: %v", err)
+				}
+				if _, err := svc.PlaceWager(view.Session.ID, loser, loseOpt, 200); err != nil {
+					t.Fatalf("wager loser: %v", err)
+				}
+				if _, err := svc.CloseVoting(view.Session.ID); err != nil {
+					t.Fatalf("CloseVoting: %v", err)
+				}
+
+				// Simulate missing user/currency/season rows for missingWinner before settlement.
+				db.Where("user_id = ? AND guild_id = ?", missingWinner, guildID).Delete(&models.Currency{})
+				db.Where("season_id = ? AND user_id = ?", season.ID, missingWinner).Delete(&models.CurrencySeasonUser{})
+				db.Where("id = ?", missingWinner).Delete(&models.User{})
+
+				// Total pool = 100 (prize) + 100 + 100 + 200 = 500, split evenly: 250 each winner.
+				if _, _, err := svc.SettleSession(view.Session.ID, []uuid.UUID{winOpt}); err != nil {
+					t.Fatalf("SettleSession: %v", err)
+				}
+
+				if got := getBalance(t, db, guildID, existingWinner); got != 400+250 {
+					t.Errorf("existingWinner balance: want 650, got %d", got)
+				}
+				if got := getBalance(t, db, guildID, missingWinner); got != 250 {
+					t.Errorf("missingWinner balance: want 250, got %d", got)
+				}
+				if got := getBalance(t, db, guildID, loser); got != 300 {
+					t.Errorf("loser balance: want 300, got %d", got)
+				}
+
+				if activeSeason {
+					if got := getSeasonEarned(t, db, season.ID, existingWinner); got != -100+250 {
+						t.Errorf("existingWinner season: want 150, got %d", got)
+					}
+					if got := getSeasonEarned(t, db, season.ID, missingWinner); got != 250 {
+						t.Errorf("missingWinner season: want 250, got %d", got)
+					}
+					if got := getSeasonEarned(t, db, season.ID, loser); got != -200 {
+						t.Errorf("loser season: want -200, got %d", got)
+					}
+				} else {
+					var count int64
+					db.Model(&models.CurrencySeasonUser{}).Where("season_id = ?", season.ID).Count(&count)
+					if count != 0 {
+						t.Errorf("expected 0 season user rows for inactive season, got %d", count)
+					}
+				}
+			})
+
+			// 2. CancelSession refunds existing + missing users cleanly
+			t.Run("CancelSession", func(t *testing.T) {
+				db := setupTestDB(t)
+				svc := NewService(db)
+				owner := snowflake.ID(20)
+				u1 := snowflake.ID(21)
+				u2 := snowflake.ID(22)
+
+				seedBalance(t, db, guildID, owner, 500)
+				seedBalance(t, db, guildID, u1, 500)
+				seedBalance(t, db, guildID, u2, 500)
+
+				season := models.CurrencySeason{ID: uuid.New(), GuildID: guildID, Name: "S", IsActive: activeSeason}
+				if err := db.Create(&season).Error; err != nil {
+					t.Fatalf("create season: %v", err)
+				}
+
+				view, err := svc.CreatePoll(CreatePollInput{
+					GuildID:   guildID,
+					ChannelID: channelID,
+					OwnerID:   owner,
+					Title:     "Parity Cancel",
+					Options:   []string{"A", "B"},
+					PrizePool: 150,
+				})
+				if err != nil {
+					t.Fatalf("CreatePoll: %v", err)
+				}
+				if _, err := svc.PlaceWager(view.Session.ID, u1, view.Options[0].Option.ID, 120); err != nil {
+					t.Fatalf("wager u1: %v", err)
+				}
+				if _, err := svc.PlaceWager(view.Session.ID, u2, view.Options[1].Option.ID, 80); err != nil {
+					t.Fatalf("wager u2: %v", err)
+				}
+
+				// Remove u2's user/currency/season rows before cancellation.
+				db.Where("user_id = ? AND guild_id = ?", u2, guildID).Delete(&models.Currency{})
+				db.Where("season_id = ? AND user_id = ?", season.ID, u2).Delete(&models.CurrencySeasonUser{})
+				db.Where("id = ?", u2).Delete(&models.User{})
+
+				if _, _, err := svc.CancelSession(view.Session.ID); err != nil {
+					t.Fatalf("CancelSession: %v", err)
+				}
+
+				if got := getBalance(t, db, guildID, owner); got != 500 {
+					t.Errorf("owner balance: want 500, got %d", got)
+				}
+				if got := getBalance(t, db, guildID, u1); got != 500 {
+					t.Errorf("u1 balance: want 500, got %d", got)
+				}
+				if got := getBalance(t, db, guildID, u2); got != 80 {
+					t.Errorf("u2 balance: want 80, got %d", got)
+				}
+
+				if activeSeason {
+					if got := getSeasonEarned(t, db, season.ID, owner); got != 0 {
+						t.Errorf("owner season: want 0, got %d", got)
+					}
+					if got := getSeasonEarned(t, db, season.ID, u1); got != 0 {
+						t.Errorf("u1 season: want 0, got %d", got)
+					}
+					if got := getSeasonEarned(t, db, season.ID, u2); got != 80 {
+						t.Errorf("u2 season: want 80, got %d", got)
+					}
+				} else {
+					var count int64
+					db.Model(&models.CurrencySeasonUser{}).Where("season_id = ?", season.ID).Count(&count)
+					if count != 0 {
+						t.Errorf("expected 0 season user rows for inactive season, got %d", count)
+					}
+				}
+			})
+
+			// 3. ProcessExpiredEntry cancels under-subscribed race and refunds owner + entrant (including missing user)
+			t.Run("ProcessExpiredEntry", func(t *testing.T) {
+				db := setupTestDB(t)
+				svc := NewService(db)
+				owner := snowflake.ID(30)
+				entrant := snowflake.ID(31)
+
+				seedBalance(t, db, guildID, owner, 500)
+				seedBalance(t, db, guildID, entrant, 500)
+
+				season := models.CurrencySeason{ID: uuid.New(), GuildID: guildID, Name: "S", IsActive: activeSeason}
+				if err := db.Create(&season).Error; err != nil {
+					t.Fatalf("create season: %v", err)
+				}
+
+				now := time.Now()
+				deadline := now.Add(time.Minute)
+				view, err := svc.CreateRace(CreateRaceInput{
+					GuildID:       guildID,
+					ChannelID:     channelID,
+					OwnerID:       owner,
+					Title:         "Parity Expired Race",
+					EntryFee:      75,
+					PrizePool:     200,
+					EntryDeadline: &deadline,
+				})
+				if err != nil {
+					t.Fatalf("CreateRace: %v", err)
+				}
+				if _, err := svc.EnterRace(view.Session.ID, entrant, "Runner1"); err != nil {
+					t.Fatalf("EnterRace: %v", err)
+				}
+
+				// Remove entrant's user/currency/season rows before expiration.
+				db.Where("user_id = ? AND guild_id = ?", entrant, guildID).Delete(&models.Currency{})
+				db.Where("season_id = ? AND user_id = ?", season.ID, entrant).Delete(&models.CurrencySeasonUser{})
+				db.Where("id = ?", entrant).Delete(&models.User{})
+
+				expiredView, settlement, transitioned, err := svc.ProcessExpiredEntry(view.Session.ID, deadline.Add(time.Second))
+				if err != nil || !transitioned || expiredView == nil || settlement == nil {
+					t.Fatalf("ProcessExpiredEntry failed: transitioned=%v err=%v", transitioned, err)
+				}
+				if expiredView.Session.Status != models.BetStatusCancelled {
+					t.Fatalf("expected cancelled status, got %s", expiredView.Session.Status)
+				}
+
+				if got := getBalance(t, db, guildID, owner); got != 500 {
+					t.Errorf("owner balance: want 500, got %d", got)
+				}
+				if got := getBalance(t, db, guildID, entrant); got != 75 {
+					t.Errorf("entrant balance: want 75, got %d", got)
+				}
+				if activeSeason {
+					if got := getSeasonEarned(t, db, season.ID, owner); got != 0 {
+						t.Errorf("owner season: want 0, got %d", got)
+					}
+					if got := getSeasonEarned(t, db, season.ID, entrant); got != 75 {
+						t.Errorf("entrant season: want 75, got %d", got)
+					}
+				} else {
+					var count int64
+					db.Model(&models.CurrencySeasonUser{}).Where("season_id = ?", season.ID).Count(&count)
+					if count != 0 {
+						t.Errorf("expected 0 season user rows for inactive season, got %d", count)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestService_SettleSession_100CreditedUsersConstantCurrencySQL(t *testing.T) {
+	db, counter := setupCountingTestDB(t)
+	svc := NewService(db)
+
+	guildID := snowflake.ID(5100)
+	channelID := snowflake.ID(5200)
+	owner := snowflake.ID(9999)
+
+	seedBalance(t, db, guildID, owner, 10_000)
+	season := models.CurrencySeason{ID: uuid.New(), GuildID: guildID, Name: "S100", IsActive: true}
+	if err := db.Create(&season).Error; err != nil {
+		t.Fatalf("create season: %v", err)
+	}
+
+	view, err := svc.CreatePoll(CreatePollInput{
+		GuildID:   guildID,
+		ChannelID: channelID,
+		OwnerID:   owner,
+		Title:     "100 Winners Poll",
+		Options:   []string{"Winner", "Loser"},
+		PrizePool: 1000,
+	})
+	if err != nil {
+		t.Fatalf("CreatePoll: %v", err)
+	}
+	winOpt := view.Options[0].Option.ID
+
+	const creditedUsers = 100
+	users := make([]models.User, creditedUsers)
+	currencies := make([]models.Currency, creditedUsers)
+	wagers := make([]models.BetWager, creditedUsers)
+	for i := range creditedUsers {
+		uid := snowflake.ID(10000 + i)
+		users[i] = models.User{ID: uid, DMEnabled: true}
+		currencies[i] = models.Currency{UserID: uid, GuildID: guildID, Points: 500}
+		wagers[i] = models.BetWager{
+			ID:        uuid.New(),
+			SessionID: view.Session.ID,
+			UserID:    uid,
+			OptionID:  winOpt,
+			Amount:    100,
+		}
+	}
+	if err := db.Create(&users).Error; err != nil {
+		t.Fatalf("seed users: %v", err)
+	}
+	if err := db.Create(&currencies).Error; err != nil {
+		t.Fatalf("seed currencies: %v", err)
+	}
+	if err := db.Create(&wagers).Error; err != nil {
+		t.Fatalf("seed wagers: %v", err)
+	}
+	if _, err := svc.CloseVoting(view.Session.ID); err != nil {
+		t.Fatalf("CloseVoting: %v", err)
+	}
+
+	counter.reset()
+	if _, _, err := svc.SettleSession(view.Session.ID, []uuid.UUID{winOpt}); err != nil {
+		t.Fatalf("SettleSession(100 users): %v", err)
+	}
+
+	// Count SQL statements touching currency-related tables (users, currencies, currency_seasons, currency_season_users).
+	stmts := counter.snapshot()
+	currencyStmts := 0
+	for _, s := range stmts {
+		u := strings.ToUpper(s)
+		if strings.Contains(u, "`USERS`") ||
+			strings.Contains(u, "`CURRENCIES`") ||
+			strings.Contains(u, "`CURRENCY_SEASONS`") ||
+			strings.Contains(u, "`CURRENCY_SEASON_USERS`") {
+			currencyStmts++
+		}
+	}
+	// 100 credited users = 1 batch chunk -> at most 5 currency SQL statements (expect 4: season SELECT + 3 bulk upserts).
+	if currencyStmts > 5 {
+		t.Fatalf("expected <= 5 currency SQL statements for 100 credited users, got %d (total=%d): %v", currencyStmts, len(stmts), stmts)
+	}
+
+	// Verify payout accuracy: total pool = 1000 (prize) + 100*100 = 11000 -> 110 per winner.
+	for i := range creditedUsers {
+		uid := snowflake.ID(10000 + i)
+		if got := getBalance(t, db, guildID, uid); got != 500+110 {
+			t.Fatalf("user %d balance: want 610, got %d", uid, got)
+		}
+		if got := getSeasonEarned(t, db, season.ID, uid); got != 110 {
+			t.Fatalf("user %d season earned: want 110, got %d", uid, got)
+		}
 	}
 }
