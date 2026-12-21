@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/disgoorg/snowflake/v2"
 	"gorm.io/gorm"
@@ -53,6 +54,90 @@ const (
 	maxFKCleanupDepth  = 64
 	fkCleanupBatchSize = 500
 )
+
+type cachedFKGraph struct {
+	caseSensitiveTables bool
+	childrenByParent    map[string][]schemaFKConstraint
+}
+
+var (
+	// schemaFKGraphCache maps *sql.DB -> *cachedFKGraph (read-only after creation).
+	schemaFKGraphCache sync.Map
+	// wordSuffixTableCache maps *sql.DB -> bool (whether word_suffixes table exists).
+	wordSuffixTableCache sync.Map
+)
+
+func buildCachedFKGraph(edges []schemaFKConstraint, caseSensitive bool) *cachedFKGraph {
+	g := &cachedFKGraph{
+		caseSensitiveTables: caseSensitive,
+		childrenByParent:    make(map[string][]schemaFKConstraint),
+	}
+	for _, e := range edges {
+		key := e.refTable
+		if !caseSensitive {
+			key = strings.ToLower(key)
+		}
+		g.childrenByParent[key] = append(g.childrenByParent[key], e)
+	}
+	return g
+}
+
+func getOrDiscoverSchemaFKGraph(tx *gorm.DB) (*cachedFKGraph, error) {
+	sqlDB, dbErr := tx.DB()
+	if dbErr == nil && sqlDB != nil {
+		if cached, ok := schemaFKGraphCache.Load(sqlDB); ok {
+			return cached.(*cachedFKGraph), nil
+		}
+	}
+
+	edges, caseSensitive, err := discoverSchemaForeignKeys(tx)
+	if err != nil {
+		return nil, err
+	}
+
+	graph := buildCachedFKGraph(edges, caseSensitive)
+	if dbErr == nil && sqlDB != nil {
+		schemaFKGraphCache.Store(sqlDB, graph)
+	}
+	return graph, nil
+}
+
+// HasWordSuffixTable reports whether the word_suffixes table exists for tx's
+// underlying *sql.DB handle, caching the result per *sql.DB to avoid repeated
+// metadata queries on every guild leave. Falls back to an uncached check if
+// tx.DB() cannot resolve an underlying *sql.DB.
+func HasWordSuffixTable(tx *gorm.DB) bool {
+	if tx == nil {
+		return false
+	}
+	sqlDB, dbErr := tx.DB()
+	if dbErr == nil && sqlDB != nil {
+		if cached, ok := wordSuffixTableCache.Load(sqlDB); ok {
+			return cached.(bool)
+		}
+	}
+
+	exists := tx.Migrator().HasTable(&models.WordSuffix{})
+	if dbErr == nil && sqlDB != nil {
+		wordSuffixTableCache.Store(sqlDB, exists)
+	}
+	return exists
+}
+
+// ResetSchemaFKCache clears cached foreign-key graph and word_suffixes table
+// metadata for db's underlying *sql.DB handle, or clears all cached entries
+// when db is nil.
+func ResetSchemaFKCache(db *gorm.DB) {
+	if db == nil {
+		schemaFKGraphCache.Clear()
+		wordSuffixTableCache.Clear()
+		return
+	}
+	if sqlDB, err := db.DB(); err == nil && sqlDB != nil {
+		schemaFKGraphCache.Delete(sqlDB)
+		wordSuffixTableCache.Delete(sqlDB)
+	}
+}
 
 type fkCleanupContext struct {
 	caseSensitiveTables bool
@@ -97,19 +182,15 @@ func DeleteGuildsWithDependentsTx(tx *gorm.DB, guildIDs []snowflake.ID) (int64, 
 		return 0, nil
 	}
 
-	edges, caseSensitive, err := discoverSchemaForeignKeys(tx)
+	graph, err := getOrDiscoverSchemaFKGraph(tx)
 	if err != nil {
 		return 0, fmt.Errorf("discover foreign keys: %w", err)
 	}
 
 	fc := &fkCleanupContext{
-		caseSensitiveTables: caseSensitive,
-		childrenByParent:    make(map[string][]schemaFKConstraint),
+		caseSensitiveTables: graph.caseSensitiveTables,
+		childrenByParent:    graph.childrenByParent,
 		visitedRows:         make(map[string]bool),
-	}
-	for _, e := range edges {
-		key := fc.normTable(e.refTable)
-		fc.childrenByParent[key] = append(fc.childrenByParent[key], e)
 	}
 
 	tuples := make([][]any, len(existingIDs))
