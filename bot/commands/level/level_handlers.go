@@ -22,6 +22,7 @@ package level
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -29,8 +30,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/disgo/events"
 	"github.com/disgoorg/disgo/rest"
@@ -547,6 +550,156 @@ func excludeChannelListHandler(c *components.Components, event *events.Applicati
 	return nil
 }
 
+const (
+	mee6MemberFetchConcurrency = 5
+	maxMee6GetMemberAttempts   = 3
+)
+
+var (
+	mee6LeaderboardBaseURL   = "https://mee6.xyz/api/plugins/levels/leaderboard"
+	mee6MemberRetryBaseDelay = 500 * time.Millisecond
+)
+
+type mee6LeaderboardPlayer struct {
+	userID snowflake.ID
+	xp     xppoint.XP
+}
+
+func fetchMee6MemberWithRetry(ctx context.Context, client *bot.Client, guildID, userID snowflake.ID) (*discord.Member, bool, error) {
+	var dm *discord.Member
+	var getErr error
+	for attempt := 1; attempt <= maxMee6GetMemberAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		dm, getErr = client.Rest.GetMember(guildID, userID, rest.WithCtx(ctx))
+		if getErr == nil {
+			return dm, false, nil
+		}
+		var restErr *rest.Error
+		if errors.As(getErr, &restErr) && restErr.Response != nil && restErr.Response.StatusCode == http.StatusNotFound {
+			return nil, true, nil
+		}
+		if attempt < maxMee6GetMemberAttempts {
+			timer := time.NewTimer(time.Duration(attempt) * mee6MemberRetryBaseDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, false, ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	return nil, false, getErr
+}
+
+func resolveMee6PageMembers(ctx context.Context, client *bot.Client, guildID snowflake.ID, players []mee6LeaderboardPlayer) ([]mee6ImportEntry, error) {
+	if len(players) == 0 {
+		return nil, nil
+	}
+
+	resolvedByID := make(map[snowflake.ID]*discord.Member, len(players))
+	var misses []snowflake.ID
+	seen := make(map[snowflake.ID]struct{}, len(players))
+
+	for _, player := range players {
+		if _, ok := seen[player.userID]; ok {
+			continue
+		}
+		seen[player.userID] = struct{}{}
+
+		if client != nil && client.Caches != nil {
+			if cached, ok := client.Caches.Member(guildID, player.userID); ok {
+				member := cached
+				resolvedByID[player.userID] = &member
+				continue
+			}
+		}
+		misses = append(misses, player.userID)
+	}
+
+	if len(misses) > 0 {
+		if client == nil || client.Rest == nil {
+			return nil, fmt.Errorf("discord REST client is nil")
+		}
+
+		fetchCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		jobs := make(chan snowflake.ID, len(misses))
+		for _, uid := range misses {
+			jobs <- uid
+		}
+		close(jobs)
+
+		var (
+			mu       sync.Mutex
+			errOnce  sync.Once
+			fatalErr error
+			wg       sync.WaitGroup
+		)
+
+		workerCount := min(mee6MemberFetchConcurrency, len(misses))
+		for range workerCount {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for uid := range jobs {
+					if fetchCtx.Err() != nil {
+						return
+					}
+					dm, notFound, err := fetchMee6MemberWithRetry(fetchCtx, client, guildID, uid)
+					if err != nil {
+						errOnce.Do(func() {
+							fatalErr = err
+							cancel()
+						})
+						return
+					}
+					if notFound || dm == nil {
+						continue
+					}
+					if client.Caches != nil {
+						if dm.GuildID == 0 {
+							dm.GuildID = guildID
+						}
+						client.Caches.AddMember(*dm)
+					}
+					mu.Lock()
+					resolvedByID[uid] = dm
+					mu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+
+		if fatalErr != nil {
+			return nil, fatalErr
+		}
+	}
+
+	entries := make([]mee6ImportEntry, 0, len(players))
+	idxByUser := make(map[snowflake.ID]int, len(players))
+	for _, player := range players {
+		dm := resolvedByID[player.userID]
+		if dm == nil || dm.User.Bot || dm.User.System {
+			continue
+		}
+		entry := mee6ImportEntry{
+			User: dm.User,
+			XP:   player.xp,
+		}
+		if idx, ok := idxByUser[dm.User.ID]; ok {
+			entries[idx] = entry
+		} else {
+			idxByUser[dm.User.ID] = len(entries)
+			entries = append(entries, entry)
+		}
+	}
+
+	return entries, nil
+}
+
 func importMee6Handler(c *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
 	g, err := c.GuildCreateID(c.Ctx(), *event.GuildID())
 	if err != nil {
@@ -564,7 +717,7 @@ func importMee6Handler(c *components.Components, event *events.ApplicationComman
 	slog.Info("mee6インポート開始", slog.Any("gid", event.GuildID()))
 
 	importedCount := 0
-	url := fmt.Sprintf("https://mee6.xyz/api/plugins/levels/leaderboard/%s", event.GuildID().String())
+	url := fmt.Sprintf("%s/%s", strings.TrimRight(mee6LeaderboardBaseURL, "/"), event.GuildID().String())
 	client := &http.Client{Timeout: 10 * time.Second}
 	for page := 0; true; page++ {
 		response, err := client.Get(fmt.Sprintf("%s?page=%d", url, page))
@@ -599,50 +752,28 @@ func importMee6Handler(c *components.Components, event *events.ApplicationComman
 		if len(leaderboard.Players) < 1 {
 			break
 		}
-		for _, player := range leaderboard.Players {
+
+		parsedPlayers := make([]mee6LeaderboardPlayer, len(leaderboard.Players))
+		for i, player := range leaderboard.Players {
 			pID, err := snowflake.Parse(player.ID)
 			if err != nil {
 				return errors.NewError(err)
 			}
-			var dm *discord.Member
-			var getErr error
-			notFound := false
-			const maxGetMemberAttempts = 3
-			for attempt := 1; attempt <= maxGetMemberAttempts; attempt++ {
-				dm, getErr = event.Client().Rest.GetMember(*event.GuildID(), pID)
-				if getErr == nil {
-					break
-				}
-				var restErr *rest.Error
-				if errors.As(getErr, &restErr) && restErr.Response != nil && restErr.Response.StatusCode == http.StatusNotFound {
-					notFound = true
-					break
-				}
-				if attempt < maxGetMemberAttempts {
-					select {
-					case <-c.Ctx().Done():
-						return errors.NewError(c.Ctx().Err())
-					case <-time.After(time.Duration(attempt) * 500 * time.Millisecond):
-					}
-				}
+			parsedPlayers[i] = mee6LeaderboardPlayer{
+				userID: pID,
+				xp:     xppoint.XP(player.Xp),
 			}
-			if notFound {
-				continue
-			}
-			if getErr != nil {
-				return errors.NewError(getErr)
-			}
-			if dm == nil || dm.User.Bot || dm.User.System {
-				continue
-			}
-			if _, err := c.MemberCreate(c.Ctx(), dm.User, *event.GuildID()); err != nil {
-				return errors.NewError(err)
-			}
-			if err := setMemberXP(c.GormDB(), *event.GuildID(), dm.User.ID, xppoint.XP(player.Xp)); err != nil {
-				return errors.NewError(err)
-			}
-			importedCount++
 		}
+
+		resolved, err := resolveMee6PageMembers(c.Ctx(), event.Client(), *event.GuildID(), parsedPlayers)
+		if err != nil {
+			return errors.NewError(err)
+		}
+
+		if err := upsertImportedMembersBatched(c.GormDB(), *event.GuildID(), resolved, mee6ImportBatchSize); err != nil {
+			return errors.NewError(err)
+		}
+		importedCount += len(resolved)
 	}
 
 	if err := c.GormDB().Model(&models.Guild{}).
