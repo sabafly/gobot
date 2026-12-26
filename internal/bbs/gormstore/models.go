@@ -229,8 +229,8 @@ type BBSPostMirror struct {
 	ID               uuid.UUID       `gorm:"type:varchar(36);primaryKey"`
 	PostID           uuid.UUID       `gorm:"type:varchar(36);not null;index"`
 	ThreadID         uuid.UUID       `gorm:"type:varchar(36);not null;default:'';index:idx_bbs_post_mirror_thread_res_guild,priority:1"`
-	ResNumber        uint32          `gorm:"not null;default:0;index:idx_bbs_post_mirror_thread_res_guild,priority:2"`
-	ThreadMirrorID   uuid.UUID       `gorm:"type:varchar(36);not null;index"`
+	ResNumber        uint32          `gorm:"not null;default:0;index:idx_bbs_post_mirror_thread_res_guild,priority:2;index:idx_bbs_post_mirror_thread_mirror_res,priority:2"`
+	ThreadMirrorID   uuid.UUID       `gorm:"type:varchar(36);not null;index:idx_bbs_post_mirror_thread_mirror_res,priority:1"`
 	ThreadMirror     BBSThreadMirror `gorm:"foreignKey:ThreadMirrorID;constraint:OnDelete:CASCADE;"`
 	GuildID          snowflake.ID    `gorm:"not null;index;index:idx_bbs_post_mirror_thread_res_guild,priority:3"`
 	DiscordMessageID snowflake.ID    `gorm:"not null;uniqueIndex"`
