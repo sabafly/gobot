@@ -62,6 +62,18 @@ jobs:
         working-directory: website
         run: hugo --minify --baseURL "/"
 
+      - name: Install contrast check dependencies
+        if: github.event_name == 'pull_request'
+        working-directory: website
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Run WCAG 2.2 contrast audit
+        if: github.event_name == 'pull_request'
+        working-directory: website
+        run: npm run test:contrast
+
       - name: Upload built site
         if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

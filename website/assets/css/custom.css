@@ -194,3 +194,66 @@ html {
     transition: transform 0.4s cubic-bezier(0.52, 0.16, 0.04, 1), visibility 0s linear 0.4s;
   }
 }
+
+/* WCAG 2.2 AA contrast overrides */
+
+/* Raise dark-mode primary lightness from 50% to 60% so --hx-color-primary-600
+ * shifts from #008ae6 to #14a1ff across dark links, active sidebar items
+ * (5.74:1 on #1b2329), and linked inline code (5.25:1 on #292929). */
+.dark {
+  --primary-lightness: 60%;
+}
+
+/* Decouple dark-mode filled hero CTA buttons from --hx-color-primary-600 so
+ * white button text meets >= 4.5:1 (#ffffff on #0066b3 = 5.91:1; hover
+ * #005299 = 7.87:1) and button surface meets >= 3:1 against #111111 (3.19:1). */
+.dark .hx\:dark\:bg-primary-600 {
+  background-color: #0066b3;
+  color: #ffffff;
+}
+
+.dark .hx\:dark\:hover\:bg-primary-700:hover {
+  background-color: #005299;
+}
+
+/* Darken light-mode Chroma comments and low-contrast utility tokens against
+ * the light code block surface (#f2f7fc) without affecting dark-mode syntax. */
+html:not(.dark) .highlight .chroma .c,
+html:not(.dark) .highlight .chroma .ch,
+html:not(.dark) .highlight .chroma .cm,
+html:not(.dark) .highlight .chroma .c1,
+html:not(.dark) .highlight .chroma .cs,
+html:not(.dark) .highlight .chroma .cp,
+html:not(.dark) .highlight .chroma .cpf,
+html:not(.dark) .highlight .chroma .lnt,
+html:not(.dark) .highlight .chroma .ln,
+html:not(.dark) .highlight .chroma .go,
+html:not(.dark) .highlight .chroma .bp,
+html:not(.dark) .highlight .chroma .gh,
+html:not(.dark) .highlight .chroma .gu {
+  color: #57606a;
+}
+
+html:not(.dark) .highlight .chroma .nb {
+  color: #006b8f;
+}
+
+html:not(.dark) .highlight .chroma .m,
+html:not(.dark) .highlight .chroma .mb,
+html:not(.dark) .highlight .chroma .mf,
+html:not(.dark) .highlight .chroma .mh,
+html:not(.dark) .highlight .chroma .mi,
+html:not(.dark) .highlight .chroma .il,
+html:not(.dark) .highlight .chroma .mo,
+html:not(.dark) .highlight .chroma .na,
+html:not(.dark) .highlight .chroma .no,
+html:not(.dark) .highlight .chroma .nv,
+html:not(.dark) .highlight .chroma .vc,
+html:not(.dark) .highlight .chroma .vg,
+html:not(.dark) .highlight .chroma .vi {
+  color: #007575;
+}
+
+html:not(.dark) .highlight .chroma .sr {
+  color: #007a1f;
+}
