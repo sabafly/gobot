@@ -25,6 +25,7 @@ var hotIndexModels = []any{
 	&models.Member{},
 	&models.MessageRemind{},
 	&models.CurrencyTaxConfig{},
+	&models.CurrencyPendingTax{},
 	&models.CurrencySeason{},
 }
 
@@ -35,6 +36,7 @@ var newHotIndexNames = []string{
 	"idx_members_guild_xp",
 	"idx_message_reminds_time",
 	"idx_currency_tax_configs_enabled_next",
+	"idx_currency_pending_tax_due",
 	"idx_currency_seasons_active_end",
 	"idx_currency_seasons_pending_end",
 	"idx_currency_seasons_pending_start",
@@ -162,6 +164,14 @@ func TestHotTableIndexes_AutoMigrate(t *testing.T) {
 				{name: "next_tax_time", desc: 0},
 			},
 		},
+		"idx_currency_pending_tax_due": {
+			table: "currency_pending_taxes",
+			cols: []expectedIndexCol{
+				{name: "collected", desc: 0},
+				{name: "exempted", desc: 0},
+				{name: "collect_time", desc: 0},
+			},
+		},
 		"idx_currency_seasons_active_end": {
 			table: "currency_seasons",
 			cols: []expectedIndexCol{
@@ -266,6 +276,7 @@ func seedHotTablesNoAnalyze(tb testing.TB, db *gorm.DB, rowCount int) {
 		members := make([]models.Member, 0, batchSize)
 		reminds := make([]models.MessageRemind, 0, batchSize)
 		taxConfigs := make([]models.CurrencyTaxConfig, 0, batchSize)
+		pendingTaxes := make([]models.CurrencyPendingTax, 0, batchSize)
 		seasons := make([]models.CurrencySeason, 0, batchSize)
 
 		for i := range rowCount {
@@ -327,6 +338,38 @@ func seedHotTablesNoAnalyze(tb testing.TB, db *gorm.DB, rowCount int) {
 				NextTaxTime:  taxTime,
 				Enabled:      taxEnabled,
 			})
+			// Mix of active due, active future, historical exempted, and historical collected rows.
+			var taxCollected, taxExempted bool
+			var collectTime time.Time
+			switch {
+			case i < 6: // active due (includes guildID 1005 at i == 5)
+				taxCollected = false
+				taxExempted = false
+				collectTime = now.Add(-time.Duration(i+1) * time.Minute)
+			case i < 20: // active future
+				taxCollected = false
+				taxExempted = false
+				collectTime = now.Add(time.Duration(i+1) * time.Hour)
+			case i%10 == 0: // historical exempted
+				taxCollected = false
+				taxExempted = true
+				collectTime = now.Add(-time.Duration(i+1) * time.Hour)
+			default: // historical collected
+				taxCollected = true
+				taxExempted = false
+				collectTime = now.Add(-time.Duration(i+1) * time.Hour)
+			}
+			pendingTaxes = append(pendingTaxes, models.CurrencyPendingTax{
+				ID:            uuid.New(),
+				GuildID:       guildID,
+				UserID:        userID,
+				BasePoints:    1000,
+				TaxAmount:     50,
+				CalculateTime: collectTime.Add(-7 * 24 * time.Hour),
+				CollectTime:   collectTime,
+				Collected:     taxCollected,
+				Exempted:      taxExempted,
+			})
 			// Mix of active, completed, expired-scheduled, and future-scheduled seasons.
 			var isActive, hasAwarded bool
 			var startTime, endTime time.Time
@@ -387,6 +430,9 @@ func seedHotTablesNoAnalyze(tb testing.TB, db *gorm.DB, rowCount int) {
 				if err := tx.Create(&taxConfigs).Error; err != nil {
 					return err
 				}
+				if err := tx.Create(&pendingTaxes).Error; err != nil {
+					return err
+				}
 				if err := tx.Create(&seasons).Error; err != nil {
 					return err
 				}
@@ -396,6 +442,7 @@ func seedHotTablesNoAnalyze(tb testing.TB, db *gorm.DB, rowCount int) {
 				members = members[:0]
 				reminds = reminds[:0]
 				taxConfigs = taxConfigs[:0]
+				pendingTaxes = pendingTaxes[:0]
 				seasons = seasons[:0]
 			}
 		}
@@ -549,6 +596,20 @@ func TestHotQueries_ExplainQueryPlan(t *testing.T) {
 			args:           []any{false, false, now, now},
 			allowedIndexes: []string{"idx_currency_seasons_pending_start", "idx_currency_seasons_pending_end"},
 		},
+		{
+			name:           "15_currency_pending_taxes_due",
+			table:          "currency_pending_taxes",
+			sql:            "SELECT * FROM currency_pending_taxes WHERE collected = ? AND exempted = ? AND collect_time <= ?",
+			args:           []any{false, false, now},
+			allowedIndexes: []string{"idx_currency_pending_tax_due"},
+		},
+		{
+			name:           "16_currency_pending_taxes_due_by_guild",
+			table:          "currency_pending_taxes",
+			sql:            "SELECT * FROM currency_pending_taxes WHERE collected = ? AND exempted = ? AND collect_time <= ? AND guild_id = ?",
+			args:           []any{false, false, now, guildID},
+			allowedIndexes: []string{"idx_currency_pending_tax_due", "idx_currency_pending_taxes_guild_id"},
+		},
 	}
 
 	for _, tc := range cases {
@@ -578,6 +639,62 @@ func TestHotQueries_ExplainQueryPlan(t *testing.T) {
 			}
 		})
 	}
+
+	// Verify idx_currency_pending_tax_due is still chosen even when a legacy
+	// single-column collect_time index remains present (AutoMigrate does not drop old indexes).
+	t.Run("legacy_collect_time_index_coexistence", func(t *testing.T) {
+		if err := db.Exec("CREATE INDEX idx_currency_pending_taxes_collect_time ON currency_pending_taxes (collect_time)").Error; err != nil {
+			t.Fatalf("failed to create legacy collect_time index: %v", err)
+		}
+		if err := db.Exec("ANALYZE").Error; err != nil {
+			t.Fatalf("ANALYZE failed: %v", err)
+		}
+
+		for _, q := range []struct {
+			name           string
+			sql            string
+			args           []any
+			allowedIndexes []string
+		}{
+			{
+				name:           "scheduler",
+				sql:            "SELECT * FROM currency_pending_taxes WHERE collected = ? AND exempted = ? AND collect_time <= ?",
+				args:           []any{false, false, now},
+				allowedIndexes: []string{"idx_currency_pending_tax_due"},
+			},
+			{
+				name:           "guild_filtered",
+				sql:            "SELECT * FROM currency_pending_taxes WHERE collected = ? AND exempted = ? AND collect_time <= ? AND guild_id = ?",
+				args:           []any{false, false, now, guildID},
+				allowedIndexes: []string{"idx_currency_pending_tax_due", "idx_currency_pending_taxes_guild_id"},
+			},
+		} {
+			t.Run(q.name, func(t *testing.T) {
+				details := explainQueryPlan(t, db, q.sql, q.args...)
+				joined := strings.Join(details, " | ")
+				t.Logf("plan: %s", joined)
+				var foundSearch bool
+				for _, d := range details {
+					if strings.HasPrefix(d, "SCAN currency_pending_taxes") {
+						t.Errorf("unexpected full table SCAN: %s", joined)
+					}
+					if strings.Contains(d, "idx_currency_pending_taxes_collect_time") {
+						t.Errorf("unexpected legacy collect_time index selection: %s", joined)
+					}
+					if strings.HasPrefix(d, "SEARCH currency_pending_taxes USING") {
+						for _, idx := range q.allowedIndexes {
+							if strings.Contains(d, idx) {
+								foundSearch = true
+							}
+						}
+					}
+				}
+				if !foundSearch {
+					t.Errorf("expected SEARCH currency_pending_taxes USING one of %v, got plan: %s", q.allowedIndexes, joined)
+				}
+			})
+		}
+	})
 }
 
 func BenchmarkHotQueries(b *testing.B) {
@@ -732,6 +849,27 @@ func BenchmarkHotQueries(b *testing.B) {
 					}
 				}
 			})
+
+			b.Run("currency_pending_taxes_due", func(b *testing.B) {
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					var pending []models.CurrencyPendingTax
+					if err := db.Where("collected = ? AND exempted = ? AND collect_time <= ?", false, false, now).Find(&pending).Error; err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+
+			b.Run("currency_pending_taxes_due_by_guild", func(b *testing.B) {
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					var pending []models.CurrencyPendingTax
+					if err := db.Where("collected = ? AND exempted = ? AND collect_time <= ?", false, false, now).
+						Where("guild_id = ?", guildID).Find(&pending).Error; err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
 		})
 	}
 }
@@ -804,6 +942,7 @@ func TestHotQueries_MySQLExplain(t *testing.T) {
 		&models.Currency{},
 		&models.Member{},
 		&models.CurrencyTaxConfig{},
+		&models.CurrencyPendingTax{},
 		&models.CurrencySeason{},
 	}
 	if err := db.AutoMigrate(mysqlDirectModels...); err != nil {
@@ -847,7 +986,7 @@ func TestHotQueries_MySQLExplain(t *testing.T) {
 
 	for _, tbl := range []string{
 		"role_panel_edits", "role_panel_placeds", "currencies",
-		"members", "message_reminds", "currency_tax_configs", "currency_seasons",
+		"members", "message_reminds", "currency_tax_configs", "currency_pending_taxes", "currency_seasons",
 	} {
 		if err := db.Exec("TRUNCATE TABLE " + tbl).Error; err != nil {
 			t.Fatalf("failed to truncate %s: %v", tbl, err)
@@ -858,7 +997,7 @@ func TestHotQueries_MySQLExplain(t *testing.T) {
 
 	for _, tbl := range []string{
 		"role_panel_edits", "role_panel_placeds", "currencies",
-		"members", "message_reminds", "currency_tax_configs", "currency_seasons",
+		"members", "message_reminds", "currency_tax_configs", "currency_pending_taxes", "currency_seasons",
 	} {
 		if err := db.Exec("ANALYZE TABLE " + tbl).Error; err != nil {
 			t.Fatalf("ANALYZE TABLE %s failed: %v", tbl, err)
@@ -991,6 +1130,20 @@ func TestHotQueries_MySQLExplain(t *testing.T) {
 			sql:            "SELECT * FROM currency_seasons WHERE is_active = ? AND has_awarded = ? AND start_time <= ? AND end_time > ?",
 			args:           []any{false, false, now, now},
 			allowedIndexes: []string{"idx_currency_seasons_pending_start", "idx_currency_seasons_pending_end", "idx_currency_seasons_active_end"},
+		},
+		{
+			name:           "15_currency_pending_taxes_due",
+			table:          "currency_pending_taxes",
+			sql:            "SELECT * FROM currency_pending_taxes WHERE collected = ? AND exempted = ? AND collect_time <= ?",
+			args:           []any{false, false, now},
+			allowedIndexes: []string{"idx_currency_pending_tax_due"},
+		},
+		{
+			name:           "16_currency_pending_taxes_due_by_guild",
+			table:          "currency_pending_taxes",
+			sql:            "SELECT * FROM currency_pending_taxes WHERE collected = ? AND exempted = ? AND collect_time <= ? AND guild_id = ?",
+			args:           []any{false, false, now, guildID},
+			allowedIndexes: []string{"idx_currency_pending_tax_due", "idx_currency_pending_taxes_guild_id"},
 		},
 	}
 
