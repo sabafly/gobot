@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/disgoorg/disgo/bot"
@@ -106,10 +107,76 @@ var (
 	lastFetchTime time.Time
 	tickerCacheMu sync.Mutex
 
+	fxTickerCacheTTL   = 3 * time.Second
 	fxTickerHTTPClient = &http.Client{Timeout: 5 * time.Second}
 	fxForexTickerURL   = "https://forex-api.coin.z.com/public/v1/ticker"
 	fxCryptoTickerURL  = "https://api.coin.z.com/public/v1/ticker"
 )
+
+const defaultFXReconcileInterval = 60 * time.Second
+
+type fxWorkGate struct {
+	active            atomic.Bool
+	gen               atomic.Uint64
+	lastScanUnixNano  atomic.Int64
+	reconcileInterval time.Duration
+	now               func() time.Time
+}
+
+func newFXWorkGate(reconcileInterval time.Duration) *fxWorkGate {
+	g := &fxWorkGate{
+		reconcileInterval: reconcileInterval,
+		now:               time.Now,
+	}
+	// Start active so pre-existing database rows are scanned on the first tick.
+	g.active.Store(true)
+	return g
+}
+
+func (g *fxWorkGate) nowTime() time.Time {
+	if g.now != nil {
+		return g.now()
+	}
+	return time.Now()
+}
+
+func (g *fxWorkGate) notify() {
+	g.gen.Add(1)
+	g.active.Store(true)
+}
+
+func (g *fxWorkGate) beginTick() (uint64, bool) {
+	if !g.active.Load() {
+		last := g.lastScanUnixNano.Load()
+		if last != 0 && g.reconcileInterval > 0 && g.nowTime().UnixNano()-last < g.reconcileInterval.Nanoseconds() {
+			return 0, false
+		}
+	}
+	return g.gen.Load(), true
+}
+
+func (g *fxWorkGate) finishScan(startGen uint64, hasWork bool) {
+	g.lastScanUnixNano.Store(g.nowTime().UnixNano())
+	if hasWork {
+		g.active.Store(true)
+		return
+	}
+	if g.gen.Load() != startGen {
+		g.active.Store(true)
+		return
+	}
+	g.active.Store(false)
+	// Re-check generation after clearing active so a concurrent notify() cannot be lost.
+	if g.gen.Load() != startGen {
+		g.active.Store(true)
+	}
+}
+
+var fxSchedulerGate = newFXWorkGate(defaultFXReconcileInterval)
+
+func notifyFXWork() {
+	fxSchedulerGate.notify()
+}
 
 const (
 	fxDMQueueSize   = 256
@@ -243,8 +310,8 @@ var fetchTickerData = fetchTickerDataDefault
 
 func fetchTickerDataDefault() (*TickerResponse, error) {
 	tickerCacheMu.Lock()
-	// Rate limit: Reuse cached response if last fetch was less than 300 milliseconds ago.
-	if tickerCache != nil && time.Since(lastFetchTime) < 300*time.Millisecond {
+	// Rate limit: Reuse cached response if last fetch was within fxTickerCacheTTL.
+	if tickerCache != nil && time.Since(lastFetchTime) < fxTickerCacheTTL {
 		res := tickerCache
 		tickerCacheMu.Unlock()
 		return res, nil
@@ -1633,6 +1700,8 @@ func FXBuyHandler(c *components.Components, event *events.ComponentInteractionCr
 		return errors.NewError(txErr)
 	}
 
+	notifyFXWork()
+
 	session.ActivePositionID = &order.ID
 	fx_sessions.Set(session.ID, session)
 
@@ -1798,6 +1867,8 @@ func FXSellHandler(c *components.Components, event *events.ComponentInteractionC
 		}
 		return errors.NewError(txErr)
 	}
+
+	notifyFXWork()
 
 	session.ActivePositionID = &order.ID
 	fx_sessions.Set(session.ID, session)
@@ -2085,6 +2156,8 @@ func FXOrderModalHandler(c *components.Components, event *events.ModalSubmitInte
 		}
 		return errors.NewError(txErr)
 	}
+
+	notifyFXWork()
 
 	session.ActivePositionID = &order.ID
 	fx_sessions.Set(session.ID, session)
@@ -2666,6 +2739,8 @@ func FXCloseHandler(c *components.Components, event *events.ComponentInteraction
 		return errors.NewError(err)
 	}
 
+	notifyFXWork()
+
 	session.ActivePositionID = &order.ID
 	fx_sessions.Set(session.ID, session)
 
@@ -2780,10 +2855,34 @@ func FXSwitchPositionHandler(c *components.Components, event *events.ComponentIn
 	return nil
 }
 
+func runFXSchedulerTick(c *components.Components, client *bot.Client, gate *fxWorkGate) error {
+	if gate == nil {
+		return CheckAllPositionsLiquidation(c, client)
+	}
+	startGen, shouldRun := gate.beginTick()
+	if !shouldRun {
+		return nil
+	}
+	hasWork, err := checkAllPositionsLiquidation(c, client)
+	if err != nil {
+		if hasWork {
+			gate.active.Store(true)
+		}
+		return err
+	}
+	gate.finishScan(startGen, hasWork)
+	return nil
+}
+
 func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) error {
+	_, err := checkAllPositionsLiquidation(c, client)
+	return err
+}
+
+func checkAllPositionsLiquidation(c *components.Components, client *bot.Client) (bool, error) {
 	var positions []models.FXPosition
 	if err := c.GormDB().Find(&positions).Error; err != nil {
-		return err
+		return true, err
 	}
 
 	var orders []models.FXOrder
@@ -2793,12 +2892,12 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 	}
 
 	if len(positions) == 0 && len(orders) == 0 {
-		return nil
+		return ordersErr != nil, nil
 	}
 
 	ticker, err := fetchTickerData()
 	if err != nil {
-		return err
+		return true, err
 	}
 
 	for _, pos := range positions {
@@ -3365,6 +3464,7 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 					})
 
 					if err == nil {
+						notifyFXWork()
 						slog.Info("order executed background", "order_id", ordCopy.ID, "user_id", ordCopy.UserID, "symbol", ordCopy.Symbol)
 						enqueueFXDM(c, client, ordCopy.UserID, ordCopy.GuildID, "不明なサーバー", func(guildName string) discord.MessageCreate {
 							locale := discord.LocaleJapanese
@@ -3408,7 +3508,7 @@ func CheckAllPositionsLiquidation(c *components.Components, client *bot.Client) 
 			}
 		}
 	}
-	return nil
+	return true, nil
 }
 
 func FXPortfolioCommandHandler(c *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
