@@ -826,3 +826,192 @@ func TestOnGuildReadyAndJoin_CacheDBRestAndDebugQueryCounts(t *testing.T) {
 		})
 	}
 }
+
+func attachOnGuildLeaveMetadataCounter(t *testing.T, db *gorm.DB) (*atomic.Int64, *atomic.Int64) {
+	t.Helper()
+	var sqliteMasterCount atomic.Int64
+	var pragmaCount atomic.Int64
+	const cbName = "test_count_guild_leave_metadata"
+	record := func(tx *gorm.DB) {
+		if tx == nil || tx.Statement == nil {
+			return
+		}
+		upper := strings.ToUpper(tx.Statement.SQL.String())
+		if strings.Contains(upper, "SQLITE_MASTER") {
+			sqliteMasterCount.Add(1)
+		}
+		if strings.Contains(upper, "PRAGMA") {
+			pragmaCount.Add(1)
+		}
+	}
+	if err := db.Callback().Raw().After("gorm:raw").Register(cbName, record); err != nil {
+		t.Fatalf("register raw callback: %v", err)
+	}
+	if err := db.Callback().Query().After("gorm:query").Register(cbName, record); err != nil {
+		t.Fatalf("register query callback: %v", err)
+	}
+	if err := db.Callback().Row().After("gorm:row").Register(cbName, record); err != nil {
+		t.Fatalf("register row callback: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = db.Callback().Raw().Remove(cbName)
+		_ = db.Callback().Query().Remove(cbName)
+		_ = db.Callback().Row().Remove(cbName)
+	})
+	return &sqliteMasterCount, &pragmaCount
+}
+
+func TestOnGuildLeave_CachesMetadataQueriesAndHandlesWordSuffixTable(t *testing.T) {
+	t.Run("with_word_suffixes_table", func(t *testing.T) {
+		gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+		if err != nil {
+			t.Fatalf("failed to open sqlite DB: %v", err)
+		}
+		t.Cleanup(func() { database.ResetSchemaFKCache(gdb) })
+		if err := gdb.Exec("PRAGMA foreign_keys = ON").Error; err != nil {
+			t.Fatalf("enable foreign_keys: %v", err)
+		}
+		for _, model := range []any{&models.User{}, &models.Guild{}} {
+			if err := createSQLiteTable(gdb, model); err != nil {
+				t.Fatalf("create table %T: %v", model, err)
+			}
+		}
+		ddls := []string{
+			`CREATE TABLE currencies (user_id INTEGER NOT NULL, guild_id INTEGER NOT NULL, points INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (user_id, guild_id), FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE NO ACTION, FOREIGN KEY (guild_id) REFERENCES guilds(id) ON DELETE NO ACTION)`,
+			`CREATE TABLE word_suffixes (id TEXT PRIMARY KEY, suffix TEXT NOT NULL, guild_id INTEGER NULL, owner_id INTEGER NOT NULL, rule TEXT DEFAULT 'webhook', FOREIGN KEY (guild_id) REFERENCES guilds(id) ON DELETE NO ACTION, FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE NO ACTION)`,
+		}
+		for _, ddl := range ddls {
+			if err := gdb.Exec(ddl).Error; err != nil {
+				t.Fatalf("exec ddl: %v", err)
+			}
+		}
+
+		ctx := context.Background()
+		c := components.New(ctx, components.Config{}, &database.DB{DB: gdb})
+		userID := snowflake.ID(30001)
+		guild1 := snowflake.ID(40001)
+		guild2 := snowflake.ID(40002)
+		guild3 := snowflake.ID(40003)
+
+		if err := gdb.Create(&models.User{ID: userID, Name: "Alice"}).Error; err != nil {
+			t.Fatalf("seed user: %v", err)
+		}
+		for _, g := range []models.Guild{
+			{ID: guild1, Name: "Guild1"},
+			{ID: guild2, Name: "Guild2"},
+			{ID: guild3, Name: "Guild3"},
+		} {
+			if err := gdb.Create(&g).Error; err != nil {
+				t.Fatalf("seed guild %d: %v", g.ID, err)
+			}
+		}
+		for _, stmt := range []string{
+			fmt.Sprintf(`INSERT INTO currencies (user_id, guild_id, points) VALUES (%d, %d, 10), (%d, %d, 20), (%d, %d, 30)`, userID, guild1, userID, guild2, userID, guild3),
+			fmt.Sprintf(`INSERT INTO word_suffixes (id, suffix, guild_id, owner_id) VALUES ('ws-1', 'a', %d, %d), ('ws-2', 'b', %d, %d), ('ws-3', 'c', %d, %d)`, guild1, userID, guild2, userID, guild3, userID),
+		} {
+			if err := gdb.Exec(stmt).Error; err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+		}
+
+		sqliteMasterCount, pragmaCount := attachOnGuildLeaveMetadataCounter(t, gdb)
+
+		// First leave warms both the WordSuffix table check cache and the FK graph cache.
+		c.OnGuildLeave()(&events.GuildLeave{
+			Guild: discord.CacheGuild{ID: guild1, Name: "Guild1"},
+		})
+		if sqliteMasterCount.Load() == 0 || pragmaCount.Load() == 0 {
+			t.Fatalf("expected cold OnGuildLeave to run metadata queries, got sqlite_master=%d pragma=%d", sqliteMasterCount.Load(), pragmaCount.Load())
+		}
+
+		// Reset counters and leave guild2 on a warm cache.
+		sqliteMasterCount.Store(0)
+		pragmaCount.Store(0)
+		c.OnGuildLeave()(&events.GuildLeave{
+			Guild: discord.CacheGuild{ID: guild2, Name: "Guild2"},
+		})
+		if sqliteMasterCount.Load() != 0 || pragmaCount.Load() != 0 {
+			t.Fatalf("expected 0 metadata queries on warm OnGuildLeave, got sqlite_master=%d pragma=%d", sqliteMasterCount.Load(), pragmaCount.Load())
+		}
+
+		// Confirm guild2 and its word_suffixes row were deleted (not nullified), while guild3 remains.
+		var wsCount int64
+		if err := gdb.Raw("SELECT COUNT(*) FROM word_suffixes").Scan(&wsCount).Error; err != nil {
+			t.Fatalf("count word_suffixes: %v", err)
+		}
+		if wsCount != 1 {
+			t.Fatalf("expected 1 remaining word_suffixes row (guild3 only), got %d", wsCount)
+		}
+		var remainingGuildID int64
+		if err := gdb.Raw("SELECT guild_id FROM word_suffixes").Scan(&remainingGuildID).Error; err != nil {
+			t.Fatalf("select remaining word_suffixes guild_id: %v", err)
+		}
+		if snowflake.ID(remainingGuildID) != guild3 {
+			t.Fatalf("expected remaining word_suffixes guild_id=%d, got %d", guild3, remainingGuildID)
+		}
+		var guildCount int64
+		if err := gdb.Raw("SELECT COUNT(*) FROM guilds").Scan(&guildCount).Error; err != nil {
+			t.Fatalf("count guilds: %v", err)
+		}
+		if guildCount != 1 {
+			t.Fatalf("expected 1 remaining guild, got %d", guildCount)
+		}
+	})
+
+	t.Run("without_word_suffixes_table", func(t *testing.T) {
+		gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+		if err != nil {
+			t.Fatalf("failed to open sqlite DB: %v", err)
+		}
+		t.Cleanup(func() { database.ResetSchemaFKCache(gdb) })
+		if err := gdb.Exec("PRAGMA foreign_keys = ON").Error; err != nil {
+			t.Fatalf("enable foreign_keys: %v", err)
+		}
+		for _, model := range []any{&models.User{}, &models.Guild{}} {
+			if err := createSQLiteTable(gdb, model); err != nil {
+				t.Fatalf("create table %T: %v", model, err)
+			}
+		}
+
+		ctx := context.Background()
+		c := components.New(ctx, components.Config{}, &database.DB{DB: gdb})
+		guild1 := snowflake.ID(50001)
+		guild2 := snowflake.ID(50002)
+		for _, g := range []models.Guild{
+			{ID: guild1, Name: "NoWS1"},
+			{ID: guild2, Name: "NoWS2"},
+		} {
+			if err := gdb.Create(&g).Error; err != nil {
+				t.Fatalf("seed guild %d: %v", g.ID, err)
+			}
+		}
+
+		sqliteMasterCount, pragmaCount := attachOnGuildLeaveMetadataCounter(t, gdb)
+
+		// First leave caches absence of word_suffixes and FK graph.
+		c.OnGuildLeave()(&events.GuildLeave{
+			Guild: discord.CacheGuild{ID: guild1, Name: "NoWS1"},
+		})
+		if sqliteMasterCount.Load() == 0 || pragmaCount.Load() == 0 {
+			t.Fatalf("expected cold OnGuildLeave to run metadata queries, got sqlite_master=%d pragma=%d", sqliteMasterCount.Load(), pragmaCount.Load())
+		}
+
+		// Second leave on warm cache runs 0 metadata queries and still deletes guild2 cleanly.
+		sqliteMasterCount.Store(0)
+		pragmaCount.Store(0)
+		c.OnGuildLeave()(&events.GuildLeave{
+			Guild: discord.CacheGuild{ID: guild2, Name: "NoWS2"},
+		})
+		if sqliteMasterCount.Load() != 0 || pragmaCount.Load() != 0 {
+			t.Fatalf("expected 0 metadata queries on warm OnGuildLeave without word_suffixes, got sqlite_master=%d pragma=%d", sqliteMasterCount.Load(), pragmaCount.Load())
+		}
+
+		var guildCount int64
+		if err := gdb.Raw("SELECT COUNT(*) FROM guilds").Scan(&guildCount).Error; err != nil {
+			t.Fatalf("count guilds: %v", err)
+		}
+		if guildCount != 0 {
+			t.Fatalf("expected 0 remaining guilds, got %d", guildCount)
+		}
+	})
+}
