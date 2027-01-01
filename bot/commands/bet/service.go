@@ -606,16 +606,8 @@ func (s *Service) SettleSession(sessionID uuid.UUID, winnerOptionIDs []uuid.UUID
 			return err
 		}
 
-		for _, uid := range calc.OrderedUserIDs {
-			credit, err := calc.UserSummaries[uid].TotalCreditChecked()
-			if err != nil {
-				return err
-			}
-			if credit > 0 {
-				if err := currencyCmd.AddCurrencyTx(tx, uid, session.GuildID, credit); err != nil {
-					return err
-				}
-			}
+		if err := creditSettlementTx(tx, session.GuildID, calc); err != nil {
+			return err
 		}
 
 		view, err = getSessionViewTx(tx, sessionID)
@@ -681,16 +673,8 @@ func (s *Service) CancelSession(sessionID uuid.UUID) (*SessionView, *SettlementR
 			return ErrSessionTerminal
 		}
 
-		for _, uid := range calc.OrderedUserIDs {
-			credit, err := calc.UserSummaries[uid].TotalCreditChecked()
-			if err != nil {
-				return err
-			}
-			if credit > 0 {
-				if err := currencyCmd.AddCurrencyTx(tx, uid, session.GuildID, credit); err != nil {
-					return err
-				}
-			}
+		if err := creditSettlementTx(tx, session.GuildID, calc); err != nil {
+			return err
 		}
 
 		view, err = getSessionViewTx(tx, sessionID)
@@ -777,16 +761,8 @@ func (s *Service) ProcessExpiredEntry(sessionID uuid.UUID, now time.Time) (*Sess
 			return nil
 		}
 
-		for _, uid := range calc.OrderedUserIDs {
-			credit, err := calc.UserSummaries[uid].TotalCreditChecked()
-			if err != nil {
-				return err
-			}
-			if credit > 0 {
-				if err := currencyCmd.AddCurrencyTx(tx, uid, session.GuildID, credit); err != nil {
-					return err
-				}
-			}
+		if err := creditSettlementTx(tx, session.GuildID, calc); err != nil {
+			return err
 		}
 
 		view, err = getSessionViewTx(tx, sessionID)
@@ -804,6 +780,27 @@ func (s *Service) ProcessExpiredEntry(sessionID uuid.UUID, now time.Time) (*Sess
 		return nil, nil, false, nil
 	}
 	return view, settlement, true, nil
+}
+
+// creditSettlementTx validates all settlement credits via TotalCreditChecked and applies positive credits in bulk.
+func creditSettlementTx(tx *gorm.DB, guildID snowflake.ID, calc *SettlementResult) error {
+	credits := make([]currencyCmd.CurrencyCredit, 0, len(calc.OrderedUserIDs))
+	for _, uid := range calc.OrderedUserIDs {
+		credit, err := calc.UserSummaries[uid].TotalCreditChecked()
+		if err != nil {
+			return err
+		}
+		if credit > 0 {
+			credits = append(credits, currencyCmd.CurrencyCredit{
+				UserID: uid,
+				Amount: credit,
+			})
+		}
+	}
+	if len(credits) == 0 {
+		return nil
+	}
+	return currencyCmd.AddCurrencyBatchTx(tx, guildID, credits)
 }
 
 // ProcessExpiredVoting handles a single session whose vote_deadline has passed (voting -> closed).

@@ -1,13 +1,14 @@
 package bet
 
 import (
-	stderrors "errors"
 	"log/slog"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/disgoorg/disgo/bot"
 	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/snowflake/v2"
+	"golang.org/x/sync/errgroup"
 	"gorm.io/gorm"
 
 	"github.com/sabafly/gobot/database/models"
@@ -15,8 +16,15 @@ import (
 	"github.com/sabafly/gobot/internal/i18n"
 )
 
+const settlementDMConcurrency = 5
+
+type settlementDMDelivery struct {
+	userID  snowflake.ID
+	message discord.MessageCreate
+}
+
 // sendSettlementDMs asynchronously sends settlement or cancellation result DMs to all involved users.
-// Runs outside any DB transaction; DB lookup errors (other than ErrRecordNotFound) skip DM to protect opt-out privacy.
+// Runs outside any DB transaction; DB lookup errors abort DM sending to protect opt-out privacy.
 func sendSettlementDMs(
 	db *gorm.DB,
 	client *bot.Client,
@@ -26,13 +34,6 @@ func sendSettlementDMs(
 ) {
 	if client == nil || client.Rest == nil || res == nil || len(res.OrderedUserIDs) == 0 {
 		return
-	}
-	if db != nil {
-		sess := &gorm.Session{NewDB: true}
-		if db.Statement != nil {
-			sess.Context = db.Statement.Context
-		}
-		db = db.Session(sess)
 	}
 
 	locale := sessionLocale(session.Locale)
@@ -50,6 +51,9 @@ func sendSettlementDMs(
 	if res.Cancelled {
 		accentColor = statusColor[models.BetStatusCancelled]
 	}
+
+	deliveries := make([]settlementDMDelivery, 0, len(res.OrderedUserIDs))
+	recipientIDs := make([]snowflake.ID, 0, len(res.OrderedUserIDs))
 
 	for _, uid := range res.OrderedUserIDs {
 		info := res.UserSummaries[uid]
@@ -118,19 +122,6 @@ func sendSettlementDMs(
 			continue
 		}
 
-		var user models.User
-		if err := db.First(&user, "id = ?", uid).Error; err != nil {
-			if stderrors.Is(err, gorm.ErrRecordNotFound) {
-				user = models.User{
-					ID:        uid,
-					DMEnabled: true,
-				}
-			} else {
-				slog.Error("failed to query user DM preference; skipping bet settlement DM", "userID", uid, "sessionID", session.ID, "error", err)
-				continue
-			}
-		}
-
 		bodyText := i18n.TranslateText(locale, "command.bet.dm.body", map[string]any{
 			"title":   session.Title,
 			"result":  resultText,
@@ -149,8 +140,61 @@ func sendSettlementDMs(
 			SetAllowedMentions(&discord.AllowedMentions{}).
 			BuildCreate()
 
-		if _, err := user.SendDM(client, msg); err != nil {
-			slog.Error("failed to send bet settlement DM", "userID", uid, "sessionID", session.ID, "error", err)
-		}
+		deliveries = append(deliveries, settlementDMDelivery{
+			userID:  uid,
+			message: msg,
+		})
+		recipientIDs = append(recipientIDs, uid)
 	}
+
+	if len(deliveries) == 0 {
+		return
+	}
+	if db == nil {
+		slog.Error("database is nil; skipping bet settlement DMs", "sessionID", session.ID)
+		return
+	}
+
+	sess := &gorm.Session{NewDB: true}
+	if db.Statement != nil {
+		sess.Context = db.Statement.Context
+	}
+	db = db.Session(sess)
+
+	var users []models.User
+	if err := db.Where("id IN ?", recipientIDs).Find(&users).Error; err != nil {
+		slog.Error("failed to query user DM preferences; skipping bet settlement DMs", "sessionID", session.ID, "error", err)
+		return
+	}
+
+	usersByID := make(map[snowflake.ID]models.User, len(users))
+	for _, u := range users {
+		usersByID[u.ID] = u
+	}
+
+	var g errgroup.Group
+	g.SetLimit(settlementDMConcurrency)
+	for _, delivery := range deliveries {
+		user, ok := usersByID[delivery.userID]
+		if !ok {
+			user = models.User{
+				ID:        delivery.userID,
+				DMEnabled: true,
+			}
+		}
+		if !user.DMEnabled {
+			slog.Info("DM skipped for user as DM is disabled", "userID", user.ID)
+			continue
+		}
+
+		u := user
+		msg := delivery.message
+		g.Go(func() error {
+			if _, err := u.SendDM(client, msg); err != nil {
+				slog.Error("failed to send bet settlement DM", "userID", u.ID, "sessionID", session.ID, "error", err)
+			}
+			return nil
+		})
+	}
+	_ = g.Wait()
 }

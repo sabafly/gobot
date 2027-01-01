@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"path/filepath"
 	"strconv"
@@ -3290,5 +3291,263 @@ func TestTaxTransactions_SQLStatements(t *testing.T) {
 	}
 	if !sawAtomicDeduct {
 		t.Fatalf("expected atomic CASE WHEN deduction UPDATE on currencies, got stmts=%v", counter.snapshot())
+	}
+}
+
+func TestAddCurrencyBatchTx_ValidationAndEdgeCases(t *testing.T) {
+	gdb, counter := setupCountingSQLiteDB(t,
+		&models.User{},
+		&models.Guild{},
+		&models.Currency{},
+		&models.CurrencySeason{},
+		&models.CurrencySeasonUser{},
+	)
+
+	guildID := snowflake.ID(7001)
+	existingUser := snowflake.ID(1001)
+	optedOutUser := snowflake.ID(1002)
+	missingUser := snowflake.ID(1003)
+
+	_ = gdb.Create(&models.Guild{ID: guildID})
+	_ = gdb.Create(&models.User{ID: existingUser, DMEnabled: true})
+	_ = gdb.Create(&models.User{ID: optedOutUser, DMEnabled: false})
+	_ = gdb.Create(&models.Currency{UserID: existingUser, GuildID: guildID, Points: 50})
+	// Note: Create with DMEnabled=false needs Select or Update because of default:true tag.
+	if err := gdb.Model(&models.User{}).Where("id = ?", optedOutUser).Update("dm_enabled", false).Error; err != nil {
+		t.Fatalf("set optedOutUser dm_enabled=false: %v", err)
+	}
+
+	season := models.CurrencySeason{
+		ID:        uuid.New(),
+		GuildID:   guildID,
+		Name:      "Batch Season",
+		StartTime: time.Now().Add(-time.Hour),
+		EndTime:   time.Now().Add(time.Hour),
+		IsActive:  true,
+		Criteria:  "earned",
+	}
+	if err := gdb.Create(&season).Error; err != nil {
+		t.Fatalf("create season: %v", err)
+	}
+
+	// 1. Empty and all-zero slices execute zero SQL statements.
+	counter.reset()
+	if err := AddCurrencyBatchTx(gdb, guildID, nil); err != nil {
+		t.Fatalf("empty batch failed: %v", err)
+	}
+	if err := AddCurrencyBatchTx(gdb, guildID, []CurrencyCredit{{UserID: existingUser, Amount: 0}}); err != nil {
+		t.Fatalf("all-zero batch failed: %v", err)
+	}
+	if got := counter.count(); got != 0 {
+		t.Fatalf("expected 0 SQL statements for empty/zero batch, got %d: %v", got, counter.snapshot())
+	}
+
+	// 2. Negative amount anywhere (including mixed with positive or same UserID) rejects before any SQL write.
+	counter.reset()
+	err := AddCurrencyBatchTx(gdb, guildID, []CurrencyCredit{
+		{UserID: existingUser, Amount: 100},
+		{UserID: existingUser, Amount: -1},
+	})
+	if err == nil {
+		t.Fatal("expected error for negative credit in batch, got nil")
+	}
+	if got := counter.count(); got != 0 {
+		t.Fatalf("expected 0 SQL statements on negative validation failure, got %d: %v", got, counter.snapshot())
+	}
+
+	// 3. Duplicate user ID overflow rejects before any SQL write.
+	counter.reset()
+	err = AddCurrencyBatchTx(gdb, guildID, []CurrencyCredit{
+		{UserID: existingUser, Amount: math.MaxInt64 - 10},
+		{UserID: existingUser, Amount: 20},
+	})
+	if err == nil {
+		t.Fatal("expected error for int64 overflow in duplicate credits, got nil")
+	}
+	if got := counter.count(); got != 0 {
+		t.Fatalf("expected 0 SQL statements on overflow validation failure, got %d: %v", got, counter.snapshot())
+	}
+
+	// 4. Valid batch merges duplicates, skips zeros, preserves opted-out user's DMEnabled=false,
+	// creates missing user with DMEnabled=true, and updates currencies + active season points.
+	counter.reset()
+	if err := gdb.Transaction(func(tx *gorm.DB) error {
+		return AddCurrencyBatchTx(tx, guildID, []CurrencyCredit{
+			{UserID: missingUser, Amount: 30},
+			{UserID: existingUser, Amount: 0},
+			{UserID: optedOutUser, Amount: 40},
+			{UserID: existingUser, Amount: 25},
+			{UserID: existingUser, Amount: 15},
+		})
+	}); err != nil {
+		t.Fatalf("AddCurrencyBatchTx failed: %v", err)
+	}
+
+	// Check balances.
+	expectedBalances := map[snowflake.ID]int64{
+		existingUser: 50 + 25 + 15,
+		optedOutUser: 40,
+		missingUser:  30,
+	}
+	for uid, want := range expectedBalances {
+		var cur models.Currency
+		if err := gdb.Where("user_id = ? AND guild_id = ?", uid, guildID).First(&cur).Error; err != nil {
+			t.Fatalf("get currency for %d: %v", uid, err)
+		}
+		if cur.Points != want {
+			t.Errorf("user %d balance: want %d, got %d", uid, want, cur.Points)
+		}
+	}
+
+	// Check season points.
+	expectedSeason := map[snowflake.ID]int64{
+		existingUser: 40,
+		optedOutUser: 40,
+		missingUser:  30,
+	}
+	for uid, want := range expectedSeason {
+		var su models.CurrencySeasonUser
+		if err := gdb.Where("season_id = ? AND user_id = ?", season.ID, uid).First(&su).Error; err != nil {
+			t.Fatalf("get season user for %d: %v", uid, err)
+		}
+		if su.PointsEarned != want {
+			t.Errorf("user %d season points: want %d, got %d", uid, want, su.PointsEarned)
+		}
+	}
+
+	// Check DMEnabled preservation for existing opted-out user and default true for newly created user.
+	var uOptOut, uMissing models.User
+	if err := gdb.First(&uOptOut, "id = ?", optedOutUser).Error; err != nil {
+		t.Fatalf("fetch optedOutUser: %v", err)
+	}
+	if uOptOut.DMEnabled {
+		t.Errorf("expected existing opted-out user to retain DMEnabled=false")
+	}
+	if err := gdb.First(&uMissing, "id = ?", missingUser).Error; err != nil {
+		t.Fatalf("fetch missingUser: %v", err)
+	}
+	if !uMissing.DMEnabled {
+		t.Errorf("expected newly created user to have DMEnabled=true")
+	}
+}
+
+func TestAddCurrencyBatchTx_ChunkingAndQueryCount(t *testing.T) {
+	gdb, counter := setupCountingSQLiteDB(t,
+		&models.User{},
+		&models.Guild{},
+		&models.Currency{},
+		&models.CurrencySeason{},
+		&models.CurrencySeasonUser{},
+	)
+
+	guildID := snowflake.ID(7002)
+	_ = gdb.Create(&models.Guild{ID: guildID})
+	season := models.CurrencySeason{
+		ID:        uuid.New(),
+		GuildID:   guildID,
+		Name:      "Chunk Season",
+		StartTime: time.Now().Add(-time.Hour),
+		EndTime:   time.Now().Add(time.Hour),
+		IsActive:  true,
+		Criteria:  "earned",
+	}
+	if err := gdb.Create(&season).Error; err != nil {
+		t.Fatalf("create season: %v", err)
+	}
+
+	const nUsers = 150 // 2 chunks (100 + 50)
+	credits := make([]CurrencyCredit, nUsers)
+	for i := range nUsers {
+		uid := snowflake.ID(20000 + nUsers - i) // intentionally reverse order
+		if i%2 == 0 {
+			_ = gdb.Create(&models.User{ID: uid, DMEnabled: true})
+			_ = gdb.Create(&models.Currency{UserID: uid, GuildID: guildID, Points: 10})
+			_ = gdb.Create(&models.CurrencySeasonUser{SeasonID: season.ID, UserID: uid, GuildID: guildID, PointsEarned: -5})
+		}
+		credits[i] = CurrencyCredit{UserID: uid, Amount: int64(i + 1)}
+	}
+
+	counter.reset()
+	if err := gdb.Transaction(func(tx *gorm.DB) error {
+		return AddCurrencyBatchTx(tx, guildID, credits)
+	}); err != nil {
+		t.Fatalf("AddCurrencyBatchTx(150) failed: %v", err)
+	}
+
+	// 1 active season SELECT + 2 chunks * 3 upserts (users, currencies, currency_season_users) = 7 statements.
+	stmts := counter.snapshot()
+	if len(stmts) > 10 {
+		t.Fatalf("expected <= 10 SQL statements for 2 chunks (150 users), got %d: %v", len(stmts), stmts)
+	}
+
+	for i := range nUsers {
+		uid := snowflake.ID(20000 + nUsers - i)
+		wantBal := int64(i + 1)
+		wantSeason := int64(i + 1)
+		if i%2 == 0 {
+			wantBal += 10
+			wantSeason -= 5
+		}
+		var cur models.Currency
+		if err := gdb.Where("user_id = ? AND guild_id = ?", uid, guildID).First(&cur).Error; err != nil {
+			t.Fatalf("get currency for %d: %v", uid, err)
+		}
+		if cur.Points != wantBal {
+			t.Fatalf("user %d balance: want %d, got %d", uid, wantBal, cur.Points)
+		}
+		var su models.CurrencySeasonUser
+		if err := gdb.Where("season_id = ? AND user_id = ?", season.ID, uid).First(&su).Error; err != nil {
+			t.Fatalf("get season user for %d: %v", uid, err)
+		}
+		if su.PointsEarned != wantSeason {
+			t.Fatalf("user %d season points: want %d, got %d", uid, wantSeason, su.PointsEarned)
+		}
+	}
+}
+
+func TestAddCurrencyBatchTx_MySQLDryRunSQL(t *testing.T) {
+	counter := &sqlCounterLogger{}
+	dryDB, err := gorm.Open(mysql.New(mysql.Config{
+		Conn:                      noopDryRunConnPool{},
+		SkipInitializeWithVersion: true,
+	}), &gorm.Config{
+		DryRun: true,
+		Logger: counter,
+	})
+	if err != nil {
+		t.Fatalf("failed to open mysql dry-run db: %v", err)
+	}
+
+	guildID := snowflake.ID(7003)
+	credits := []CurrencyCredit{
+		{UserID: snowflake.ID(3002), Amount: 20},
+		{UserID: snowflake.ID(3001), Amount: 10},
+	}
+
+	counter.reset()
+	if err := AddCurrencyBatchTx(dryDB, guildID, credits); err != nil {
+		t.Fatalf("AddCurrencyBatchTx dry-run failed: %v", err)
+	}
+
+	var sawUsersUpsert, sawCurrencyUpsert, sawSeasonUpsert bool
+	for _, s := range counter.snapshot() {
+		u := strings.ToUpper(s)
+		switch {
+		case strings.Contains(u, "`USERS`") && strings.Contains(u, "ON DUPLICATE KEY UPDATE"):
+			sawUsersUpsert = true
+		case strings.Contains(u, "`CURRENCIES`") && strings.Contains(u, "ON DUPLICATE KEY UPDATE") && strings.Contains(u, "POINTS + VALUES(POINTS)"):
+			sawCurrencyUpsert = true
+		case strings.Contains(u, "`CURRENCY_SEASON_USERS`") && strings.Contains(u, "ON DUPLICATE KEY UPDATE") && strings.Contains(u, "POINTS_EARNED + VALUES(POINTS_EARNED)"):
+			sawSeasonUpsert = true
+		}
+	}
+	if !sawUsersUpsert {
+		t.Errorf("expected MySQL users ON DUPLICATE KEY UPDATE, got: %v", counter.snapshot())
+	}
+	if !sawCurrencyUpsert {
+		t.Errorf("expected MySQL currencies ON DUPLICATE KEY UPDATE with points + VALUES(points), got: %v", counter.snapshot())
+	}
+	if !sawSeasonUpsert {
+		t.Errorf("expected MySQL currency_season_users ON DUPLICATE KEY UPDATE with points_earned + VALUES(points_earned), got: %v", counter.snapshot())
 	}
 }
