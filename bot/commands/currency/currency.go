@@ -1,6 +1,7 @@
 package currency
 
 import (
+	stderrors "errors"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
@@ -459,7 +460,7 @@ func buildCommand() *generic.Command {
 					if !ok || point <= 0 {
 						return errors.NewError(errors.ErrorMessage("error.currency.give.invalid_point", event))
 					}
-					currentPoint, _, err := GetCurrency(c, event.User().ID, *event.GuildID())
+					currentPoint, err := GetBalance(c, event.User().ID, *event.GuildID())
 					if err != nil {
 						slog.Error("failed to get Currency", "error", err, "user_id", event.User().ID, "guild_id", *event.GuildID())
 						return errors.NewError(err)
@@ -929,38 +930,46 @@ func GivePoint(c *components.Components, userID snowflake.ID, targetUserID snowf
 	return GiveCurrency(c, userID, targetUserID, guildID, point)
 }
 
-func GetCurrency(c *components.Components, userID snowflake.ID, guildID snowflake.ID) (point int64, rank int, err error) {
-	user := models.User{
-		ID: userID,
-	}
-	if err := c.GormDB().Where(user).FirstOrCreate(&user).Error; err != nil {
-		slog.Error("failed to find or create user", "error", err, "user_id", userID)
-		return 0, 0, err
-	}
-	userPoint := models.Currency{
-		UserID:  userID,
-		GuildID: guildID,
-	}
-	if err := c.GormDB().Where(userPoint).FirstOrInit(&userPoint).Error; err != nil {
+func getBalanceRow(db *gorm.DB, userID snowflake.ID, guildID snowflake.ID) (point int64, found bool, err error) {
+	var userPoint models.Currency
+	err = db.Select("points").
+		Where("user_id = ? AND guild_id = ?", userID, guildID).
+		Take(&userPoint).Error
+	if err != nil {
+		if stderrors.Is(err, gorm.ErrRecordNotFound) {
+			return 0, false, nil
+		}
 		slog.Error("failed to find user point", "error", err, "user_id", userID, "guild_id", guildID)
+		return 0, false, err
+	}
+	return userPoint.Points, true, nil
+}
+
+// GetBalance returns the user's current balance in a guild via a single primary-key lookup.
+// If the user has no currency row in the guild, it returns (0, nil).
+func GetBalance(c *components.Components, userID snowflake.ID, guildID snowflake.ID) (int64, error) {
+	point, _, err := getBalanceRow(c.GormDB(), userID, guildID)
+	return point, err
+}
+
+func GetCurrency(c *components.Components, userID snowflake.ID, guildID snowflake.ID) (point int64, rank int, err error) {
+	point, found, err := getBalanceRow(c.GormDB(), userID, guildID)
+	if err != nil {
 		return 0, 0, err
 	}
-	point = userPoint.Points
-
-	var rankQuery struct {
-		UserID snowflake.ID `gorm:"column:user_id"`
-		Rank   int          `gorm:"column:rank"`
-		Points int64        `gorm:"column:points"`
+	if !found {
+		return 0, 0, nil
 	}
-	if err := c.GormDB().Table("(?) as u", c.GormDB().Model(&models.Currency{}).
-		Select("user_id", "RANK() OVER (ORDER BY points DESC) AS rank", "points").
-		Where("guild_id = ?", guildID)).
-		Where("user_id = ?", userID).
-		Find(&rankQuery).Error; err != nil {
+
+	var higherCount int64
+	if err := c.GormDB().
+		Model(&models.Currency{}).
+		Where("guild_id = ? AND points > ?", guildID, point).
+		Count(&higherCount).Error; err != nil {
 		slog.Error("failed to get user rank", "error", err, "user_id", userID, "guild_id", guildID)
 		return 0, 0, err
 	}
-	return point, rankQuery.Rank, nil
+	return point, int(higherCount) + 1, nil
 }
 
 // GetPoint is an alias for GetCurrency for backward compatibility

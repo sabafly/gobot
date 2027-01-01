@@ -3292,3 +3292,251 @@ func TestTaxTransactions_SQLStatements(t *testing.T) {
 		t.Fatalf("expected atomic CASE WHEN deduction UPDATE on currencies, got stmts=%v", counter.snapshot())
 	}
 }
+
+func TestGetBalanceAndGetCurrency_QueryCountAndRanking(t *testing.T) {
+	counter := &currencySQLCounter{}
+	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{
+		Logger: counter,
+	})
+	if err != nil {
+		t.Fatalf("failed to open sqlite DB: %v", err)
+	}
+	for _, model := range []any{
+		&models.User{},
+		&models.Guild{},
+		&models.Currency{},
+	} {
+		if err := createSQLiteTable(gdb, model); err != nil {
+			t.Fatalf("failed to create table for %T: %v", model, err)
+		}
+	}
+	if err := gdb.Migrator().CreateIndex(&models.Currency{}, "idx_currencies_guild_points"); err != nil {
+		t.Fatalf("failed to create idx_currencies_guild_points: %v", err)
+	}
+	comp := components.New(context.Background(), components.Config{}, &database.DB{DB: gdb})
+
+	guildID := snowflake.ID(9500)
+	otherGuildID := snowflake.ID(9501)
+	_ = gdb.Create(&models.Guild{ID: guildID})
+	_ = gdb.Create(&models.Guild{ID: otherGuildID})
+
+	// Seed guild with ties, top rank, middle rank, bottom rank, and a zero-point existing row.
+	type seededUser struct {
+		id       snowflake.ID
+		points   int64
+		wantRank int
+	}
+	seeded := []seededUser{
+		{id: 9511, points: 500, wantRank: 1}, // top rank
+		{id: 9512, points: 300, wantRank: 2}, // tie for 2nd
+		{id: 9513, points: 300, wantRank: 2}, // tie for 2nd
+		{id: 9514, points: 100, wantRank: 4}, // skips rank 3
+		{id: 9515, points: 0, wantRank: 5},   // bottom rank with existing 0-point row
+	}
+	for _, u := range seeded {
+		_ = gdb.Create(&models.User{ID: u.id})
+		_ = gdb.Create(&models.Currency{UserID: u.id, GuildID: guildID, Points: u.points})
+	}
+	// Seed another guild with higher points to ensure guild isolation.
+	otherUserID := snowflake.ID(9599)
+	_ = gdb.Create(&models.User{ID: otherUserID})
+	_ = gdb.Create(&models.Currency{UserID: otherUserID, GuildID: otherGuildID, Points: 99999})
+
+	missingUserID := snowflake.ID(9550)
+
+	assertNoRankOrUsersQuery := func(t *testing.T, stmts []string) {
+		t.Helper()
+		for _, s := range stmts {
+			u := strings.ToUpper(s)
+			if strings.Contains(u, "RANK(") {
+				t.Fatalf("unexpected RANK() window query: %s", s)
+			}
+			if strings.Contains(u, "`USERS`") || strings.Contains(u, "FROM USERS") || strings.Contains(u, "INTO USERS") {
+				t.Fatalf("unexpected users table query: %s", s)
+			}
+		}
+	}
+
+	// 1. GetBalance on missing row: exactly 1 SELECT on currencies, returns (0, nil), does not create user row.
+	t.Run("GetBalance_missing_row", func(t *testing.T) {
+		counter.reset()
+		pts, err := GetBalance(comp, missingUserID, guildID)
+		if err != nil {
+			t.Fatalf("GetBalance failed: %v", err)
+		}
+		if pts != 0 {
+			t.Fatalf("expected 0 points for missing row, got %d", pts)
+		}
+		stmts := counter.snapshot()
+		if len(stmts) != 1 {
+			t.Fatalf("expected exactly 1 SQL query for GetBalance, got %d: %v", len(stmts), stmts)
+		}
+		assertNoRankOrUsersQuery(t, stmts)
+		u := strings.ToUpper(strings.TrimSpace(stmts[0]))
+		if !strings.HasPrefix(u, "SELECT") || !strings.Contains(u, "`CURRENCIES`") {
+			t.Fatalf("expected SELECT on currencies, got: %s", stmts[0])
+		}
+
+		var userCount int64
+		if err := gdb.Model(&models.User{}).Where("id = ?", missingUserID).Count(&userCount).Error; err != nil {
+			t.Fatalf("count users: %v", err)
+		}
+		if userCount != 0 {
+			t.Fatalf("expected GetBalance not to create models.User row, got %d", userCount)
+		}
+	})
+
+	// 2. GetBalance on existing rows: exactly 1 SELECT on currencies, exact points.
+	for _, tc := range seeded {
+		t.Run(fmt.Sprintf("GetBalance_user_%d", tc.id), func(t *testing.T) {
+			counter.reset()
+			pts, err := GetBalance(comp, tc.id, guildID)
+			if err != nil {
+				t.Fatalf("GetBalance failed: %v", err)
+			}
+			if pts != tc.points {
+				t.Fatalf("expected %d points, got %d", tc.points, pts)
+			}
+			stmts := counter.snapshot()
+			if len(stmts) != 1 {
+				t.Fatalf("expected exactly 1 SQL query for GetBalance, got %d: %v", len(stmts), stmts)
+			}
+			assertNoRankOrUsersQuery(t, stmts)
+		})
+	}
+
+	// 3. GetCurrency on missing row: exactly 1 SQL query, returns (0, 0, nil), does not create user row.
+	t.Run("GetCurrency_missing_row", func(t *testing.T) {
+		counter.reset()
+		pts, rank, err := GetCurrency(comp, missingUserID, guildID)
+		if err != nil {
+			t.Fatalf("GetCurrency failed: %v", err)
+		}
+		if pts != 0 || rank != 0 {
+			t.Fatalf("expected (0, 0) for missing row, got (%d, %d)", pts, rank)
+		}
+		stmts := counter.snapshot()
+		if len(stmts) != 1 {
+			t.Fatalf("expected exactly 1 SQL query for GetCurrency on missing row, got %d: %v", len(stmts), stmts)
+		}
+		assertNoRankOrUsersQuery(t, stmts)
+
+		var userCount int64
+		if err := gdb.Model(&models.User{}).Where("id = ?", missingUserID).Count(&userCount).Error; err != nil {
+			t.Fatalf("count users: %v", err)
+		}
+		if userCount != 0 {
+			t.Fatalf("expected GetCurrency not to create models.User row, got %d", userCount)
+		}
+	})
+
+	// 4. GetCurrency on existing rows: exactly 2 SQL queries, matches RANK() OVER (ORDER BY points DESC).
+	var windowRows []struct {
+		UserID snowflake.ID `gorm:"column:user_id"`
+		Rank   int          `gorm:"column:rank"`
+		Points int64        `gorm:"column:points"`
+	}
+	if err := gdb.Model(&models.Currency{}).
+		Select("user_id", "RANK() OVER (ORDER BY points DESC) AS rank", "points").
+		Where("guild_id = ?", guildID).
+		Scan(&windowRows).Error; err != nil {
+		t.Fatalf("window rank reference query failed: %v", err)
+	}
+	windowRankByUser := make(map[snowflake.ID]int, len(windowRows))
+	for _, r := range windowRows {
+		windowRankByUser[r.UserID] = r.Rank
+	}
+
+	for _, tc := range seeded {
+		t.Run(fmt.Sprintf("GetCurrency_user_%d", tc.id), func(t *testing.T) {
+			counter.reset()
+			pts, rank, err := GetCurrency(comp, tc.id, guildID)
+			if err != nil {
+				t.Fatalf("GetCurrency failed: %v", err)
+			}
+			if pts != tc.points {
+				t.Fatalf("expected %d points, got %d", tc.points, pts)
+			}
+			if rank != tc.wantRank {
+				t.Fatalf("expected rank %d, got %d", tc.wantRank, rank)
+			}
+			if rank != windowRankByUser[tc.id] {
+				t.Fatalf("rank %d does not match SQL RANK() %d", rank, windowRankByUser[tc.id])
+			}
+			stmts := counter.snapshot()
+			if len(stmts) != 2 {
+				t.Fatalf("expected exactly 2 SQL queries for GetCurrency on existing row, got %d: %v", len(stmts), stmts)
+			}
+			assertNoRankOrUsersQuery(t, stmts)
+		})
+	}
+
+	// 5. GetPoint alias preserves signature and returns identical results to GetCurrency.
+	t.Run("GetPoint_alias", func(t *testing.T) {
+		pts, rank, err := GetPoint(comp, 9514, guildID)
+		if err != nil {
+			t.Fatalf("GetPoint failed: %v", err)
+		}
+		if pts != 100 || rank != 4 {
+			t.Fatalf("expected (100, 4), got (%d, %d)", pts, rank)
+		}
+	})
+}
+
+func BenchmarkGetBalanceAndGetCurrency(b *testing.B) {
+	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		b.Fatalf("failed to open sqlite DB: %v", err)
+	}
+	for _, model := range []any{
+		&models.User{},
+		&models.Guild{},
+		&models.Currency{},
+	} {
+		if err := createSQLiteTable(gdb, model); err != nil {
+			b.Fatalf("failed to create table for %T: %v", model, err)
+		}
+	}
+	if err := gdb.Migrator().CreateIndex(&models.Currency{}, "idx_currencies_guild_points"); err != nil {
+		b.Fatalf("failed to create idx_currencies_guild_points: %v", err)
+	}
+
+	const guildRows = 1500
+	guildID := snowflake.ID(9600)
+	_ = gdb.Create(&models.Guild{ID: guildID})
+
+	rows := make([]models.Currency, guildRows)
+	for i := 0; i < guildRows; i++ {
+		rows[i] = models.Currency{
+			UserID:  snowflake.ID(100000 + i),
+			GuildID: guildID,
+			Points:  int64((i * 37) % 10000),
+		}
+	}
+	if err := gdb.CreateInBatches(rows, 500).Error; err != nil {
+		b.Fatalf("failed to seed currencies: %v", err)
+	}
+
+	comp := components.New(context.Background(), components.Config{}, &database.DB{DB: gdb})
+	targetUserID := snowflake.ID(100000 + guildRows/2)
+
+	b.Run("GetBalance_1500_guild_rows", func(b *testing.B) {
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := GetBalance(comp, targetUserID, guildID); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("GetCurrency_1500_guild_rows", func(b *testing.B) {
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, _, err := GetCurrency(comp, targetUserID, guildID); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

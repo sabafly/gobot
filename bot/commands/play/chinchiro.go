@@ -112,7 +112,7 @@ func ChinchiroPlayCommand(c *components.Components, event *events.ApplicationCom
 		bet = int64(betOpt)
 	}
 
-	points, _, err := currency.GetPoint(c, event.User().ID, *event.GuildID())
+	points, err := currency.GetBalance(c, event.User().ID, *event.GuildID())
 	if err != nil {
 		return errors.NewError(err)
 	}
@@ -437,7 +437,7 @@ func ChinchiroJoinHandler(c *components.Components, event *events.ComponentInter
 			return nil
 		}
 		if errors.Is(txErr, currency.ErrInsufficientPoints) {
-			points, _, _ := currency.GetPoint(c, event.User().ID, *event.GuildID())
+			points, _ := currency.GetBalance(c, event.User().ID, *event.GuildID())
 			cName := currency.GetCurrencyName(c, *event.GuildID())
 			builder := discordutil.NewMessageBuilder().
 				SetIsComponentsV2(true).
@@ -559,7 +559,7 @@ func ChinchiroStartHandler(c *components.Components, event *events.ComponentInte
 			return nil
 		}
 		if errors.Is(txErr, currency.ErrInsufficientPoints) {
-			points, _, _ := currency.GetPoint(c, hostUserID, *event.GuildID())
+			points, _ := currency.GetBalance(c, hostUserID, *event.GuildID())
 			cName := currency.GetCurrencyName(c, *event.GuildID())
 			builder := discordutil.NewMessageBuilder().
 				SetIsComponentsV2(true).

@@ -118,7 +118,7 @@ func buildCommand() *generic.Command {
 					generic.PermissionDefaultString("play.high-and-low"),
 				},
 				CommandHandler: func(c *components.Components, event *events.ApplicationCommandInteractionCreate) errors.Error {
-					point, _, err := currency.GetPoint(c, event.User().ID, *event.GuildID())
+					point, err := currency.GetBalance(c, event.User().ID, *event.GuildID())
 					if err != nil {
 						return errors.NewError(err)
 					}
@@ -236,7 +236,7 @@ func buildCommand() *generic.Command {
 						}
 						return nil
 					}
-					gopoint, _, err := currency.GetPoint(c, event.User().ID, *event.GuildID())
+					gopoint, err := currency.GetBalance(c, event.User().ID, *event.GuildID())
 					if err != nil {
 						return errors.NewError(err)
 					}
@@ -452,7 +452,7 @@ func buildCommand() *generic.Command {
 						optionIndex = 0 // default to first option if invalid
 					}
 
-					point, _, err := currency.GetPoint(c, event.User().ID, *event.GuildID())
+					point, err := currency.GetBalance(c, event.User().ID, *event.GuildID())
 					if err != nil {
 						return errors.NewError(err)
 					}

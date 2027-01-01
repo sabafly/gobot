@@ -443,6 +443,8 @@ func TestHotQueries_ExplainQueryPlan(t *testing.T) {
 		args            []any
 		allowedIndexes  []string
 		forbidTempBTree bool
+		forbidCoroutine bool
+		requireCovering bool
 	}{
 		{
 			name:           "1_role_panel_edits_by_channel",
@@ -469,10 +471,21 @@ func TestHotQueries_ExplainQueryPlan(t *testing.T) {
 		{
 			name:            "4_currencies_GetCurrency_rank",
 			table:           "currencies",
-			sql:             "SELECT * FROM (SELECT user_id, RANK() OVER (ORDER BY points DESC) AS rank, points FROM currencies WHERE guild_id = ?) as u WHERE user_id = ?",
-			args:            []any{guildID, userID},
+			sql:             "SELECT COUNT(*) FROM currencies WHERE guild_id = ? AND points > ?",
+			args:            []any{guildID, int64(500)},
 			allowedIndexes:  []string{"idx_currencies_guild_points"},
 			forbidTempBTree: true,
+			forbidCoroutine: true,
+			requireCovering: true,
+		},
+		{
+			name:            "4b_currencies_GetBalance_pk",
+			table:           "currencies",
+			sql:             "SELECT points FROM currencies WHERE user_id = ? AND guild_id = ? LIMIT 1",
+			args:            []any{userID, guildID},
+			allowedIndexes:  []string{"sqlite_autoindex_currencies_1"},
+			forbidTempBTree: true,
+			forbidCoroutine: true,
 		},
 		{
 			name:            "5_currencies_SeasonStatusHandler_top10",
@@ -565,10 +578,15 @@ func TestHotQueries_ExplainQueryPlan(t *testing.T) {
 				if tc.forbidTempBTree && strings.Contains(d, "USE TEMP B-TREE FOR ORDER BY") {
 					t.Errorf("unexpected temp B-tree sort on %s: %s", tc.table, joined)
 				}
+				if tc.forbidCoroutine && strings.Contains(d, "CO-ROUTINE") {
+					t.Errorf("unexpected coroutine scan on %s: %s", tc.table, joined)
+				}
 				if strings.HasPrefix(d, "SEARCH "+tc.table+" USING") {
 					for _, idx := range tc.allowedIndexes {
 						if strings.Contains(d, idx) {
-							foundSearch = true
+							if !tc.requireCovering || strings.Contains(d, "COVERING INDEX") {
+								foundSearch = true
+							}
 						}
 					}
 				}
@@ -646,18 +664,28 @@ func BenchmarkHotQueries(b *testing.B) {
 			})
 
 			b.Run("currencies_GetCurrency_rank", func(b *testing.B) {
+				var target models.Currency
+				if err := db.Select("points").Where("user_id = ? AND guild_id = ?", userID, guildID).Take(&target).Error; err != nil {
+					b.Fatal(err)
+				}
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
-					var rankQuery struct {
-						UserID snowflake.ID `gorm:"column:user_id"`
-						Rank   int          `gorm:"column:rank"`
-						Points int64        `gorm:"column:points"`
+					var higherCount int64
+					if err := db.Model(&models.Currency{}).
+						Where("guild_id = ? AND points > ?", guildID, target.Points).
+						Count(&higherCount).Error; err != nil {
+						b.Fatal(err)
 					}
-					if err := db.Table("(?) as u", db.Model(&models.Currency{}).
-						Select("user_id", "RANK() OVER (ORDER BY points DESC) AS rank", "points").
-						Where("guild_id = ?", guildID)).
-						Where("user_id = ?", userID).
-						Find(&rankQuery).Error; err != nil {
+				}
+			})
+
+			b.Run("currencies_GetBalance", func(b *testing.B) {
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					var userPoint models.Currency
+					if err := db.Select("points").
+						Where("user_id = ? AND guild_id = ?", userID, guildID).
+						Take(&userPoint).Error; err != nil {
 						b.Fatal(err)
 					}
 				}
