@@ -24,12 +24,12 @@ type CurrencyPendingTax struct {
 	Guild         Guild        `gorm:"foreignKey:GuildID;constraint:OnDelete:CASCADE;"`
 	UserID        snowflake.ID `gorm:"column:user_id;type:bigint(20) unsigned;not null;index"`
 	User          User         `gorm:"foreignKey:UserID;constraint:OnDelete:CASCADE;"`
-	BasePoints    int64        `gorm:"column:base_points;type:bigint(20) unsigned;not null"` // point amount when calculated
-	TaxAmount     int64        `gorm:"column:tax_amount;type:bigint(20) unsigned;not null"`  // calculated tax amount
-	CalculateTime time.Time    `gorm:"column:calculate_time;type:datetime;not null"`         // when calculation occurred
-	CollectTime   time.Time    `gorm:"column:collect_time;type:datetime;not null;index"`     // calculate_time + 1 week
-	Collected     bool         `gorm:"column:collected;type:tinyint(1);not null;default:0"`
-	Exempted      bool         `gorm:"column:exempted;type:tinyint(1);not null;default:0"`
+	BasePoints    int64        `gorm:"column:base_points;type:bigint(20) unsigned;not null"`                                     // point amount when calculated
+	TaxAmount     int64        `gorm:"column:tax_amount;type:bigint(20) unsigned;not null"`                                      // calculated tax amount
+	CalculateTime time.Time    `gorm:"column:calculate_time;type:datetime;not null"`                                             // when calculation occurred
+	CollectTime   time.Time    `gorm:"column:collect_time;type:datetime;not null;index:idx_currency_pending_tax_due,priority:3"` // calculate_time + 1 week
+	Collected     bool         `gorm:"column:collected;type:tinyint(1);not null;default:0;index:idx_currency_pending_tax_due,priority:1"`
+	Exempted      bool         `gorm:"column:exempted;type:tinyint(1);not null;default:0;index:idx_currency_pending_tax_due,priority:2"`
 }
 
 type CurrencySeason struct {
