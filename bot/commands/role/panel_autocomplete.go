@@ -22,7 +22,6 @@ package role
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/disgoorg/disgo/discord"
@@ -30,7 +29,6 @@ import (
 
 	"github.com/sabafly/gobot/bot/components"
 	"github.com/sabafly/gobot/database/models"
-	"github.com/sabafly/gobot/internal/builtin"
 	"github.com/sabafly/gobot/internal/errors"
 )
 
@@ -41,14 +39,28 @@ func panelAutocomplete(c *components.Components, event *events.AutocompleteInter
 	}
 
 	var panels []models.RolePanel
-	if err := c.GormDB().Where("guild_id = ? AND name LIKE ?", g.ID, "%"+escapeLike(event.Data.String("panel"))+"%").Find(&panels).Error; err != nil {
+	if err := c.GormDB().
+		Select("id", "name").
+		Where("guild_id = ? AND name LIKE ?", g.ID, "%"+escapeLike(event.Data.String("panel"))+"%").
+		Order("id ASC").
+		Limit(25).
+		Find(&panels).Error; err != nil {
 		return errors.NewError(err)
+	}
+
+	nameCounts := make(map[string]int, len(panels))
+	for _, p := range panels {
+		nameCounts[p.Name]++
 	}
 
 	choices := make([]discord.AutocompleteChoice, len(panels))
 	for i, p := range panels {
+		name := p.Name
+		if nameCounts[p.Name] > 1 {
+			name = fmt.Sprintf("%s (%s)", p.Name, p.ID)
+		}
 		choices[i] = discord.AutocompleteChoiceString{
-			Name:  builtin.Or(slices.ContainsFunc(panels, func(rp models.RolePanel) bool { return rp.ID != p.ID && rp.Name == p.Name }), fmt.Sprintf("%s (%s)", p.Name, p.ID), p.Name),
+			Name:  name,
 			Value: p.ID.String(),
 		}
 	}

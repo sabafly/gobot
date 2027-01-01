@@ -1232,7 +1232,9 @@ func TestSubscriber_ResyncReconcilesAbonedPosts_FilteredOrigin(t *testing.T) {
 	sub := NewSubscriber(rp, listenerSvc, syncer)
 
 	// Pass 1: resync reconciles aboned post #2.
-	sub.resyncMountedBoards(ctx, discordClient, nil)
+	if err := sub.resyncMountedBoards(ctx, discordClient, nil); err != nil {
+		t.Fatalf("resyncMountedBoards pass 1 failed: %v", err)
+	}
 
 	if !sawAboneFilter.Load() {
 		t.Fatal("expected listener to query Origin with abone=true&up_to_res=3")
@@ -1268,7 +1270,9 @@ func TestSubscriber_ResyncReconcilesAbonedPosts_FilteredOrigin(t *testing.T) {
 	editedMessagePaths = nil
 	mu.Unlock()
 
-	sub.resyncMountedBoards(ctx, discordClient, nil)
+	if err := sub.resyncMountedBoards(ctx, discordClient, nil); err != nil {
+		t.Fatalf("resyncMountedBoards pass 2 failed: %v", err)
+	}
 
 	mu.Lock()
 	secondPassEdits := len(editedMessagePaths)
@@ -1403,7 +1407,9 @@ func TestSubscriber_ResyncReconcilesAbonedPosts_UnfilteredFallbackOrigin(t *test
 	})
 
 	sub := NewSubscriber(rp, svc, discordsync.NewSyncer(svc))
-	sub.resyncMountedBoards(ctx, discordClient, nil)
+	if err := sub.resyncMountedBoards(ctx, discordClient, nil); err != nil {
+		t.Fatalf("resyncMountedBoards failed: %v", err)
+	}
 
 	mu.Lock()
 	gotPaths := append([]string(nil), editedPaths...)
@@ -1554,7 +1560,9 @@ func TestSubscriber_ResyncReconcilesAbonedPostInArchivedThread(t *testing.T) {
 	})
 
 	sub := NewSubscriber(rp, svc, discordsync.NewSyncer(svc))
-	sub.resyncMountedBoards(ctx, discordClient, nil)
+	if err := sub.resyncMountedBoards(ctx, discordClient, nil); err != nil {
+		t.Fatalf("resyncMountedBoards failed: %v", err)
+	}
 
 	mu.Lock()
 	gotEdits := editCalls
@@ -1692,7 +1700,9 @@ func TestSubscriber_ResyncRetriesAbonedPostAfterTransientError(t *testing.T) {
 	sub := NewSubscriber(rp, svc, discordsync.NewSyncer(svc))
 
 	// First resync fails with HTTP 500 -> mirror must remain unsynced.
-	sub.resyncMountedBoards(ctx, discordClient, nil)
+	if err := sub.resyncMountedBoards(ctx, discordClient, nil); err != nil {
+		t.Fatalf("resyncMountedBoards first pass failed: %v", err)
+	}
 	gotPM2, err := store.GetPostMirrorByPostAndGuild(ctx, post2ID, guildID)
 	if err != nil {
 		t.Fatalf("GetPostMirrorByPostAndGuild failed: %v", err)
@@ -1703,7 +1713,9 @@ func TestSubscriber_ResyncRetriesAbonedPostAfterTransientError(t *testing.T) {
 
 	// Second resync succeeds -> mirror becomes synced.
 	failEdit.Store(false)
-	sub.resyncMountedBoards(ctx, discordClient, nil)
+	if err := sub.resyncMountedBoards(ctx, discordClient, nil); err != nil {
+		t.Fatalf("resyncMountedBoards second pass failed: %v", err)
+	}
 	gotPM2, err = store.GetPostMirrorByPostAndGuild(ctx, post2ID, guildID)
 	if err != nil {
 		t.Fatalf("GetPostMirrorByPostAndGuild failed: %v", err)
@@ -1716,7 +1728,9 @@ func TestSubscriber_ResyncRetriesAbonedPostAfterTransientError(t *testing.T) {
 	}
 
 	// Third resync -> zero additional edits.
-	sub.resyncMountedBoards(ctx, discordClient, nil)
+	if err := sub.resyncMountedBoards(ctx, discordClient, nil); err != nil {
+		t.Fatalf("resyncMountedBoards third pass failed: %v", err)
+	}
 	if editAttempts.Load() != 2 {
 		t.Fatalf("expected no additional edits after AboneSynced=true, got %d", editAttempts.Load())
 	}
