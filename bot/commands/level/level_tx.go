@@ -21,9 +21,11 @@
 package level
 
 import (
+	"cmp"
 	"slices"
 	"sync"
 
+	"github.com/disgoorg/disgo/discord"
 	"github.com/disgoorg/snowflake/v2"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -152,5 +154,83 @@ func setMemberXP(db *gorm.DB, guildID, userID snowflake.ID, xp xppoint.XP) error
 		}
 		locked.XP = xp
 		return updateMemberLevelFields(tx, locked, "xp")
+	})
+}
+
+const mee6ImportBatchSize = 50
+
+type mee6ImportEntry struct {
+	User discord.User
+	XP   xppoint.XP
+}
+
+// upsertImportedMembersBatched persists imported members in fixed-size chunks,
+// executing one transaction per chunk.
+func upsertImportedMembersBatched(db *gorm.DB, guildID snowflake.ID, entries []mee6ImportEntry, chunkSize int) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	if chunkSize <= 0 {
+		chunkSize = mee6ImportBatchSize
+	}
+	for start := 0; start < len(entries); start += chunkSize {
+		end := min(start+chunkSize, len(entries))
+		if err := upsertImportedMembersChunk(db, guildID, entries[start:end]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// upsertImportedMembersChunk deduplicates (last-write-wins), sorts by user_id for
+// deterministic lock ordering, acquires SQLite member locks once for the chunk,
+// inserts missing users with ON CONFLICT DO NOTHING, and upserts members updating only xp.
+func upsertImportedMembersChunk(db *gorm.DB, guildID snowflake.ID, entries []mee6ImportEntry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+
+	deduped := make([]mee6ImportEntry, 0, len(entries))
+	idxByUser := make(map[snowflake.ID]int, len(entries))
+	for _, entry := range entries {
+		if idx, ok := idxByUser[entry.User.ID]; ok {
+			deduped[idx] = entry
+		} else {
+			idxByUser[entry.User.ID] = len(deduped)
+			deduped = append(deduped, entry)
+		}
+	}
+
+	slices.SortFunc(deduped, func(a, b mee6ImportEntry) int {
+		return cmp.Compare(a.User.ID, b.User.ID)
+	})
+
+	userIDs := make([]snowflake.ID, len(deduped))
+	users := make([]models.User, len(deduped))
+	members := make([]models.Member, len(deduped))
+	for i, entry := range deduped {
+		userIDs[i] = entry.User.ID
+		users[i] = models.User{
+			ID:   entry.User.ID,
+			Name: entry.User.EffectiveName(),
+		}
+		members[i] = models.Member{
+			GuildID: guildID,
+			UserID:  entry.User.ID,
+			XP:      entry.XP,
+		}
+	}
+
+	unlock := lockMembersForSQLite(db, guildID, userIDs...)
+	defer unlock()
+
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&users).Error; err != nil {
+			return err
+		}
+		return tx.Omit(clause.Associations).Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "guild_id"}, {Name: "user_id"}},
+			DoUpdates: clause.AssignmentColumns([]string{"xp"}),
+		}).Create(&members).Error
 	})
 }
