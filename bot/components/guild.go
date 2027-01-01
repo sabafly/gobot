@@ -157,6 +157,7 @@ func (c *Components) OnGuildLeave() func(event *events.GuildLeave) {
 			return
 		}
 		c.EvictGuildLocaleOverride(event.Guild.ID)
+		c.EvictMessagePinPresenceByGuild(event.Guild.ID)
 	}
 }
 
@@ -305,6 +306,26 @@ func (c *Components) EvictGuildLocaleOverride(guildIDs ...snowflake.ID) {
 // DB override -> cached Discord PreferredLocale -> fallback -> i18n.DefaultLocale().
 func (c *Components) ResolveGuildLocale(ctx context.Context, client *bot.Client, guildID snowflake.ID, fallback discord.Locale) discord.Locale {
 	return c.ResolveGuildLocaleWithInteraction(ctx, client, guildID, nil, fallback)
+}
+
+// ResolveGuildLocaleLazy returns the effective locale for guildID without requiring
+// the caller to pre-load models.Guild:
+// DB override (cached) -> cached Discord PreferredLocale -> DB guilds.locale (queried lazily on miss) -> i18n.DefaultLocale().
+func (c *Components) ResolveGuildLocaleLazy(ctx context.Context, client *bot.Client, guildID snowflake.ID) discord.Locale {
+	if ov := c.GuildLocaleOverride(ctx, guildID); ov != "" && ov != discord.LocaleUnknown {
+		return ov
+	}
+	if client != nil && client.Caches != nil && guildID != 0 {
+		if g, ok := client.Caches.Guild(guildID); ok && g.PreferredLocale != "" && g.PreferredLocale != discord.LocaleUnknown.Code() {
+			return discord.Locale(g.PreferredLocale)
+		}
+	}
+	if c != nil && c.gormDb != nil && c.gormDb.DB != nil && guildID != 0 {
+		if loc, err := database.LookupGuildLocale(ctx, c.gormDb.DB, guildID); err == nil && loc != "" && loc != discord.LocaleUnknown {
+			return loc
+		}
+	}
+	return i18n.DefaultLocale()
 }
 
 // ResolveGuildLocaleWithInteraction returns the effective locale for guildID:

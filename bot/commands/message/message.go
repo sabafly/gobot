@@ -533,6 +533,7 @@ func buildCommand() *generic.Command {
 						var m models.MessagePin
 						if err := c.GormDB().Where("channel_id = ?", event.Channel().ID()).First(&m).Error; err != nil {
 							if errors.Is(err, gorm.ErrRecordNotFound) {
+								c.SetMessagePinPresence(*event.GuildID(), event.Channel().ID(), false)
 								return errors.NewError(errors.ErrorMessage("errors.unavailable.message.pin", event))
 							}
 							return errors.NewError(err)
@@ -545,6 +546,7 @@ func buildCommand() *generic.Command {
 						if err := c.GormDB().Delete(&m).Error; err != nil {
 							return errors.NewError(err)
 						}
+						c.SetMessagePinPresence(m.GuildID, m.ChannelID, false)
 						return nil
 					}(); err != nil {
 						return err
@@ -702,6 +704,7 @@ func buildCommand() *generic.Command {
 							if err := component.GormDB().Delete(&oldPin).Error; err != nil {
 								return errors.NewError(err)
 							}
+							component.SetMessagePinPresence(oldPin.GuildID, oldPin.ChannelID, false)
 						} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 							return errors.NewError(err)
 						}
@@ -714,6 +717,7 @@ func buildCommand() *generic.Command {
 						if err := component.GormDB().Create(&m).Error; err != nil {
 							return errors.NewError(err)
 						}
+						component.SetMessagePinPresence(m.GuildID, m.ChannelID, true)
 
 						channel, err := event.Client().Rest.GetChannel(m.ChannelID)
 						if err != nil {
@@ -885,17 +889,12 @@ func buildCommand() *generic.Command {
 			messagePin:
 
 				if err := func(event *events.GuildMessageCreate, c *components.Components) errors.Error {
-					g, err := c.GuildCreateID(c.Ctx(), event.GuildID)
+					hasPin, err := c.HasMessagePin(c.Ctx(), event.GuildID, event.ChannelID)
 					if err != nil {
 						return errors.NewError(err)
 					}
-
-					var m models.MessagePin
-					if err := c.GormDB().Where("guild_id = ? AND channel_id = ?", g.ID, event.ChannelID).First(&m).Error; err != nil {
-						if errors.Is(err, gorm.ErrRecordNotFound) {
-							return nil
-						}
-						return errors.NewError(err)
+					if !hasPin {
+						return nil
 					}
 
 					var channel discord.Channel
@@ -923,9 +922,10 @@ func buildCommand() *generic.Command {
 					c.GetLock("message_pin").Mutex(event.ChannelID).Lock()
 					defer c.GetLock("message_pin").Mutex(event.ChannelID).Unlock()
 
-					m = models.MessagePin{}
-					if err := c.GormDB().Where("guild_id = ? AND channel_id = ?", g.ID, event.ChannelID).First(&m).Error; err != nil {
+					var m models.MessagePin
+					if err := c.GormDB().Where("guild_id = ? AND channel_id = ?", event.GuildID, event.ChannelID).First(&m).Error; err != nil {
 						if errors.Is(err, gorm.ErrRecordNotFound) {
+							c.SetMessagePinPresence(event.GuildID, event.ChannelID, false)
 							return nil
 						}
 						return errors.NewError(err)
@@ -943,7 +943,7 @@ func buildCommand() *generic.Command {
 							discordutil.NewMessageBuilder().
 								SetContent(m.Content).
 								SetEmbeds(m.Embeds...),
-							i18n.TranslateText(c.ResolveGuildLocale(c.Ctx(), event.Client(), g.ID, g.Locale), "components.message.pin.username", nil),
+							i18n.TranslateText(c.ResolveGuildLocaleLazy(c.Ctx(), event.Client(), event.GuildID), "components.message.pin.username", nil),
 							c.Config().Message.PinIconImage,
 							"",
 						)
@@ -973,13 +973,11 @@ func buildCommand() *generic.Command {
 				mu.Lock()
 				defer mu.Unlock()
 
-				g, err := c.GuildCreateID(c.Ctx(), e.GuildID)
-				if err != nil {
-					return errors.NewError(err)
-				}
-
 				var m models.MessagePin
-				if err := c.GormDB().Where("guild_id = ? AND channel_id = ?", g.ID, e.ChannelID).First(&m).Error; err != nil {
+				if err := c.GormDB().Where("guild_id = ? AND channel_id = ?", e.GuildID, e.ChannelID).First(&m).Error; err != nil {
+					if errors.Is(err, gorm.ErrRecordNotFound) {
+						c.SetMessagePinPresence(e.GuildID, e.ChannelID, false)
+					}
 					return nil
 				}
 
@@ -989,6 +987,7 @@ func buildCommand() *generic.Command {
 						slog.Error("ピン留め削除失敗", "err", err, "channel_id", e.ChannelID, "message_id", e.MessageID)
 						return errors.NewError(err)
 					}
+					c.SetMessagePinPresence(e.GuildID, e.ChannelID, false)
 				}
 			}
 			return nil
