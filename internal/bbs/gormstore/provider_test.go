@@ -1844,3 +1844,230 @@ func TestAdvanceThreadMirrorSyncContiguous(t *testing.T) {
 		t.Fatalf("expected contiguous watermark 11 after lazy catchup, got %d", wm)
 	}
 }
+
+func TestAdvanceThreadMirrorSyncContiguousQueryPlan(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed to open sqlite: %v", err)
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		t.Fatalf("failed to get sql.DB: %v", err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	t.Cleanup(func() {
+		_ = sqlDB.Close()
+	})
+	if err := db.AutoMigrate(gormstore.Models()...); err != nil {
+		t.Fatalf("AutoMigrate failed: %v", err)
+	}
+
+	type explainRow struct {
+		ID      int    `gorm:"column:id"`
+		Parent  int    `gorm:"column:parent"`
+		NotUsed int    `gorm:"column:notused"`
+		Detail  string `gorm:"column:detail"`
+	}
+
+	explain := func(query string, args ...any) string {
+		t.Helper()
+		var rows []explainRow
+		if err := db.Raw("EXPLAIN QUERY PLAN "+query, args...).Scan(&rows).Error; err != nil {
+			t.Fatalf("EXPLAIN QUERY PLAN failed for %q: %v", query, err)
+		}
+		details := make([]string, len(rows))
+		for i, r := range rows {
+			details[i] = r.Detail
+		}
+		return strings.Join(details, " | ")
+	}
+
+	threadMirrorID := uuid.New()
+	watermarkPlan := explain(
+		"SELECT res_number FROM bbs_post_mirrors WHERE thread_mirror_id = ? AND res_number >= ? ORDER BY res_number ASC",
+		threadMirrorID.String(),
+		2,
+	)
+	upperPlan := strings.ToUpper(watermarkPlan)
+	if strings.Contains(upperPlan, "SCAN ") {
+		t.Fatalf("watermark query fell back to table scan: %s", watermarkPlan)
+	}
+	if strings.Contains(upperPlan, "USE TEMP B-TREE FOR ORDER BY") {
+		t.Fatalf("watermark query requires temporary B-tree sort: %s", watermarkPlan)
+	}
+	if !strings.Contains(upperPlan, "SEARCH BBS_POST_MIRRORS USING COVERING INDEX") {
+		t.Fatalf("expected covering index search on bbs_post_mirrors, got: %s", watermarkPlan)
+	}
+	if !strings.Contains(watermarkPlan, "idx_bbs_post_mirror_thread_mirror_res") {
+		t.Fatalf("expected composite index idx_bbs_post_mirror_thread_mirror_res in plan, got: %s", watermarkPlan)
+	}
+
+	cleanupPlan := explain(
+		"DELETE FROM bbs_post_mirrors WHERE thread_mirror_id IN (?, ?)",
+		threadMirrorID.String(),
+		uuid.New().String(),
+	)
+	upperCleanupPlan := strings.ToUpper(cleanupPlan)
+	if strings.Contains(upperCleanupPlan, "SCAN ") {
+		t.Fatalf("cascade mirror cleanup query fell back to table scan: %s", cleanupPlan)
+	}
+	if !strings.Contains(cleanupPlan, "idx_bbs_post_mirror_thread_mirror_res") {
+		t.Fatalf("expected cascade mirror cleanup to use composite index leftmost prefix, got: %s", cleanupPlan)
+	}
+}
+
+func BenchmarkAdvanceThreadMirrorSyncContiguous_1000Posts(b *testing.B) {
+	ctx := context.Background()
+
+	var (
+		cumTotal  time.Duration
+		n100Total time.Duration
+		n500Total time.Duration
+		n1000Sum  time.Duration
+	)
+
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+		if err != nil {
+			b.Fatalf("failed to open sqlite: %v", err)
+		}
+		sqlDB, err := db.DB()
+		if err != nil {
+			b.Fatalf("failed to get sql.DB: %v", err)
+		}
+		sqlDB.SetMaxOpenConns(1)
+		if err := db.AutoMigrate(gormstore.Models()...); err != nil {
+			_ = sqlDB.Close()
+			b.Fatalf("AutoMigrate failed: %v", err)
+		}
+
+		store := gormstore.New(db)
+		reg := bbs.NewProviderRegistry(bbs.DefaultProviderKey)
+		reg.Register(store)
+		svc := bbs.NewService(
+			reg,
+			store,
+			bbs.NewIdentityGenerator([]byte("sqlite-bench-secret")),
+			bbs.NewPolicyManager(bbs.PolicyConfig{Version: "2026-11-25"}),
+			[]snowflake.ID{snowflake.ID(9999)},
+		)
+
+		guildID := snowflake.ID(41001)
+		userID := snowflake.ID(42001)
+		if _, err := svc.SetupGuild(ctx, bbs.GuildSetupInput{GuildID: guildID, Enabled: true, ActorUserID: userID}); err != nil {
+			_ = sqlDB.Close()
+			b.Fatalf("SetupGuild failed: %v", err)
+		}
+		if _, err := svc.AcceptPolicy(ctx, userID); err != nil {
+			_ = sqlDB.Close()
+			b.Fatalf("AcceptPolicy failed: %v", err)
+		}
+		cat, err := svc.CreateCategory(ctx, bbs.CreateCategoryInput{Scope: bbs.ScopeGlobal, Name: "BenchCat"})
+		if err != nil {
+			_ = sqlDB.Close()
+			b.Fatalf("CreateCategory failed: %v", err)
+		}
+		board, err := svc.CreateBoard(ctx, bbs.CreateBoardInput{
+			CategoryID: cat.ID,
+			Scope:      bbs.ScopeGlobal,
+			Name:       "BenchBoard",
+			Rules:      bbs.BoardRules{MaxRes: 1000}.Normalize(),
+		})
+		if err != nil {
+			_ = sqlDB.Close()
+			b.Fatalf("CreateBoard failed: %v", err)
+		}
+		mount := &bbs.BoardMount{
+			ID:        uuid.New(),
+			BoardID:   board.ID,
+			GuildID:   guildID,
+			ChannelID: snowflake.ID(43001),
+			Locale:    "ja",
+			IsForum:   true,
+			Active:    true,
+		}
+		if err := store.CreateBoardMount(ctx, mount); err != nil {
+			_ = sqlDB.Close()
+			b.Fatalf("CreateBoardMount failed: %v", err)
+		}
+		_, th, op, err := svc.CreateThread(ctx, bbs.CreateThreadInput{
+			BoardID: board.ID,
+			GuildID: guildID,
+			UserID:  userID,
+			Title:   "Benchmark Thread",
+			RawBody: "OP",
+		})
+		if err != nil {
+			_ = sqlDB.Close()
+			b.Fatalf("CreateThread failed: %v", err)
+		}
+
+		tm := &bbs.ThreadMirror{
+			ID:              uuid.New(),
+			ThreadID:        th.ID,
+			BoardMountID:    mount.ID,
+			GuildID:         guildID,
+			DiscordThreadID: snowflake.ID(44001),
+			SyncedUpToRes:   1,
+		}
+		opPM := &bbs.PostMirror{
+			ID:               uuid.New(),
+			PostID:           op.ID,
+			ThreadID:         th.ID,
+			ResNumber:        1,
+			ThreadMirrorID:   tm.ID,
+			GuildID:          guildID,
+			DiscordMessageID: snowflake.ID(45001),
+		}
+		if err := store.CreateThreadAndPostMirror(ctx, tm, opPM); err != nil {
+			_ = sqlDB.Close()
+			b.Fatalf("CreateThreadAndPostMirror failed: %v", err)
+		}
+
+		b.StartTimer()
+		for res := uint32(2); res <= 1000; res++ {
+			if err := store.CreatePostMirror(ctx, &bbs.PostMirror{
+				ID:               uuid.New(),
+				PostID:           uuid.New(),
+				ThreadID:         th.ID,
+				ResNumber:        res,
+				ThreadMirrorID:   tm.ID,
+				GuildID:          guildID,
+				DiscordMessageID: snowflake.ID(45000 + uint64(res)),
+			}); err != nil {
+				_ = sqlDB.Close()
+				b.Fatalf("CreatePostMirror(%d) failed: %v", res, err)
+			}
+			callStart := time.Now()
+			wm, err := store.AdvanceThreadMirrorSyncContiguous(ctx, tm.ID, res)
+			callDur := time.Since(callStart)
+			if err != nil {
+				_ = sqlDB.Close()
+				b.Fatalf("AdvanceThreadMirrorSyncContiguous(%d) failed: %v", res, err)
+			}
+			if wm != res {
+				_ = sqlDB.Close()
+				b.Fatalf("expected watermark %d, got %d", res, wm)
+			}
+			cumTotal += callDur
+			switch res {
+			case 100:
+				n100Total += callDur
+			case 500:
+				n500Total += callDur
+			case 1000:
+				n1000Sum += callDur
+			}
+		}
+		b.StopTimer()
+		_ = sqlDB.Close()
+	}
+
+	if b.N > 0 {
+		b.ReportMetric(float64(cumTotal.Microseconds())/float64(b.N)/1000.0, "cum_ms/op")
+		b.ReportMetric(float64(n100Total.Microseconds())/float64(b.N), "n100_us/op")
+		b.ReportMetric(float64(n500Total.Microseconds())/float64(b.N), "n500_us/op")
+		b.ReportMetric(float64(n1000Sum.Microseconds())/float64(b.N), "n1000_us/op")
+	}
+}
