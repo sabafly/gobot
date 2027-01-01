@@ -141,7 +141,7 @@ func (c *Components) OnGuildLeave() func(event *events.GuildLeave) {
 		// Use transaction for deletion
 		if err := c.GormDB().Transaction(func(tx *gorm.DB) error {
 			// Explicitly delete guild-scoped word suffixes rather than nullifying guild_id.
-			if tx.Migrator().HasTable(&models.WordSuffix{}) {
+			if database.HasWordSuffixTable(tx) {
 				if err := tx.Where("guild_id = ?", event.Guild.ID).Delete(&models.WordSuffix{}).Error; err != nil {
 					slog.Error("ギルド脱退 ワードサフィックス削除に失敗", "err", err)
 					return err
