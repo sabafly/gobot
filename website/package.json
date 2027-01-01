@@ -1,0 +1,12 @@
+{
+  "name": "gobot-website-checks",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test:contrast": "node scripts/check-contrast.mjs"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "^4.10.2",
+    "playwright": "^1.52.0"
+  }
+}
