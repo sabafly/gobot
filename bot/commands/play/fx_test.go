@@ -3167,3 +3167,502 @@ func TestFX_CheckAllPositionsLiquidationMarginCallConditionalUpdate(t *testing.T
 		}
 	})
 }
+
+func TestFX_SchedulerGateIdleSkipsDBUntilReconcile(t *testing.T) {
+	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("failed to open sqlite DB: %v", err)
+	}
+	for _, model := range []any{&models.User{}, &models.Guild{}, &models.Currency{}, &models.FXPosition{}, &models.FXOrder{}, &models.CurrencySeason{}, &models.CurrencySeasonUser{}} {
+		if err := createSQLiteTable(gdb, model); err != nil {
+			t.Fatalf("failed to create table for %T: %v", model, err)
+		}
+	}
+
+	var queryCount atomic.Int64
+	if err := gdb.Callback().Query().Before("gorm:query").Register("test:count_queries", func(db *gorm.DB) {
+		queryCount.Add(1)
+	}); err != nil {
+		t.Fatalf("failed to register query callback: %v", err)
+	}
+
+	origFetch := fetchTickerData
+	t.Cleanup(func() { fetchTickerData = origFetch })
+	fetchTickerData = func() (*TickerResponse, error) {
+		return &TickerResponse{
+			Status: 0,
+			Data:   []TickerData{{Symbol: "USD_JPY", Ask: "150.100", Bid: "150.000", Status: "OPEN"}},
+		}, nil
+	}
+
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	gate := newFXWorkGate(defaultFXReconcileInterval)
+	gate.now = func() time.Time { return now }
+
+	c := components.New(context.Background(), components.Config{}, &database.DB{DB: gdb})
+
+	// Tick 1: gate starts active so pre-existing rows are scanned on startup.
+	if err := runFXSchedulerTick(c, nil, gate); err != nil {
+		t.Fatalf("initial tick failed: %v", err)
+	}
+	if got := queryCount.Load(); got != 2 {
+		t.Fatalf("expected 2 DB queries on initial scan (positions + orders), got %d", got)
+	}
+	if gate.active.Load() {
+		t.Fatalf("expected gate to transition to idle after empty scan")
+	}
+
+	// Ticks 2..60 (t=1s..59s): idle gate must skip all DB queries.
+	for sec := 1; sec < 60; sec++ {
+		now = now.Add(time.Second)
+		if err := runFXSchedulerTick(c, nil, gate); err != nil {
+			t.Fatalf("idle tick at %ds failed: %v", sec, err)
+		}
+	}
+	if got := queryCount.Load(); got != 2 {
+		t.Fatalf("expected 0 additional DB queries during 59 idle ticks, total got %d", got)
+	}
+
+	// Tick 61 (t=60s): periodic reconciliation scan must run.
+	now = now.Add(time.Second)
+	if err := runFXSchedulerTick(c, nil, gate); err != nil {
+		t.Fatalf("reconcile tick at 60s failed: %v", err)
+	}
+	if got := queryCount.Load(); got != 4 {
+		t.Fatalf("expected 2 DB queries on 60s reconciliation scan (total 4), got %d", got)
+	}
+	if gate.active.Load() {
+		t.Fatalf("expected gate to remain idle after empty reconciliation scan")
+	}
+
+	// Tick 62 (t=61s): idle again, zero DB queries.
+	now = now.Add(time.Second)
+	if err := runFXSchedulerTick(c, nil, gate); err != nil {
+		t.Fatalf("idle tick at 61s failed: %v", err)
+	}
+	if got := queryCount.Load(); got != 4 {
+		t.Fatalf("expected 0 DB queries right after reconciliation, total got %d", got)
+	}
+
+	// Out-of-band DB insert while idle should be discovered on the next 60s reconciliation
+	// and keep the gate active for subsequent 1s ticks.
+	userID := snowflake.ID(101)
+	guildID := snowflake.ID(202)
+	_ = gdb.Create(&models.User{ID: userID})
+	_ = gdb.Create(&models.Guild{ID: guildID})
+	if err := gdb.Create(&models.FXPosition{
+		ID:            uuid.New(),
+		UserID:        userID,
+		GuildID:       guildID,
+		Symbol:        "USD_JPY",
+		Direction:     models.FXPositionDirectionBuy,
+		EntryPrice:    150.0,
+		Margin:        100,
+		InitialMargin: 100,
+		Leverage:      25,
+	}).Error; err != nil {
+		t.Fatalf("failed to insert out-of-band position: %v", err)
+	}
+
+	// Advance to t=120s (60s after last scan at t=60s).
+	now = now.Add(59 * time.Second)
+	beforeReconcile := queryCount.Load()
+	if err := runFXSchedulerTick(c, nil, gate); err != nil {
+		t.Fatalf("reconcile tick with out-of-band row failed: %v", err)
+	}
+	if queryCount.Load() == beforeReconcile {
+		t.Fatalf("expected reconciliation tick to query DB")
+	}
+	if !gate.active.Load() {
+		t.Fatalf("expected gate to become active after discovering out-of-band position")
+	}
+
+	// Next 1s tick must run immediately because gate is now active.
+	now = now.Add(time.Second)
+	beforeActiveTick := queryCount.Load()
+	if err := runFXSchedulerTick(c, nil, gate); err != nil {
+		t.Fatalf("active tick failed: %v", err)
+	}
+	if queryCount.Load() <= beforeActiveTick {
+		t.Fatalf("expected active tick to query DB")
+	}
+}
+
+func TestFX_SchedulerGateConcurrentNotifyNoLostWakeup(t *testing.T) {
+	// Deterministic interleaving: notify arrives while an empty scan is in progress.
+	gate := newFXWorkGate(defaultFXReconcileInterval)
+	startGen, shouldRun := gate.beginTick()
+	if !shouldRun {
+		t.Fatal("expected initial beginTick to run")
+	}
+
+	// Simulate concurrent order insert notifying the gate mid-scan.
+	gate.notify()
+
+	// Empty scan finishes with the stale generation captured before notify().
+	gate.finishScan(startGen, false)
+
+	if !gate.active.Load() {
+		t.Fatal("expected gate to stay active when notify occurred during empty scan")
+	}
+	if _, nextShouldRun := gate.beginTick(); !nextShouldRun {
+		t.Fatal("expected next tick to run immediately after concurrent notify")
+	}
+
+	// Concurrent stress test under -race: notify racing with finishScan(startGen, false).
+	for range 1000 {
+		g := newFXWorkGate(defaultFXReconcileInterval)
+		gen, ok := g.beginTick()
+		if !ok {
+			t.Fatal("expected initial tick to run")
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			g.notify()
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			g.finishScan(gen, false)
+		}()
+		close(start)
+		wg.Wait()
+
+		if !g.active.Load() {
+			t.Fatal("lost wakeup: gate became idle despite concurrent notify")
+		}
+	}
+}
+
+func TestFX_OrderHandlersWakeIdleGate(t *testing.T) {
+	setup := func(t *testing.T) (*gorm.DB, *components.Components, *atomic.Int64, *fxWorkGate, snowflake.ID, snowflake.ID) {
+		t.Helper()
+		gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+		if err != nil {
+			t.Fatalf("failed to open sqlite DB: %v", err)
+		}
+		for _, model := range []any{&models.User{}, &models.Guild{}, &models.Currency{}, &models.CurrencyConfig{}, &models.FXPosition{}, &models.FXOrder{}, &models.CurrencySeason{}, &models.CurrencySeasonUser{}} {
+			if err := createSQLiteTable(gdb, model); err != nil {
+				t.Fatalf("failed to create table for %T: %v", model, err)
+			}
+		}
+
+		var queryCount atomic.Int64
+		if err := gdb.Callback().Query().Before("gorm:query").Register("test:count_queries", func(db *gorm.DB) {
+			queryCount.Add(1)
+		}); err != nil {
+			t.Fatalf("failed to register query callback: %v", err)
+		}
+
+		userID := snowflake.ID(12345)
+		guildID := snowflake.ID(67890)
+		_ = gdb.Create(&models.User{ID: userID})
+		_ = gdb.Create(&models.Guild{ID: guildID})
+		_ = gdb.Create(&models.Currency{UserID: userID, GuildID: guildID, Points: 1000})
+
+		tickerCacheMu.Lock()
+		tickerCache = &TickerResponse{
+			Status: 0,
+			Data:   []TickerData{{Symbol: "USD_JPY", Ask: "150.100", Bid: "150.000", Status: "OPEN"}},
+		}
+		lastFetchTime = time.Now().Add(time.Hour)
+		tickerCacheMu.Unlock()
+
+		origGate := fxSchedulerGate
+		gate := newFXWorkGate(defaultFXReconcileInterval)
+		now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		gate.now = func() time.Time { return now }
+		fxSchedulerGate = gate
+		t.Cleanup(func() {
+			fxSchedulerGate = origGate
+		})
+
+		c := components.New(context.Background(), components.Config{}, &database.DB{DB: gdb})
+
+		// Drive gate into idle state with an empty scan.
+		if err := runFXSchedulerTick(c, nil, gate); err != nil {
+			t.Fatalf("initial tick failed: %v", err)
+		}
+		if gate.active.Load() {
+			t.Fatalf("expected gate to be idle after empty scan")
+		}
+
+		// Confirm subsequent idle tick executes zero queries.
+		now = now.Add(time.Second)
+		before := queryCount.Load()
+		if err := runFXSchedulerTick(c, nil, gate); err != nil {
+			t.Fatalf("idle tick failed: %v", err)
+		}
+		if queryCount.Load() != before {
+			t.Fatalf("expected 0 DB queries while idle")
+		}
+
+		return gdb, c, &queryCount, gate, userID, guildID
+	}
+
+	t.Run("FXBuyHandler wakes idle gate", func(t *testing.T) {
+		_, c, queryCount, gate, userID, guildID := setup(t)
+		sessionID := uuid.New()
+		fx_sessions.Set(sessionID, &FXSession{
+			ID:               sessionID,
+			UserID:           userID,
+			GuildID:          guildID,
+			SelectedSymbol:   "USD_JPY",
+			SelectedMargin:   100,
+			SelectedLeverage: 0,
+		})
+		t.Cleanup(func() { fx_sessions.Delete(sessionID) })
+
+		ev := makeVerifyButtonEvent(t, guildID, userID, "play:fx_buy:"+sessionID.String())
+		_ = FXBuyHandler(c, ev)
+
+		if !gate.active.Load() {
+			t.Fatal("expected FXBuyHandler to wake idle gate")
+		}
+		before := queryCount.Load()
+		if err := runFXSchedulerTick(c, nil, gate); err != nil {
+			t.Fatalf("tick after buy failed: %v", err)
+		}
+		if queryCount.Load() <= before {
+			t.Fatal("expected scheduler tick to scan DB after FXBuyHandler woke gate")
+		}
+	})
+
+	t.Run("FXSellHandler wakes idle gate", func(t *testing.T) {
+		_, c, queryCount, gate, userID, guildID := setup(t)
+		sessionID := uuid.New()
+		fx_sessions.Set(sessionID, &FXSession{
+			ID:               sessionID,
+			UserID:           userID,
+			GuildID:          guildID,
+			SelectedSymbol:   "USD_JPY",
+			SelectedMargin:   100,
+			SelectedLeverage: 0,
+		})
+		t.Cleanup(func() { fx_sessions.Delete(sessionID) })
+
+		ev := makeVerifyButtonEvent(t, guildID, userID, "play:fx_sell:"+sessionID.String())
+		_ = FXSellHandler(c, ev)
+
+		if !gate.active.Load() {
+			t.Fatal("expected FXSellHandler to wake idle gate")
+		}
+		before := queryCount.Load()
+		if err := runFXSchedulerTick(c, nil, gate); err != nil {
+			t.Fatalf("tick after sell failed: %v", err)
+		}
+		if queryCount.Load() <= before {
+			t.Fatal("expected scheduler tick to scan DB after FXSellHandler woke gate")
+		}
+	})
+
+	t.Run("FXOrderModalHandler wakes idle gate", func(t *testing.T) {
+		_, c, queryCount, gate, userID, guildID := setup(t)
+		sessionID := uuid.New()
+		fx_sessions.Set(sessionID, &FXSession{
+			ID:               sessionID,
+			UserID:           userID,
+			GuildID:          guildID,
+			SelectedSymbol:   "USD_JPY",
+			SelectedMargin:   100,
+			SelectedLeverage: 0,
+		})
+		t.Cleanup(func() { fx_sessions.Delete(sessionID) })
+
+		ev := makeFXOrderModalEvent(t, guildID, userID, "play:fx_order_modal:"+sessionID.String(), "149.000", "BUY", "LIMIT")
+		_ = FXOrderModalHandler(c, ev)
+
+		if !gate.active.Load() {
+			t.Fatal("expected FXOrderModalHandler to wake idle gate")
+		}
+		before := queryCount.Load()
+		if err := runFXSchedulerTick(c, nil, gate); err != nil {
+			t.Fatalf("tick after pending order failed: %v", err)
+		}
+		if queryCount.Load() <= before {
+			t.Fatal("expected scheduler tick to scan DB after FXOrderModalHandler woke gate")
+		}
+	})
+
+	t.Run("FXCloseHandler wakes idle gate", func(t *testing.T) {
+		gdb, c, queryCount, gate, userID, guildID := setup(t)
+		posID := uuid.New()
+		if err := gdb.Create(&models.FXPosition{
+			ID:            posID,
+			UserID:        userID,
+			GuildID:       guildID,
+			Symbol:        "USD_JPY",
+			Direction:     models.FXPositionDirectionBuy,
+			EntryPrice:    150.0,
+			Margin:        100,
+			InitialMargin: 100,
+			Leverage:      1,
+		}).Error; err != nil {
+			t.Fatalf("failed to create position: %v", err)
+		}
+
+		sessionID := uuid.New()
+		fx_sessions.Set(sessionID, &FXSession{
+			ID:               sessionID,
+			UserID:           userID,
+			GuildID:          guildID,
+			SelectedSymbol:   "USD_JPY",
+			SelectedMargin:   100,
+			SelectedLeverage: 0,
+			ActivePositionID: &posID,
+		})
+		t.Cleanup(func() { fx_sessions.Delete(sessionID) })
+
+		ev := makeVerifyButtonEvent(t, guildID, userID, "play:fx_close:"+sessionID.String())
+		_ = FXCloseHandler(c, ev)
+
+		if !gate.active.Load() {
+			t.Fatal("expected FXCloseHandler to wake idle gate")
+		}
+		before := queryCount.Load()
+		if err := runFXSchedulerTick(c, nil, gate); err != nil {
+			t.Fatalf("tick after close order failed: %v", err)
+		}
+		if queryCount.Load() <= before {
+			t.Fatal("expected scheduler tick to scan DB after FXCloseHandler woke gate")
+		}
+	})
+}
+
+func TestFX_FetchTickerDataCacheReuseWithinTTL(t *testing.T) {
+	if fxTickerCacheTTL != 3*time.Second {
+		t.Fatalf("expected default fxTickerCacheTTL to be 3s, got %v", fxTickerCacheTTL)
+	}
+
+	var httpCalls atomic.Int64
+	forexSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":0,"responsetime":"2026-01-01T00:00:00Z","data":[{"symbol":"USD_JPY","ask":"150.100","bid":"150.000","status":"OPEN"}]}`))
+	}))
+	defer forexSrv.Close()
+
+	cryptoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":0,"responsetime":"2026-01-01T00:00:01Z","data":[{"symbol":"BTC_JPY","ask":"10000000","bid":"9999000","status":"OPEN"}]}`))
+	}))
+	defer cryptoSrv.Close()
+
+	origForexURL := fxForexTickerURL
+	origCryptoURL := fxCryptoTickerURL
+	origClient := fxTickerHTTPClient
+	origTTL := fxTickerCacheTTL
+	fxForexTickerURL = forexSrv.URL
+	fxCryptoTickerURL = cryptoSrv.URL
+	fxTickerHTTPClient = &http.Client{Timeout: 5 * time.Second}
+	t.Cleanup(func() {
+		fxForexTickerURL = origForexURL
+		fxCryptoTickerURL = origCryptoURL
+		fxTickerHTTPClient = origClient
+		fxTickerCacheTTL = origTTL
+	})
+
+	tickerCacheMu.Lock()
+	tickerCache = nil
+	lastFetchTime = time.Time{}
+	tickerCacheMu.Unlock()
+
+	// Three consecutive calls within the 3-second TTL should issue only the initial 2 HTTP requests (forex + crypto).
+	first, err := fetchTickerData()
+	if err != nil {
+		t.Fatalf("first fetchTickerData failed: %v", err)
+	}
+	if got := httpCalls.Load(); got != 2 {
+		t.Fatalf("expected 2 HTTP calls on cache miss, got %d", got)
+	}
+
+	for i := range 2 {
+		cached, err := fetchTickerData()
+		if err != nil {
+			t.Fatalf("cached fetchTickerData call %d failed: %v", i+2, err)
+		}
+		if cached != first {
+			t.Fatalf("expected cached pointer to match initial response on call %d", i+2)
+		}
+	}
+	if got := httpCalls.Load(); got != 2 {
+		t.Fatalf("expected 0 extra HTTP calls within 3s TTL (total 2), got %d", got)
+	}
+
+	// Once TTL elapses, the next call must refresh from the endpoints.
+	fxTickerCacheTTL = 20 * time.Millisecond
+	time.Sleep(30 * time.Millisecond)
+	if _, err := fetchTickerData(); err != nil {
+		t.Fatalf("post-TTL fetchTickerData failed: %v", err)
+	}
+	if got := httpCalls.Load(); got != 4 {
+		t.Fatalf("expected 2 additional HTTP calls after TTL expiry (total 4), got %d", got)
+	}
+}
+
+func BenchmarkFX_IdleTickGated(b *testing.B) {
+	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		b.Fatalf("failed to open sqlite DB: %v", err)
+	}
+	for _, model := range []any{&models.User{}, &models.Guild{}, &models.Currency{}, &models.FXPosition{}, &models.FXOrder{}, &models.CurrencySeason{}, &models.CurrencySeasonUser{}} {
+		if err := createSQLiteTable(gdb, model); err != nil {
+			b.Fatalf("failed to create table for %T: %v", model, err)
+		}
+	}
+
+	var dbQueries atomic.Int64
+	if err := gdb.Callback().Query().Before("gorm:query").Register("bench:count_queries", func(db *gorm.DB) {
+		dbQueries.Add(1)
+	}); err != nil {
+		b.Fatalf("failed to register query callback: %v", err)
+	}
+
+	var httpCalls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":0,"responsetime":"2026-01-01T00:00:00Z","data":[]}`))
+	}))
+	defer srv.Close()
+
+	origForexURL := fxForexTickerURL
+	origCryptoURL := fxCryptoTickerURL
+	origClient := fxTickerHTTPClient
+	fxForexTickerURL = srv.URL
+	fxCryptoTickerURL = srv.URL
+	fxTickerHTTPClient = srv.Client()
+	b.Cleanup(func() {
+		fxForexTickerURL = origForexURL
+		fxCryptoTickerURL = origCryptoURL
+		fxTickerHTTPClient = origClient
+	})
+
+	c := components.New(context.Background(), components.Config{}, &database.DB{DB: gdb})
+	gate := newFXWorkGate(defaultFXReconcileInterval)
+	fixedNow := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	gate.now = func() time.Time { return fixedNow }
+
+	// Warm initial startup scan so gate transitions to idle.
+	if err := runFXSchedulerTick(c, nil, gate); err != nil {
+		b.Fatalf("warmup tick failed: %v", err)
+	}
+	dbQueries.Store(0)
+	httpCalls.Store(0)
+
+	b.ResetTimer()
+	for b.Loop() {
+		if err := runFXSchedulerTick(c, nil, gate); err != nil {
+			b.Fatalf("runFXSchedulerTick failed: %v", err)
+		}
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(dbQueries.Load())/float64(b.N), "db_queries/op")
+	b.ReportMetric(float64(httpCalls.Load())/float64(b.N), "http_reqs/op")
+}
